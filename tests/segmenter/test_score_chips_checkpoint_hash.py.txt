@@ -1,0 +1,287 @@
+"""The scorer's hash of the weight file it reads (``scripts/segmenter/score_chips.py``, ``_score_checkpoint``).
+
+A weight path given as ``<stem>.pth`` is read as ``<stem>.safetensors`` when
+that file lies beside it (``localizer.common.checkpoint_io.resolve_weights``,
+as every loader of the project resolves one). The scorer hashes the file before it
+loads the model, and ``load_model`` hashes the file it read; the two must
+be of one file, or a ``.pth`` with a ``.safetensors`` beside it stops every
+run as a file that changed while it was read. These tests hold three
+properties on the tiny two-chip set of ``test_score_chips``, on the CPU:
+such a ``.pth`` scores, under ``--checkpoint`` and ``--checkpoints``;
+``model.json`` names the file that was read and that file's sha256; and a
+run still stops when the file read changes between the two reads. A fourth
+test holds that a resume ``.pth``, which ``load_model`` reads as itself even
+with a ``.safetensors`` beside it, still scores as it did before. Three more
+run into an out-dir that already holds a ``model.json`` and hold that the
+scorer then behaves as it did before the fix: all done when the folder was
+fully scored from the file read, a stop when it came from another file,
+with every chip scored or with chips left.
+
+The ``.pth`` and the ``.safetensors`` hold different weights (two seeds of
+``VolumetricUNet(32)``), so the logits a run saves tell which file it read.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from tests.segmenter.test_score_chips import CHIP, N_T, _tiny_sets, sc
+
+PTH_SEED, SAFETENSORS_SEED, CHANGED_SEED = 0, 1, 2
+"""Seeds of the three weight sets: the ``.pth``, the ``.safetensors`` beside it, and the file a test swaps in."""
+
+
+def _weights(seed: int) -> dict:
+    """A ``VolumetricUNet(32)`` state_dict of one input channel, from ``torch.manual_seed(seed)``."""
+    import torch
+
+    from localizer.segmenter.model import VolumetricUNet
+
+    torch.manual_seed(seed)
+    return VolumetricUNet(sc.MODEL_NFEATS).state_dict()
+
+
+def _setup(tmp_path: Path) -> tuple[list[str], Path, Path, dict]:
+    """The tiny sets, ``w.pth`` and ``w.safetensors`` of different weights side by side, and the run's arguments.
+
+    Returns:
+        ``(sets, pth, safetensors, d)``: the set arguments of the command
+        line, the two weight files, and ``_tiny_sets``'s folders.
+    """
+    import torch
+
+    from localizer.common.checkpoint_io import save_safetensors
+
+    d = _tiny_sets(tmp_path / "data")
+    sets = ["--chips-dir", str(d["chips"]), "--residual-dir", str(d["res"]), "--scenes-dir", str(d["scenes"]),
+            "--indices", "0-1", "--arm", "raw", "--device", "cpu", "--workers", "1", "--batch-size", "2",
+            "--save-logits", "0"]
+    models = tmp_path / "models"
+    models.mkdir()
+    pth, st = models / "w.pth", models / "w.safetensors"
+    torch.save(_weights(PTH_SEED), pth)
+    save_safetensors(_weights(SAFETENSORS_SEED), st)
+    return sets, pth, st, d
+
+
+def _sha256(path: Path) -> str:
+    """sha256 of a file's bytes, hex."""
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _logits(weights: dict, d: dict) -> np.ndarray:
+    """``(T, H, W)`` logits of chip 0 of the tiny set under ``weights``, float32, computed here."""
+    import torch
+
+    from localizer.segmenter import chip_data as cd
+    from localizer.segmenter.model import VolumetricUNet
+
+    model = VolumetricUNet(sc.MODEL_NFEATS)
+    model.load_state_dict(weights)
+    model.eval()
+    item = cd.LayeredChipDataset(d["chips"], None, "raw", (0, 1), 16.0)[0]
+    with torch.no_grad():
+        return model(torch.from_numpy(item["input"][None])).numpy()[0, 0]
+
+
+def _scored(folder: Path) -> list[int]:
+    """The chip indices of a folder's ``per_chip.jsonl``, sorted."""
+    return sorted(json.loads(x)["idx"] for x in (folder / "per_chip.jsonl").read_text().splitlines())
+
+
+def test_a_pth_with_a_safetensors_beside_it_scores(tmp_path):
+    """``--checkpoint w.pth`` and ``--checkpoints w.pth``, with ``w.safetensors`` beside it, score both chips.
+
+    Before the scorer hashed the file it reads, both stopped with "sha256
+    changed while it was read": it hashed the ``.pth`` and ``load_model``
+    the ``.safetensors``.
+    """
+    sets, pth, _, _ = _setup(tmp_path)
+    one = tmp_path / "one"
+    sc.main(sets + ["--checkpoint", str(pth), "--out-dir", str(one)])
+    assert _scored(one) == [0, 1]
+    several = tmp_path / "several"
+    sc.main(sets + ["--checkpoints", str(pth), "--out-dir", str(several)])
+    assert _scored(several / "w") == [0, 1]
+
+
+def test_model_json_names_the_file_read_and_its_sha256(tmp_path):
+    """``model.json`` names ``w.safetensors`` and its sha256, and the saved logits are that file's weights'.
+
+    ``path_name`` keeps the name given (``w.pth``). The logits of chip 0,
+    saved as float16, equal the ``.safetensors`` weights' forward within
+    float16's rounding (11 bits: a relative step of 2**-10 near the largest
+    logit, plus the forward's own rounding, as in ``test_score_chips``), and
+    differ from the ``.pth`` weights' by more than that, so the file named
+    is the file read.
+    """
+    sets, pth, st, d = _setup(tmp_path)
+    out = tmp_path / "out"
+    sc.main(sets + ["--checkpoint", str(pth), "--out-dir", str(out)])
+    mj = json.loads((out / "model.json").read_text())
+    assert mj["file"] == "w.safetensors" and mj["path_name"] == "w.pth" and mj["format"] == "state_dict"
+    assert mj["sha256"] == _sha256(st) != _sha256(pth)
+    saved = np.load(out / "logits" / "vid0_1.npy").astype(np.float32)
+    assert saved.shape == (N_T, CHIP, CHIP)
+    want, other = _logits(_weights(SAFETENSORS_SEED), d), _logits(_weights(PTH_SEED), d)
+    tol = 2.0 ** -10 * max(1.0, float(np.abs(want).max())) + 1e-4
+    assert np.abs(saved - want).max() <= tol
+    assert np.abs(saved - other).max() > tol
+
+
+def test_the_run_stops_when_the_file_read_changes_between_the_two_reads(tmp_path, monkeypatch):
+    """A ``.safetensors`` rewritten between the scorer's hash and ``load_model``'s stops the run; the ``.pth`` does not.
+
+    ``load_model`` is wrapped so that it first rewrites one file with a third
+    set of weights and then loads as it does. Rewriting ``w.safetensors``,
+    the file read, stops the run naming it, before ``model.json`` or a chip
+    is written. Rewriting ``w.pth``, which is not read for the weights, lets
+    the run score, with the sha256 of the unchanged ``w.safetensors``.
+    """
+    import torch
+
+    from localizer.common.checkpoint_io import save_safetensors
+
+    real = sc.load_model
+
+    def rewriting(target: Path):
+        """``load_model`` that first writes the third weight set to ``target``."""
+        def load(checkpoint, device, *args, **kwargs):
+            """Rewrite ``target`` in its own format, then load as ``load_model`` does."""
+            if target.suffix == ".safetensors":
+                save_safetensors(_weights(CHANGED_SEED), target)
+            else:
+                torch.save(_weights(CHANGED_SEED), target)
+            return real(checkpoint, device, *args, **kwargs)
+        return load
+
+    sets, pth, st, _ = _setup(tmp_path / "a")
+    monkeypatch.setattr(sc, "load_model", rewriting(st))
+    stopped = tmp_path / "stopped"
+    with pytest.raises(SystemExit, match=r"w\.safetensors: sha256 changed while it was read"):
+        sc.main(sets + ["--checkpoint", str(pth), "--out-dir", str(stopped)])
+    assert not (stopped / "model.json").exists()
+    assert not (stopped / "per_chip.jsonl").exists() or not (stopped / "per_chip.jsonl").read_text()
+
+    sets, pth, st, _ = _setup(tmp_path / "b")
+    st_sha = _sha256(st)
+    monkeypatch.setattr(sc, "load_model", rewriting(pth))
+    scored = tmp_path / "scored"
+    sc.main(sets + ["--checkpoint", str(pth), "--out-dir", str(scored)])
+    assert _scored(scored) == [0, 1]
+    assert json.loads((scored / "model.json").read_text())["sha256"] == st_sha
+
+
+def test_a_resume_pth_with_a_safetensors_beside_it_scores_as_before(tmp_path):
+    """A resume ``.pth`` is read as itself even with a ``.safetensors`` beside it, and scores, as before the fix.
+
+    ``load_model`` reads a resume file (weights under ``"model"`` beside
+    ``epoch`` and the random states, as the trainer writes one) from the
+    ``.pth`` it was given and never from a ``.safetensors`` of the same stem.
+    The run scores both chips; ``model.json`` names ``w.pth``, its sha256,
+    format ``resume`` and the resume file's own ``epoch``; and the saved
+    logits are the ``.pth`` weights', within float16's rounding as above.
+    """
+    import random
+
+    import torch
+
+    sets, pth, st, d = _setup(tmp_path)
+    torch.save({"model": _weights(PTH_SEED), "optimizer": {}, "epoch": 3,
+                "rng": {"torch": torch.get_rng_state(), "python": random.getstate(),
+                        "numpy": np.random.get_state()}}, pth)
+    out = tmp_path / "out"
+    sc.main(sets + ["--checkpoint", str(pth), "--out-dir", str(out)])
+    assert _scored(out) == [0, 1]
+    mj = json.loads((out / "model.json").read_text())
+    assert mj["file"] == "w.pth" and mj["path_name"] == "w.pth" and mj["format"] == "resume"
+    assert mj["sha256"] == _sha256(pth) != _sha256(st)
+    assert (mj["epoch"], mj["epoch_from"]) == (3, "resume file")
+    saved = np.load(out / "logits" / "vid0_1.npy").astype(np.float32)
+    want = _logits(_weights(PTH_SEED), d)
+    assert np.abs(saved - want).max() <= 2.0 ** -10 * max(1.0, float(np.abs(want).max())) + 1e-4
+
+
+# ---------------------------------------------------------------------------
+# An out-dir that already holds a model.json: the scorer behaves as before the fix
+# ---------------------------------------------------------------------------
+
+def _resume_pth(pth: Path) -> None:
+    """Rewrite ``pth`` as a resume file of the ``.pth`` weights (``"model"``, ``epoch`` 3, random states)."""
+    import random
+
+    import torch
+
+    torch.save({"model": _weights(PTH_SEED), "optimizer": {}, "epoch": 3,
+                "rng": {"torch": torch.get_rng_state(), "python": random.getstate(),
+                        "numpy": np.random.get_state()}}, pth)
+
+
+def _state(folder: Path) -> tuple[bytes, bytes]:
+    """The bytes of a folder's ``model.json`` and ``per_chip.jsonl``, to show a run left them alone."""
+    return (folder / "model.json").read_bytes(), (folder / "per_chip.jsonl").read_bytes()
+
+
+def test_a_fully_scored_folder_from_the_same_file_is_all_done(tmp_path):
+    """Run again into a folder fully scored from the same file, the scorer scores nothing and changes nothing.
+
+    Two cases: a plain ``.pth`` alone (one file hashed: the scorer returns
+    before loading, as it always did), and a resume ``.pth`` with a
+    ``.safetensors`` beside it (two files hashed: it loads, finds the file
+    read is the one the folder came from, and returns). In both the
+    folder's ``model.json`` and lines are byte-equal after the second run.
+    """
+    sets, pth, st, _ = _setup(tmp_path)
+    alone = tmp_path / "alone"
+    alone.mkdir()
+    plain = alone / "p.pth"
+    plain.write_bytes(pth.read_bytes())
+    _resume_pth(pth)
+    for weights, out in ((plain, tmp_path / "plain_out"), (pth, tmp_path / "resume_out")):
+        argv = sets + ["--checkpoint", str(weights), "--out-dir", str(out)]
+        sc.main(argv)
+        first = _state(out)
+        sc.main(argv)
+        assert _state(out) == first and _scored(out) == [0, 1]
+    assert json.loads((tmp_path / "resume_out" / "model.json").read_text())["file"] == "w.pth"
+
+
+def test_a_resume_pth_into_a_folder_fully_scored_from_its_safetensors_stops(tmp_path):
+    """Review finding F1: a folder fully scored from ``w.safetensors``, then ``--checkpoint w.pth`` (a resume file).
+
+    ``load_model`` reads the resume ``.pth`` as itself, not the folder's
+    ``.safetensors``, so the run stops naming both, as before the fix,
+    and leaves the folder as it was.
+    """
+    sets, pth, st, _ = _setup(tmp_path)
+    out = tmp_path / "out"
+    sc.main(sets + ["--checkpoint", str(st), "--out-dir", str(out)])
+    first = _state(out)
+    _resume_pth(pth)
+    with pytest.raises(SystemExit, match=r"scored from w\.safetensors sha256 .*, not .*w\.pth"):
+        sc.main(sets + ["--checkpoint", str(pth), "--out-dir", str(out)])
+    assert _state(out) == first
+
+
+def test_a_folder_with_chips_left_from_another_file_stops(tmp_path):
+    """A folder that scored chip 0 from ``w.safetensors``, then a resume ``w.pth`` over chips 0 to 1, stops.
+
+    Chip 1 is left to score, and the file read (the ``.pth``) is not the
+    one the folder came from: the run stops naming both, as before the fix,
+    and scores no chip into the folder.
+    """
+    sets, pth, st, _ = _setup(tmp_path)
+    out = tmp_path / "out"
+    first_chip = [("0-0" if x == "0-1" else x) for x in sets]
+    sc.main(first_chip + ["--checkpoint", str(st), "--out-dir", str(out)])
+    assert _scored(out) == [0]
+    first = _state(out)
+    _resume_pth(pth)
+    with pytest.raises(SystemExit, match=r"scored from w\.safetensors sha256 .*, not .*w\.pth"):
+        sc.main(sets + ["--checkpoint", str(pth), "--out-dir", str(out)])
+    assert _state(out) == first

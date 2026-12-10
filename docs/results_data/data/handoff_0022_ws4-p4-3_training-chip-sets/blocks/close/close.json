@@ -1,0 +1,31 @@
+{
+ "index": {
+  "blocks": [
+   "A",
+   "B01",
+   "B02",
+   "B03",
+   "B04",
+   "B05",
+   "B06",
+   "B07",
+   "B08",
+   "B09",
+   "B10",
+   "B11",
+   "B12"
+  ],
+  "n_chips": 31001,
+  "sha256": "e07363758ebd62f3825115b9f4da460b955a15789438f1b0b25a81c20235d3dc"
+ },
+ "sets": {
+  "layered_v2_train_128x128x64": {
+   "files_listed": 124031,
+   "sha256sums_sha256": "6ba93f47c2f5165c09529153fb719bd3756fbace2bf2bf55d012cc760af8fdb8"
+  },
+  "layered_v2_train_residual_128x128x64": {
+   "files_listed": 93030,
+   "sha256sums_sha256": "a75d130d555651978efa6de76d57d37765ead8ef6dd448af0fc3cdeb7f05e7b7"
+  }
+ }
+}

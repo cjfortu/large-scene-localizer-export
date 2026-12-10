@@ -1,0 +1,255 @@
+"""The beside-a-track reading of the track-before-detect (track integration) scorer (spec_0004 section 7 item 1 and section 10).
+
+A false positive is beside a track when its own path, in some other frame
+its sum used, passes within the match radius of a target's recorded position
+in that frame. Strict matching counts every false positive;
+track-aware matching sets such false positives apart. Tested on a hand-made integrated
+score whose candidate detections and paths are placed by hand, through
+``mark_scoring.score_marks``'s ``set_apart`` and the scorer's own
+``_set_apart_fn`` and ``_score_result``; and the histogram arithmetic
+(``subtract_histograms``) and ``score_marks`` without ``set_apart`` (WS3's
+reading, unchanged).
+
+Every expected count is worked out in the docstring beside it; detection
+scores sit 0.05 inside their bins of 0.1 so that no expectation depends on how 0.1
+rounds in binary.
+"""
+
+from __future__ import annotations
+
+import argparse
+import importlib.util
+import sys
+
+import numpy as np
+import pytest
+
+from localizer.gate import mark_scoring as ms
+from localizer.gate import one_frame_contrast as ofc
+from localizer.gate import track_integration as ti
+
+from tests.synth.layered_helpers import REPO
+
+FLOOR, BW, EDGE, MATCH, PEAK_R, CELL = 2.0, 0.1, 12.0, 2.0, 2, 16
+"""The scorer's rules for candidate detections (brief_0013 section 6) and its histogram bins (spec_0004 section 7)."""
+N_T, H, W = 5, 48, 48
+
+
+def _scorer():
+    """``scripts/data/score_track_integration.py`` as a module (it imports ``score_front_ends`` beside it)."""
+    sys.path.insert(0, str(REPO / "scripts" / "data"))
+    spec = importlib.util.spec_from_file_location("score_track_integration",
+                                                  REPO / "scripts" / "data" / "score_track_integration.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _target_pos() -> np.ndarray:
+    """One target moving (5, 5) px/frame from (6, 6): (16, 16) in frame 2, (21, 21) in frame 3; ``(1, 5, 2)`` px."""
+    return (np.array([6.0, 6.0]) + 5.0 * np.arange(N_T)[:, None])[None]
+
+
+def _hand_made() -> ti.IntegratedScore:
+    """A 3-frame integrated score with four candidate detections in frame 2, each with a path over frames 1 to 3 placed by hand.
+
+    Score 0 everywhere (under the floor) except the four candidate detections:
+
+    - D at (16, 16), 6.05: on the target in its own frame;
+    - A at (20, 20), 5.05: 5.7 px from the target in frame 2, its path at
+      (21, 21) in frame 3, on the target there, used: beside a track;
+    - C at (20, 34), 3.05: its path also at (21, 21) in frame 3, but that
+      frame not used (say no residual there): not beside a track;
+    - B at (30, 30), 4.05: its path at (30, 29), (30, 30), (30, 31), at
+      least 10 px from the target in every frame: not beside a track.
+    """
+    s = np.zeros((N_T, H, W), dtype=np.float32)
+    for y, x, v in ((16, 16, 6.05), (20, 20, 5.05), (20, 34, 3.05), (30, 30, 4.05)):
+        s[2, y, x] = v
+    pk = ofc.find_peaks(s, FLOOR, PEAK_R)
+    # find_peaks sorts by (t, y, x): D, A, C, B.
+    np.testing.assert_array_equal(np.stack([pk["y"], pk["x"]], 1), [[16, 16], [20, 20], [20, 34], [30, 30]])
+    path_y = np.array([[11, 16, 21], [19, 20, 21], [20, 20, 21], [30, 30, 30]], dtype=np.int16)
+    path_x = np.array([[11, 16, 21], [19, 20, 21], [33, 34, 21], [29, 30, 31]], dtype=np.int16)
+    used = np.array([[True, True, True], [True, True, True], [True, True, False], [True, True, True]])
+    return ti.IntegratedScore("S3", s, np.isfinite(s), pk["t"], pk["y"], pk["x"], pk["value"],
+                              np.tile(np.array([1, 2, 3], dtype=np.int16), (4, 1)), path_y, path_x, used,
+                              FLOOR, PEAK_R)
+
+
+def _near() -> np.ndarray:
+    """The scorer's disc mask of every target in every frame (``score_scene``'s ``near``)."""
+    tp = _target_pos()
+    return ms.disc_mask((N_T, H, W), np.broadcast_to(np.arange(N_T)[None, :], tp.shape[:2]).ravel(),
+                        tp[:, :, 0].ravel(), tp[:, :, 1].ravel(), MATCH)
+
+
+def _marks(res: ti.IntegratedScore, set_apart=None) -> ms.SceneMarks:
+    """``score_marks`` of an integrated score with the hand-made ground truth (one target, a hot pixel far from every candidate detection)."""
+    return ms.score_marks(res.score, floor=FLOOR, peak_radius_px=PEAK_R, match_radius_px=MATCH, edge_px=EDGE,
+                          cell_px=CELL, bin_width=BW, target_pos=_target_pos(), query_target=np.array([0]),
+                          query_t=np.array([2]), hot_pos=np.broadcast_to(np.array([[40.0, 5.0]]), (N_T, 1, 2)),
+                          hit_t=np.zeros(0, np.int64), hit_pos=np.zeros((0, 2)), set_apart=set_apart)
+
+
+def test_beside_a_track_is_set_apart_under_track_aware_and_counted_under_strict():
+    """A (path on the target in frame 3) is set apart; B and C (no used frame on a target) are counted under both.
+
+    False positives: A 5.05 -> bin 30, B 4.05 -> bin 20, C 3.05 -> bin
+    10, all of kind "neither" (no hot pixel or hit near them); D is on the
+    target and in no histogram. Strict: bins 10, 20, 30 of one each.
+    Set apart: bin 30 alone. Track-aware (strict less set apart): bins 10
+    and 20. Exact counts.
+    """
+    res = _hand_made()
+    fn = _scorer()._set_apart_fn(res, _near())
+    m = _marks(res, set_apart=fn)
+    np.testing.assert_array_equal(m.hist["neither"][0], [10, 20, 30])
+    np.testing.assert_array_equal(m.hist["neither"][1], [1, 1, 1])
+    np.testing.assert_array_equal(m.hist_set_apart["neither"][0], [30])
+    np.testing.assert_array_equal(m.hist_set_apart["neither"][1], [1])
+    for kind in ("hot_pixel", "hit"):
+        assert m.hist[kind][0].size == 0 and m.hist_set_apart[kind][0].size == 0
+    aware = ms.subtract_histograms(m.hist["neither"], m.hist_set_apart["neither"])
+    np.testing.assert_array_equal(aware[0], [10, 20])
+    np.testing.assert_array_equal(aware[1], [1, 1])
+    assert m.tf_value[0] == pytest.approx(6.05, abs=1e-6)          # float32 6.05; the target-frame is detected
+    # The function alone, on the three false positives in the scorer's order (A, C, B by row then column).
+    np.testing.assert_array_equal(fn(np.array([2, 2, 2]), np.array([20, 20, 30]), np.array([20, 34, 30])),
+                                  [True, False, False])
+
+
+def test_scorer_record_holds_both_readings():
+    """``_score_result`` on the hand-made case writes the strict and set-apart histograms; ``_reading_hist`` gives each reading.
+
+    Pooled over kinds: strict bins 10, 20, 30 (one each); track-aware 10
+    and 20. Four candidate detections, the target-frame counted and valued 6.05, no
+    target-frame without a score. Exact, except the float32 value (1e-6).
+    """
+    sc = _scorer()
+    res = _hand_made()
+    tr = {"tpos": _target_pos(), "ii": np.array([0]), "tt": np.array([2]), "hot": np.array([[40.0, 5.0]]),
+          "hit_t": np.zeros(0, np.int64), "hit_pos": np.zeros((0, 2))}
+    a = argparse.Namespace(floor=FLOOR, peak_radius_px=PEAK_R, match_radius_px=MATCH, edge_px=EDGE, cell_px=CELL,
+                           bin_width=BW)
+    rec = sc._score_result(res, tr, _near(), a)
+    assert rec["hist"]["neither"] == [[10, 20, 30], [1, 1, 1]]
+    assert rec["hist_set_apart"]["neither"] == [[30], [1]]
+    assert rec["marks"] == 4 and rec["frames"] == N_T
+    assert rec["tf_counted"] == [1] and rec["tf_no_score"] == [0]
+    assert rec["tf_value"][0] == pytest.approx(6.05, abs=1e-6)
+    strict = sc._reading_hist(rec, "strict")
+    aware = sc._reading_hist(rec, "track_aware")
+    np.testing.assert_array_equal(strict[0], [10, 20, 30])
+    np.testing.assert_array_equal(aware[0], [10, 20])
+    np.testing.assert_array_equal(aware[1], [1, 1])
+
+
+def test_no_sum_sets_nothing_apart():
+    """For N each candidate detection's path is its own voxel, so no other frame is used and the two readings are equal (section 7 item 1)."""
+    res = ti.no_sum(_hand_made().score, FLOOR, PEAK_R)
+    m = _marks(res, set_apart=_scorer()._set_apart_fn(res, _near()))
+    assert all(m.hist_set_apart[k][0].size == 0 for k in ms.MARK_KINDS)
+    np.testing.assert_array_equal(m.hist["neither"][0], [10, 20, 30])
+
+
+def test_set_apart_refuses_a_mark_the_stage_did_not_report():
+    """A scorer candidate detection that is not among the integrated score's candidate detections is an error, not a silent "not beside"."""
+    res = _hand_made()
+    fn = _scorer()._set_apart_fn(res, _near())
+    with pytest.raises(ValueError, match="not among the stage's candidate detections"):
+        fn(np.array([2]), np.array([25]), np.array([25]))
+
+
+def test_subtract_histograms():
+    """Bin by bin: (0: 2, 3: 1, 5: 4) less (3: 1, 5: 2) is (0: 2, 5: 2), empty bins dropped; more than held is refused."""
+    a = (np.array([0, 3, 5]), np.array([2, 1, 4]))
+    b, c = ms.subtract_histograms(a, (np.array([3, 5]), np.array([1, 2])))
+    np.testing.assert_array_equal(b, [0, 5])
+    np.testing.assert_array_equal(c, [2, 2])
+    b, c = ms.subtract_histograms(a, (np.zeros(0, np.int64), np.zeros(0, np.int64)))
+    np.testing.assert_array_equal(b, [0, 3, 5])
+    np.testing.assert_array_equal(c, [2, 1, 4])
+    with pytest.raises(ValueError, match="holds candidate detections the other does not"):
+        ms.subtract_histograms(a, (np.array([3]), np.array([2])))
+    with pytest.raises(ValueError, match="holds candidate detections the other does not"):
+        ms.subtract_histograms(a, (np.array([7]), np.array([1])))
+
+
+def _ws3_scene():
+    """``test_mark_scoring``'s hand-made scene: two 64 x 64 frames with eight peaks, target A queried in both.
+
+    Counted false positives: frame 0 neither 7.05 at (40, 40) and hot 3.05
+    at (30, 50); frame 1 hit 5.05 at (45, 20), hot 3.05 at (30, 50), neither
+    2.55 at (50, 50). Not counted: the edge candidate detection (0, 5, 30) and two
+    true positives.
+    """
+    s = np.zeros((2, 64, 64), dtype=np.float32)
+    for t, y, x, v in [(0, 21, 21, 9.0), (0, 40, 40, 7.05), (0, 30, 50, 3.05), (0, 5, 30, 8.0),
+                       (1, 45, 20, 5.05), (1, 30, 50, 3.05), (1, 50, 50, 2.55), (1, 13, 41, 6.0)]:
+        s[t, y, x] = v
+    tpos = np.array([[[20.3, 20.6], [20.3, 21.6]], [[-50.0, -50.0], [13.0, 40.0]]])
+    hot = np.broadcast_to(np.array([[30.0, 50.0]]), (2, 1, 2))
+    return dict(floor=FLOOR, peak_radius_px=PEAK_R, match_radius_px=MATCH, edge_px=EDGE, cell_px=32, bin_width=BW,
+                target_pos=tpos, query_target=np.array([0, 0]), query_t=np.array([0, 1]), hot_pos=hot,
+                hit_t=np.array([1]), hit_pos=np.array([[45.0, 21.0]])), s
+
+
+def test_score_marks_without_set_apart_is_ws3s():
+    """Without ``set_apart`` the histograms are WS3's hand-worked ones and nothing is set apart; with it, only counted false positives are asked.
+
+    WS3's numbers (``test_mark_scoring``): hot bin 10 x 2, hit bin 30 x 1,
+    neither bins 5 and 50. ``set_apart`` receives the five counted
+    false positives in (t, y, x) order; set all apart, the set-apart
+    histograms equal the strict ones; a wrong-shaped answer is refused.
+    """
+    kw, s = _ws3_scene()
+    m = ms.score_marks(s, **kw)
+    np.testing.assert_array_equal(m.hist["hot_pixel"][0], [10])
+    np.testing.assert_array_equal(m.hist["hot_pixel"][1], [2])
+    np.testing.assert_array_equal(m.hist["hit"][0], [30])
+    np.testing.assert_array_equal(m.hist["neither"][0], [5, 50])
+    assert all(m.hist_set_apart[k][0].size == 0 and m.hist_set_apart[k][1].size == 0 for k in ms.MARK_KINDS)
+    asked = []
+
+    def all_apart(t, y, x):
+        """Record the candidate detections asked about and set every one apart."""
+        asked.append(np.stack([t, y, x], 1))
+        return np.ones(t.shape, dtype=bool)
+
+    m2 = ms.score_marks(s, **kw, set_apart=all_apart)
+    np.testing.assert_array_equal(asked[0], [[0, 30, 50], [0, 40, 40], [1, 30, 50], [1, 45, 20], [1, 50, 50]])
+    for k in ms.MARK_KINDS:
+        np.testing.assert_array_equal(m2.hist[k][0], m.hist[k][0])
+        np.testing.assert_array_equal(m2.hist[k][1], m.hist[k][1])
+        np.testing.assert_array_equal(m2.hist_set_apart[k][0], m.hist[k][0])
+        np.testing.assert_array_equal(m2.hist_set_apart[k][1], m.hist[k][1])
+    with pytest.raises(ValueError, match=r"set_apart returned shape \(1,\); expected \(5,\)"):
+        ms.score_marks(s, **kw, set_apart=lambda t, y, x: np.ones(1, dtype=bool))
+
+
+def test_pick_in_the_scorer_follows_the_stage_rule():
+    """``get_record`` of ``pick`` takes A1's record when neither reading passes its limit and A3's otherwise;
+    the input-selection table's limits and keys.
+
+    Hand-made scene records holding only what ``get_record`` reads. The
+    limits tried are the config's pair, each tried value with the config's
+    other limit, and each alone (the other set to ``PICK_OFF``), with no
+    repeat; a reading set aside is keyed ``off``.
+    """
+    sti = _scorer()
+    cfg = ti.load_config(REPO / "configs" / "gate" / "track_integration.yaml")
+    rec = {"A1": {"N": "a1"}, "A3": {"N": "a3"}}
+    calm = {"inputs": rec, "pick_statistics": {"frame_ratio": 0.705, "pairs_per_frame": 3.0}}
+    wide = {"inputs": rec, "pick_statistics": {"frame_ratio": 0.80, "pairs_per_frame": 3.0}}
+    spot = {"inputs": rec, "pick_statistics": {"frame_ratio": 0.705, "pairs_per_frame": 5000.0}}
+    unread = {"inputs": rec}
+    assert sti.get_record(calm, "pick", "N", cfg) == "a1"
+    assert [sti.get_record(s, "pick", "N", cfg) for s in (wide, spot, unread)] == ["a3"] * 3
+    assert sti.get_record(spot, "A1", "N", None) == "a1"
+    a = argparse.Namespace(pick_ratio_values=[0.71, 0.72], pick_pairs_values=[50.0, 100.0])
+    lim = sti.pick_limits_tried(cfg, a)
+    r0, p0 = cfg.pick_frame_ratio_max, cfg.pick_pairs_max
+    assert lim[0] == (r0, p0) and len(lim) == len(set(lim))
+    assert {(0.71, p0), (0.71, sti.PICK_OFF), (r0, 50.0), (sti.PICK_OFF, 50.0)} <= set(lim)
+    assert sti.pick_key((0.72, sti.PICK_OFF)) == "0.72/off" and sti.pick_key((sti.PICK_OFF, 100.0)) == "off/100"

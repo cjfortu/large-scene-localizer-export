@@ -39,7 +39,7 @@ _LOW_RES_POOL = (2, 4, 4)  # (T, H, W) max-pool factors for v0.6 §3.3 — defau
 # v0.8 soft-target supervision per design §3.2. CenterNet-style
 # peak-1 Gaussian kernel for heatmap supervision: the kernel is
 # normalized so the center value is 1.0 (NOT mass-preserving).
-# Default σ = 1.0 (the pure-Mamba arm's 3-voxel trilinear interp
+# Default σ = 1.0 (the pure-Mamba variant's 3-voxel trilinear interp
 # effective radius / 3 per §3.2), kernel size 7 = 2 * ceil(3σ) + 1.
 _GAUSSIAN_SIGMA = 1.0
 _GAUSSIAN_KERNEL_SIZE = 7
@@ -97,16 +97,17 @@ class MoverDataset(Dataset):
         file_list: List of file basenames (relative to data_dir).
         output_resolution: ``"full"`` (default; v0/v0.5 contract — the
             returned ``mask`` is the full-resolution
-            ``(1, 64, 128, 128)`` mask) or ``"low_res"`` (v0.6 Arms 2/4
-            contract — ``mask`` is the max-pooled ``(1, 32, 32, 32)``
-            mask and ``mask_full`` carries the original full-resolution
-            mask alongside it, for cross-arm full-resolution dice). See
+            ``(1, 64, 128, 128)`` mask) or ``"low_res"`` (v0.6
+            Variants 2/4, the record's "Arms"; contract — ``mask`` is the
+            max-pooled ``(1, 32, 32, 32)`` mask and ``mask_full`` carries
+            the original full-resolution mask alongside it, for
+            cross-variant full-resolution dice). See
             stage1_v0_6_design.md §3.3 / §6.3.
         soft_target: v0.8 §3.2 — when True (and ``output_resolution ==
             "low_res"``), the returned ``"mask"`` key is the Gaussian-
             convolved soft target (peak-1 σ=1.0 kernel, clipped to
             [0, 1] for overlap regions); the new always-present
-            ``"mask_hard"`` key is the hard-binary low-res mask for
+            ``"mask_hard"`` key is the low-res mask of hard (binary) labels for
             metric computation. Default False preserves v0.6/v0.7
             bit-identity: ``"mask"`` is the hard low-res mask and
             ``"mask_hard"`` is byte-identical to ``"mask"``.
@@ -173,13 +174,13 @@ class MoverDataset(Dataset):
             }
         # low_res: max-pool the mask to (1, T/2, H/4, W/4) = (1, 32, 32, 32)
         # and also return the original full-resolution mask alongside, so
-        # the trainer can compute cross-arm full-resolution dice.
+        # the trainer can compute cross-variant full-resolution dice.
         mask_full_t = torch.from_numpy(mask_full)              # (1, T, H, W)
         mask_lr_t = F.max_pool3d(
             mask_full_t.unsqueeze(0),                          # (1, 1, T, H, W)
             kernel_size=self.low_res_pool, stride=self.low_res_pool,
         )[0]                                                   # (1, T/pt, H/ph, W/pw)
-        # v0.8 §3.2 — always carry the hard-binary low-res mask in
+        # v0.8 §3.2 — always carry the low-res mask of hard (binary) labels in
         # "mask_hard" for dice/detection metric computation; "mask"
         # is the loss target (soft if soft_target=True, hard otherwise).
         mask_hard_t = mask_lr_t                                # (1, T/2, H/4, W/4); hard
@@ -228,13 +229,13 @@ def make_dataloaders(
         subset_size: Use only the first N files from the sorted listing.
         batch_size: Batch size for both loaders.
         num_workers: DataLoader workers.
-        val_split: Fraction held out for validation.
+        val_split: Fraction put in the validation set.
         val_split_seed: ``random_state`` for ``train_test_split``.
         output_resolution: ``"full"`` (default, v0/v0.5) or ``"low_res"``
-            (v0.6 Arms 2/4). See ``MoverDataset`` docstring.
+            (v0.6 Variants 2/4). See ``MoverDataset`` docstring.
         soft_target: v0.8 §3.2 — when True, the returned ``"mask"`` key
             is a Gaussian-soft target (low_res only); ``"mask_hard"``
-            carries the hard-binary mask for metrics. Default False
+            carries the mask of hard (binary) labels for metrics. Default False
             preserves v0.6/v0.7 behavior.
         low_res_pool: v0.9 §5.2 — (T, H, W) max-pool factors for the
             low-res branch. Default ``(2, 4, 4)`` preserves

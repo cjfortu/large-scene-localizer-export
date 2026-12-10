@@ -1,28 +1,29 @@
-"""8x8 per-cell coverage re-score for the 512 gate-precision ladder (L1/L2/L3).
+"""8x8 per-cell coverage re-score for the 512 precision ladder of the Stage 1 region-proposal model
+(L1/L2/L3).
 
 Generalized sibling of ``rescore_v0_10_percell_coverage.py`` (§8 of
-``documents/history/specs/stage1_gate_precision_ladder_512_spec.md``). Same
+``Specs/history/stage1_gate_precision_ladder_512_spec.md``). Same
 INFERENCE-ONLY diagnostic (no training, no backward, no checkpoint/code-path
-mutation): forward-passes each arm's saved ``best_gate_model.pth`` over the
+mutation): forward-passes each run's saved ``best_gate_model.pth`` over the
 exact frozen val set / threshold 0.5 / native low-res grid (32x128x128) and
 scores coverage on the 8x8 = 64-cell grid (16x16 prediction-voxel blocks,
 time-collapsed over the 32 frames).
 
 Differences from the v0.10 script (per §8 a/b/c):
-  (a) ARMS / per-arm build args are parameterized -- no v0.10-specific
-      GATE_EPOCH / LOGGED_CLUSTER_RECALL / B1 anchor.
-  (b) ``stem_stride`` and ``padding_mode`` are set PER ARM to match each
+  (a) ARMS / per-run build args are parameterized -- no v0.10-specific
+      GATE_EPOCH / LOGGED_CLUSTER_RECALL / B1 reference measurement.
+  (b) ``stem_stride`` and ``padding_mode`` are set PER RUN to match each
       checkpoint's architecture (L1 -> stem_stride=2; L2/L3 -> 1; all three
       -> padding_mode='replicate'), so the weight load and forward both
       reproduce the trained model exactly.
   (c) runs layout expected: ``<runs_root>/<arm>/models/best_gate_model.pth``.
 
-Report (§8), per arm, at k=1 (plus the full k-sweep for context):
+Report (§8), per run, at k=1 (plus the full k-sweep for context):
   * per-cell FN = 1 - strict cell recall on target cells, vs goal 1.0%;
-  * absent-scene FP = mean cells flagged / 64, vs goal 25.0%;
-  * present-scene non-target FP mean + p50/p95 tail (the flood is bimodal);
+  * absent-scene FP = mean cells predicted positive / 64, vs goal 25.0%;
+  * present-scene non-target FP mean + p50/p95 tail (the high false-positive rate is bimodal);
   * marginal deltas (L1-baseline, L2-L1, L3-L2) are assembled by the caller
-    from this JSON + the on-disk rescore.json baseline (Arm A ep42).
+    from this JSON + the on-disk rescore.json baseline (run A ep42).
 
 Needs a CUDA GPU for practical speed (Mamba kernels); data/run/checkpoint
 locations resolve under $LSL_DATA_ROOT / $LSL_RUNS_ROOT / $LSL_CKPT_ROOT:
@@ -61,7 +62,7 @@ K_SWEEP = (1, 2, 4, 8)
 GOAL_FN = 0.01       # per-cell FN < 1.0%
 GOAL_FP = 0.25       # absent-scene FP < 25.0%
 
-# Per-arm build args. stem_stride MUST match the trained checkpoint
+# Per-run build args. stem_stride MUST match the trained checkpoint
 # (§8b); padding_mode MUST match so the forward reproduces training
 # (border fix is replicate for all three rungs).
 ARM_BUILD = {
@@ -115,7 +116,7 @@ def predict_voxel_pos(model, volume_chw_t: torch.Tensor, device) -> np.ndarray:
 
 
 def load_model(ckpt_path: Path, build: dict, device):
-    """Build with the arm's exact build args and strict-load the checkpoint."""
+    """Build with the run's exact build args and strict-load the checkpoint."""
     model = build_segmenter_v0_7(**build).to(device)
     sd = load_state_dict(ckpt_path, map_location=device)
     if isinstance(sd, dict) and "state_dict" in sd and "model" not in sd:
@@ -129,7 +130,7 @@ def score_arm(arm: str, runs_root: Path, dataset, device,
               ckpt_name: str = "best_gate_model.pth") -> dict:
     ckpt = runs_root / arm / "models" / ckpt_name
     if not ckpt.is_file():
-        raise FileNotFoundError(f"missing checkpoint for arm {arm}: {ckpt}")
+        raise FileNotFoundError(f"missing checkpoint for run {arm}: {ckpt}")
     build = ARM_BUILD[arm]
     model = load_model(ckpt, build, device)
 
@@ -150,7 +151,7 @@ def score_arm(arm: str, runs_root: Path, dataset, device,
 
         truth_cnt = cell_counts(truth_vox)                  # (8,8) int
         pred_cnt = cell_counts(pred_vox)                    # (8,8) int
-        truth_cells = truth_cnt >= 1                        # any-voxel truth rule
+        truth_cells = truth_cnt >= 1                        # any-voxel ground-truth rule
 
         if label == 1:
             n_present += 1
@@ -212,14 +213,14 @@ def main() -> int:
     p.add_argument("--out", required=True)
     p.add_argument(
         "--arms", default=",".join(DEFAULT_ARMS),
-        help="comma-separated arm names (default L1,L2,L3)",
+        help="comma-separated run names (default L1,L2,L3)",
     )
     p.add_argument(
         "--ckpt_name", default="best_gate_model.pth",
         help="checkpoint filename under <runs_root>/<arm>/models/ to score "
              "(default best_gate_model.pth; use best_stage1_seg_model_by_"
-             "recall_at_15.pth to score the early-peak regime for arms that "
-             "never produced a gate checkpoint)",
+             "recall_at_15.pth to score the early-peak regime for runs that "
+             "never produced a Stage 1 proposal-model checkpoint (best_gate_model.pth))",
     )
     add_root_args(p, ("data", "runs", "ckpt"))
     args = p.parse_args()
@@ -229,7 +230,7 @@ def main() -> int:
     arms = tuple(a.strip() for a in args.arms.split(",") if a.strip())
     for a in arms:
         if a not in ARM_BUILD:
-            raise SystemExit(f"unknown arm {a!r}; known: {sorted(ARM_BUILD)}")
+            raise SystemExit(f"unknown run {a!r}; known: {sorted(ARM_BUILD)}")
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"device={device}  host={socket.gethostname()}")
@@ -251,7 +252,7 @@ def main() -> int:
         print(
             f"  {arm}: per_cell_FN@1={fn*100:.2f}% (goal {GOAL_FN*100:.1f}%) "
             f"absent_FP@1={fp*100:.2f}% (goal {GOAL_FP*100:.1f}%) "
-            f"caught@1={ck1['caught_rate']:.3f} "
+            f"sceneRecall@1={ck1['caught_rate']:.3f} "
             f"presentNonTgtFP@1 mean={ck1['present_nontarget_cells_flagged']['mean']:.2f} "
             f"p95={ck1['present_nontarget_cells_flagged']['p95']:.1f}"
         )
@@ -264,7 +265,7 @@ def main() -> int:
             "low_res_pool": list(LOW_RES_POOL),
             "val_split": VAL_SPLIT, "val_split_seed": VAL_SPLIT_SEED,
             "subset_size": SUBSET_SIZE, "data_root": args.data_root,
-           , "goal_fn": GOAL_FN, "goal_fp": GOAL_FP,
+            "goal_fn": GOAL_FN, "goal_fp": GOAL_FP,
         },
         "results": results,
     }

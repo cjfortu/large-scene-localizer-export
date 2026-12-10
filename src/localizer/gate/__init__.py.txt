@@ -1,1 +1,2 @@
-"""Stage 1 gate: CNN+Mamba hybrid region proposer (model factories, blocks, trainer, metrics, losses)."""
+"""Stage 1 region-proposal model: CNN+Mamba hybrid (model factories, blocks, trainer, metrics,
+losses)."""

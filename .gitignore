@@ -44,7 +44,10 @@ build/
 # Model checkpoints
 *.pt
 *.pth
-.claude/
+
+# Per-machine session settings and runtime state
+.claude/settings.local.json
+.claude/*.lock
 
 # Locally built wheels (never tracked or shipped; the Tier 1 kernels are source pins)
 wheels/

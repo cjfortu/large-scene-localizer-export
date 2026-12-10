@@ -1,0 +1,200 @@
+{
+  "name": "segmenter_m3_t10_c2_ep135",
+  "file": "segmenter_m3_t10_c2_ep135.pth",
+  "role": "segmenter (Stage 3): the weights Stage 3 uses, the owner's decision of 2026-12-07 (spec_0005 section 36.1, R17). Validated standalone on layered chips; not integrated into the pipeline (candidate C1)",
+  "sha256": "ecb1eeaf4af43078b621e001eddb150acfd3319c5f09318b3f5a5f2817ef148e",
+  "bytes": 73712203,
+  "safetensors_sha256": "1061752ab32db4d73c655093cb83af34bcb45b27fe1f8ef390a78fca98d4e643",
+  "safetensors_bytes": 73673516,
+  "epoch": 135,
+  "selection_criterion": "spec_0005 Note 1 item 1 on development chips 0-599: highest mean chip recall at the chip's own T_1 over the raw region; ep135 0.8499, runner-up ep105 0.8498, decided by mean_chip_recall_at_own_T1, tied with none (choose.json; handoff_0031 section 5.1). Then row M of Note 13 (spec_0005 section 32.3) over m3_t10 ep145, and Stage 3's weights by the owner (R17)",
+  "config_path": "configs/segmenter/chips_m3_t10_c2.yaml",
+  "config_sha256": "75f3c6c23eca60cc38ef8e8ae9222e7b7f039f8ff41ab2e01ebd601d411cc7df",
+  "config_path_at_training": "configs/segmenter/chips_m3_t10_c2.yaml",
+  "config_commit": "07fd21c",
+  "config_note": "the config as resolved at launch is run_record.json's config; dataset and run locations are relative in the YAML",
+  "code_commit": "07fd21c",
+  "code_note": "trained from 07fd21c with a clean tree (run_record.json git_status_porcelain empty); under src/localizer, configs/segmenter and scripts/segmenter, 07fd21c differs from fd3b142 only in ['configs/segmenter/chips_m3_t10_c2.yaml']",
+  "source_path": "<runs root>/ws6_p6-2f/arm_m3_t10_c2/models/ep135.pth",
+  "source_sha256": "ecb1eeaf4af43078b621e001eddb150acfd3319c5f09318b3f5a5f2817ef148e",
+  "source_kept": "the file under runs/ stays where it is",
+  "train_start": "2026-12-06T07:39:56-05:00",
+  "train_end": "2026-12-07T01:14:36-05:00",
+  "train_exit": "DONE",
+  "host": "a GB10 training node (NVIDIA GB10, aarch64)",
+  "env": "lsl-tier1, pip freeze sha256 bb8f337e39ee8fa48db805f171460f841f3c3e896f5e35eda86786244eb30bef",
+  "torch": "2.12.0+cu130",
+  "numpy": "2.4.6",
+  "mamba_ssm": null,
+  "causal_conv1d": null,
+  "env_note": "mamba_ssm 2.3.2.post1 and causal_conv1d 1.6.2.post1 are in the env; this model uses neither",
+  "seed": 1,
+  "training": {
+    "cycle": "second 150-epoch cycle (P6.2f, spec_0005 Note 12): epoch 135 of this cycle, 285 of the two",
+    "started_from": {
+      "run": "m3_t10 (P6.2e, spec_0005 Note 10)",
+      "file": "<runs root>/ws6_p6-2e/arm_m3_t10/models/ep150.pth",
+      "sha256": "6d800e2d7b16a450b6a69af3b36a2be7a581cf79d299c3e189f3afd181abf32d",
+      "first_cycle_commit": "fd3b142",
+      "first_cycle_seed": 0,
+      "first_cycle_host": "a GB10 training node",
+      "first_cycle_start": "2026-12-04T07:16:29-05:00",
+      "first_cycle_end": "2026-12-05T01:00:02-05:00"
+    },
+    "schedule": "exponential_anneal from lr 0.001 to 1e-05 over 150 epochs",
+    "optimizer_weight_decay": 0.01,
+    "batch_size": 8,
+    "epoch_chips": 1800,
+    "pos_weight": 641.1464979984771,
+    "deterministic": true
+  },
+  "dataset": "layered_v2_train_128x128x64 and layered_v2_train_residual_128x128x64 (T10), 31001 chips, chip_index.csv sha256 e07363758ebd62f3825115b9f4da460b955a15789438f1b0b25a81c20235d3dc; weights chosen on layered_v2_128x128x64 and layered_v2_residual_128x128x64 chips 0 to 599",
+  "arm": "raw_a3_a1",
+  "model_build": "localizer.segmenter.model.VolumetricUNet(32, in_channels=5), as scripts/segmenter/score_chips.py load_model builds it with in_channels=chip_data.arm_channels('raw_a3_a1')",
+  "nfeats": 32,
+  "in_channels": 5,
+  "input": {
+    "shape": "(B, 5, 64, 128, 128): batch, channel, frames, rows, columns; float32",
+    "channels_in_order": [
+      "0 raw: the chip as the sensor delivered it, (counts - m) / 16 with m the median of the chip's own voxels, read-noise sigma, no clipping (spec_0005 D3)",
+      "1 A3 residual: the frozen front end's A3 residual (cleaned, lined up, predictor on frames 1 and 2 away) of the 512x512 scene given its pointing path, cut at the chip's cell, in read-noise sigma as stored, 0 where A3 has none (D1, D3)",
+      "2 A1 residual: the same for A1 (cleaned, lined up, median over time), 0 where A1 has none",
+      "3 where A3 has a residual: the record's valid_a3 as 1.0 or 0.0 (D15)",
+      "4 where A1 has a residual: the record's valid_a1 as 1.0 or 0.0 (D15)"
+    ],
+    "made_by": "localizer.segmenter.chip_data for the arm raw_a3_a1 (spec_0005 D15); no pointing path, cell position or label is given to the model (D12)",
+    "spec": "spec_0005 D1, D3, D15, D16"
+  },
+  "output": "one logit per voxel, (B, 1, 64, 128, 128); a target-frame is marked at a local maximum within 2 px at or over the threshold (the scorer's rule)",
+  "threshold": {
+    "frozen_T1_logit_exact": 6.300000000000001,
+    "frozen_T1_logit": 6.3,
+    "frozen_T1_a1_and_a3_logit_exact": 6.300000000000001,
+    "budget": "1 off-target mark per 16 chip-frames, pooled over development chips 0 to 599, raw region (the split's T_1)",
+    "voxel_threshold_of_best_dice_logit": 6.4,
+    "frozen_in": "Results-Handoffs/data/handoff_0033_ws6-p6-3_reserved-chips/frozen_thresholds.json (committed at 421a0cf; spec_0005 section 32.3)",
+    "belongs_to_these_weights": "These thresholds were set on these weights' own logits and belong to them alone. Other weights, even of the same run, need their own."
+  },
+  "val_metrics": {
+    "development": {
+      "chips": [
+        0,
+        599
+      ],
+      "file": "Results-Handoffs/data/handoff_0033_ws6-p6-3_reserved-chips/tables_dev.json",
+      "raw_region_at_frozen_T1": {
+        "recall": 0.9011,
+        "hit": 71508,
+        "counted": 79357,
+        "off_target_marks_per_16_chip_frames": 0.991,
+        "by_cloud_layers": {
+          "0": {
+            "recall": 0.9943,
+            "off_target_marks_per_16_chip_frames": 0.157
+          },
+          "1": {
+            "recall": 0.9243,
+            "off_target_marks_per_16_chip_frames": 0.901
+          },
+          "2": {
+            "recall": 0.8066,
+            "off_target_marks_per_16_chip_frames": 1.45
+          }
+        },
+        "by_light_sigma": {
+          "under_2": 0.205,
+          "2_to_4": 0.463,
+          "4_to_8": 0.889,
+          "over_8": 0.986
+        },
+        "followed_targets": 0.928,
+        "other_targets": 0.899
+      },
+      "a1_and_a3_at_frozen_T1": {
+        "recall": 0.905,
+        "off_target_marks_per_16_chip_frames": 0.938
+      },
+      "mean_chip_recall_at_own_T1_raw_region": 0.8499,
+      "voxel_dice_at_frozen_best_dice_threshold": 0.9101,
+      "voxel_dice_at_frozen_T1": 0.91,
+      "recall_where_A3_has_no_input": 0.855,
+      "handoffs": "handoff_0031 (P6.2f), handoff_0033 gate 5 (equal to the record)"
+    },
+    "reserved_read_once": {
+      "chips": [
+        2400,
+        2999
+      ],
+      "file": "Results-Handoffs/data/handoff_0033_ws6-p6-3_reserved-chips/tables_reserved.json",
+      "raw_region_at_frozen_T1": {
+        "recall": 0.8984,
+        "hit": 72675,
+        "counted": 80892,
+        "off_target_marks_per_16_chip_frames": 0.944,
+        "by_cloud_layers": {
+          "0": {
+            "recall": 0.9912,
+            "off_target_marks_per_16_chip_frames": 0.16
+          },
+          "1": {
+            "recall": 0.9181,
+            "off_target_marks_per_16_chip_frames": 0.698
+          },
+          "2": {
+            "recall": 0.8246,
+            "off_target_marks_per_16_chip_frames": 1.583
+          }
+        },
+        "by_light_sigma": {
+          "under_2": 0.208,
+          "2_to_4": 0.51,
+          "4_to_8": 0.892,
+          "over_8": 0.983
+        },
+        "followed_targets": 0.892,
+        "other_targets": 0.899
+      },
+      "a1_and_a3_at_frozen_T1": {
+        "recall": 0.9022,
+        "off_target_marks_per_16_chip_frames": 0.905
+      },
+      "mean_chip_recall_at_own_T1_raw_region": 0.8636,
+      "voxel_dice_at_frozen_best_dice_threshold": 0.9064,
+      "voxel_dice_at_frozen_T1": 0.9063,
+      "recall_where_A3_has_no_input": 0.855,
+      "handoffs": "handoff_0033 (P6.3); spec_0005 section 35.2"
+    },
+    "note": "reserved chips 2400 to 2999 were scored once (spec_0005 D25) and are spent; the development chips chose the weights and the threshold"
+  },
+  "notes": "Raw state_dict. To run it a caller gives each 128 x 128 x 64 chip the raw chip and the front end's A1 and A3 residuals with their valid masks, as chip_data builds them for raw_a3_a1; the figures hold for chips cut as spec_0003 and spec_0006 cut them from layered scenes. The safetensors copy was written by scripts/checkpoints/to_safetensors.py on 2026-12-07 and equals the .pth tensor by tensor (spec_0005 section 36.2 item 5). The Stage 3 weights shipped before, segmenter_volseg_ep19, are kept unchanged beside this file.",
+  "inferred_fields": {},
+  "promoted": "2026-12-07",
+  "promotion": "spec_0005 section 36.2; Results-Handoffs/session_0034_ws6_promotion.md",
+  "reproduced_on_x86": {
+    "date": "2026-12-07",
+    "platform": "Linux x86-64, the Dell's CPU (mask 0-7, GPU hidden), FP32",
+    "environment": "localizer env, Python 3.11.15, pip freeze sha256 7b5358a8e62ddbec0c7a1edb4cccd6be48694e77ccb58c2fac9b7a8b17412fb2",
+    "code_commit": "bae5fad",
+    "command": "scripts/segmenter/score_chips.py --checkpoint <checkpoints root>/segmenter_m3_t10_c2_ep135.pth --arm raw_a3_a1 --name S3_m3_t10_c2 --indices 0-7 (the record's regions, common region and scene records) --device cpu --batch-size 8 --save-logits 0-7",
+    "compared_with": "<runs root>/ws6_p6-2f/close/score_m3_t10_c2/scores/ep135/per_chip.jsonl chips 0 to 7 (a GB10 training node, GB10, TF32)",
+    "rule": "<runs root>/ws6_promotion/load_check_dev0-7/tolerance_rule_stated_before_run.txt, written before the run",
+    "status": "lines not equal (FP32 against TF32). handoff_0025's rule: inputs equal on all 8 chips (C1) held; voxel counts at 0.5 inside the +/-0.1-logit band about 0 (C2) held; weights identified (C3) held, nearest record ep135 at 4.3e-04, next ep130 47.7 times farther. Added to that rule before the run: every target-frame logit within 0.1 held (largest difference 0.0059); mark histograms within the recorded marks of the two bins about each edge FAILED on chips [0, 1, 3, 5, 6, 7]: marks that are in one host's lines and not the other's (net 0 to 5 a histogram of 12 000 to 27 000), every differing bin starting at logit 3.4 or under, 2.9 under the frozen T_1. Hits and off-target marks at the frozen T_1 equal on all 8 chips. Detail: Results-Handoffs/session_0034_ws6_promotion.md section 4"
+  },
+  "files_read_sha256": {
+    "<runs root>/ws6_p6-2f/arm_m3_t10_c2/run_record.json": "39ba16feedd54b2db89ca70026a700dc074407b5325027d4c3544bc10468976f",
+    "<runs root>/ws6_p6-2f/arm_m3_t10_c2/launch_record.txt": "f3d6871f122c25976cb53e0fda8b411e056034c2bf8a7fe904421e353fc4d0a7",
+    "<runs root>/ws6_p6-2f/arm_m3_t10_c2/starts.log": "1e7700fa5378d170b23649f466d375a3725c847da12bf2a0bb45b0548cfcb874",
+    "<runs root>/ws6_p6-2f/arm_m3_t10_c2/pip_freeze.txt": "bb8f337e39ee8fa48db805f171460f841f3c3e896f5e35eda86786244eb30bef",
+    "<runs root>/ws6_p6-2f/arm_m3_t10_c2/EXIT": "8221ac66be71558c921fb44cfb66f7997699aea754d917763882d6d9eddc836e",
+    "<runs root>/ws6_p6-2e/arm_m3_t10/run_record.json": "4f93f66af320dbdbf534cc839de0c8e1255d6dc19710049dcd0997c19ed82781",
+    "<runs root>/ws6_p6-2e/arm_m3_t10/starts.log": "4495a29832a2d1f251ef234f733ff82c21c5c94da906cd1ca7059343d63e40d3",
+    "<runs root>/ws6_p6-2f/close/score_m3_t10_c2/choose.json": "8e14b6d2dab3680d1f01b3640df90c073fd9651768ed23f2f697ee13bf2822be",
+    "Results-Handoffs/data/handoff_0033_ws6-p6-3_reserved-chips/frozen_thresholds.json": "240338120be30b32f8970226d0328199cbba4f606acfe3d1a63bb07ba7ed2b2d",
+    "Results-Handoffs/data/handoff_0033_ws6-p6-3_reserved-chips/tables_dev.json": "ffc743708c51c344b2a1205fc6465f6e6a1978f1e91a0ebf5e0efe6ea831f428",
+    "Results-Handoffs/data/handoff_0033_ws6-p6-3_reserved-chips/tables_reserved.json": "6cd5355c567098ec878a647ef0a2d841f29c3c7382ed8995abf49d2fc7c82a2e",
+    "<runs root>/ws6_promotion/load_check_dev0-7/compare_to_record.json": "e2ab7eb98234fe7f28db85cc0518b66cf673e4b0a226f47eb3f94265d1093dc7",
+    "<runs root>/ws6_promotion/load_check_dev0-7/histogram_differences.json": "4d119e7afffe41b4a0c0acf5707a52bc34c4f0411bc7247e65c4c7edb1d7f47c",
+    "<runs root>/ws6_promotion/load_check_dev0-7/run_record.txt": "6e9c64083c58c9acc722e985069da1a4dba07191923f417542a236de20895b31",
+    "<runs root>/ws6_promotion/load_check_dev0-7/tolerance_rule_stated_before_run.txt": "b11ebdb1a0fc4e5fb9ed8968b25216804db290ff6a1fc290f061cbb1f2fa1f3c"
+  }
+}

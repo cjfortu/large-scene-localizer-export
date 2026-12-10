@@ -1,0 +1,3 @@
+Scenes the rule gave the arm their layer count does not: cloud scenes given A1 and scenes with no cloud given A3, at limits 0.72 / 100. Own T_1 and recall at it, track-aware.
+idx mode layers label frame_ratio pairs_per_frame arm | N A1 T1, recall | N A3 T1, recall | S9 A1 T1, recall | S9 A3 T1, recall
+1483 ground_stabilized 1 0 0.7106 0.00 A1 | 4.6, - | 5.0, - | 5.7, - | 6.1, -

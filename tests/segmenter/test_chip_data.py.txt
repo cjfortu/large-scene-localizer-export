@@ -1,0 +1,366 @@
+"""Tests of the layered chip loader (spec_0005 section 6: raw input, residual input, ground truth, split, fail loud)."""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+
+import numpy as np
+import pytest
+import torch
+
+from localizer.segmenter import chip_data as cd
+from tests.segmenter.chip_fixtures import SHAPE, make_sets
+
+DATA_ROOT = Path(os.environ.get("LSL_DATA_ROOT", "/nonexistent"))
+REAL_CHIPS = DATA_ROOT / "layered_v2_128x128x64"
+REAL_RES = DATA_ROOT / "layered_v2_residual_128x128x64"
+
+
+def test_raw_input_is_counts_less_median_over_16_unclipped():
+    """A uint16 chip with a known median comes out as (counts - median) / 16, float32, nothing clipped."""
+    counts = np.full((4, 5, 5), 1000, dtype=np.uint16)
+    counts[0, 0, 0] = 65535     # a saturated hot pixel stays as bright as it came
+    counts[1, 2, 2] = 0         # and a dead one as dark
+    counts[2, 1, 1] = 1032
+    x = cd.raw_input(counts, 16.0)
+    assert x.dtype == np.float32 and x.shape == counts.shape
+    # The median of 100 voxels, 97 of them 1000, is 1000; the arithmetic is
+    # exact in float64 and float32 holds these values exactly.
+    assert x[0, 0, 0] == pytest.approx((65535 - 1000) / 16.0, rel=0, abs=0)
+    assert x[1, 2, 2] == -1000 / 16.0
+    assert x[2, 1, 1] == 2.0
+    assert x[3, 4, 4] == 0.0
+
+
+def test_raw_input_rejects_bad_noise():
+    with pytest.raises(ValueError, match="read_noise_counts"):
+        cd.raw_input(np.zeros((2, 2, 2), np.uint16), 0.0)
+
+
+def test_items_input_truth_valid_aligned(tmp_path):
+    """Ground truth 0/255 comes out 0.0/1.0, aligned with the input voxel for voxel, for every input configuration."""
+    chips, res = make_sets(tmp_path, [0, 1, 2, 3])
+    mask = np.load(chips / "label_msk" / "vid1_1_mask.npy")
+    counts = np.load(chips / "data_all" / "vid1_1.npy")
+    for arm in cd.ARMS:
+        ds = cd.LayeredChipDataset(chips, res, arm, (0, 3), 16.0)
+        it = ds[1]
+        assert it["stem"] == "vid1_1" and it["idx"] == 1 and it["label"] == 1
+        assert it["input"].shape == (1,) + SHAPE and it["input"].dtype == np.float32
+        assert it["truth"].dtype == np.float32
+        np.testing.assert_array_equal(it["truth"][0], (mask == 255).astype(np.float32))
+        assert set(np.unique(it["truth"])) <= {0.0, 1.0}
+        if arm == "raw":
+            np.testing.assert_array_equal(it["input"][0], cd.raw_input(counts, 16.0))
+            assert it["valid"].all()
+        # Ground-truth voxels sit where the fixture put the target's light: the input is
+        # brighter there by construction, so a shifted ground truth would fail this.
+        on = it["input"][0][(mask > 0) & it["valid"][0]]
+        off = it["input"][0][(mask == 0) & it["valid"][0]]
+        assert on.mean() > off.mean() + 3.0
+
+
+def test_residual_matches_gate_reader_and_zero_where_invalid(tmp_path):
+    """The loader's residual and valid mask equal residual_dataset.load_residual's, both input configurations;
+    invalid voxels are 0."""
+    from localizer.gate import residual_dataset as rd
+    chips, res = make_sets(tmp_path, [0, 1])
+    for arm in ("a1", "a3"):
+        r, v = cd.read_residual_chip(res, arm, "vid1_1")
+        gr, gv, frame = rd.load_residual(res, arm.upper(), "vid1_1")
+        np.testing.assert_array_equal(r, gr)
+        np.testing.assert_array_equal(v, gv)
+        it = cd.LayeredChipDataset(chips, res, arm, (0, 1), 16.0)[1]
+        assert (it["input"][0][~v] == 0).all()
+        np.testing.assert_array_equal(it["input"][0][v], gr[gv].astype(np.float32))
+        np.testing.assert_array_equal(it["valid"][0], gv)
+
+
+@pytest.mark.skipif(not (REAL_CHIPS / "data_all").is_dir() or not (REAL_RES / "front_end").is_dir(),
+                    reason="the layered v2 chip sets are not under LSL_DATA_ROOT on this host")
+@pytest.mark.parametrize("stem", ["vid0_1", "vid3_0", "vid598_1"])
+def test_residual_matches_gate_reader_on_real_files(stem):
+    """The same equality on files of the real residual chip set (validation chips only)."""
+    from localizer.gate import residual_dataset as rd
+    for arm in ("a1", "a3"):
+        r, v = cd.read_residual_chip(REAL_RES, arm, stem)
+        gr, gv, _ = rd.load_residual(REAL_RES, arm.upper(), stem)
+        np.testing.assert_array_equal(r, gr)
+        np.testing.assert_array_equal(v, gv)
+        assert (r[~v] == 0).all()
+
+
+def test_split_ranges_counts_disjoint_and_ordered(tmp_path):
+    """The three ranges give their counts, no index in two of them, in index order whatever the listing order."""
+    chips, _ = make_sets(tmp_path, list(range(12)), shape=(2, 4, 4))
+    tr = cd.chip_stems(chips, 6, 9)
+    dv = cd.chip_stems(chips, 0, 3)
+    rs = cd.chip_stems(chips, 10, 11)
+    assert (len(tr), len(dv), len(rs)) == (4, 4, 2)
+    sets = [set(i for i, _ in s) for s in (tr, dv, rs)]
+    assert not (sets[0] & sets[1]) and not (sets[0] & sets[2]) and not (sets[1] & sets[2])
+    for s in (tr, dv, rs):
+        assert [i for i, _ in s] == sorted(i for i, _ in s)
+    # String order of the files would put vid10 before vid2; index order does not.
+    assert [i for i, _ in cd.chip_stems(chips, 0, 11)] == list(range(12))
+
+
+@pytest.mark.skipif(not (REAL_CHIPS / "data_all").is_dir(), reason="no layered v2 chip set on this host")
+def test_split_sizes_on_the_real_set():
+    """spec_0005 D5: 1800 training, 600 validation chips; the test set's range is listed, not read."""
+    assert len(cd.chip_stems(REAL_CHIPS, 600, 2399)) == 1800
+    assert len(cd.chip_stems(REAL_CHIPS, 0, 599)) == 600
+    assert len(cd.chip_stems(REAL_CHIPS, 2400, 2999)) == 600
+
+
+def test_only_the_input_reaches_the_model(tmp_path):
+    """The tensor handed to the model is the input alone, one channel; nothing else of the item is a tensor input."""
+    from localizer.segmenter import chip_train as ct
+    chips, res = make_sets(tmp_path, [0, 1])
+    seen = []
+
+    class Spy(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.w = torch.nn.Parameter(torch.zeros(1))
+
+        def forward(self, *args, **kwargs):
+            seen.append((args, kwargs))
+            return args[0] * self.w
+
+    ds = cd.LayeredChipDataset(chips, res, "a3", (0, 1), 16.0)
+    loader = cd.make_chip_loader(ds, 2, 0, shuffle=False)
+    ct.evaluate(Spy(), loader, torch.device("cpu"), torch.tensor([2.0]), 0.5)
+    assert len(seen) == 1
+    args, kwargs = seen[0]
+    assert len(args) == 1 and not kwargs
+    assert args[0].shape == (2, 1) + SHAPE
+    batch = next(iter(loader))
+    assert torch.equal(args[0], batch["input"])
+
+
+def test_fail_loud(tmp_path):
+    """A bad input configuration, a range outside the set, a residual whose shape or type is not the record's raise
+    and name it."""
+    chips, res = make_sets(tmp_path, [0, 1, 2])
+    with pytest.raises(ValueError, match="arm must be one of"):
+        cd.LayeredChipDataset(chips, res, "a2", (0, 2), 16.0)
+    with pytest.raises(ValueError, match=r"lies outside the chip set.*first 3"):
+        cd.chip_stems(chips, 0, 5)
+    with pytest.raises(ValueError, match="lo <= hi"):
+        cd.chip_stems(chips, 2, 1)
+    np.save(res / "data_a1" / "vid1_1.npy", np.zeros((16, 32, 32), np.float32))
+    with pytest.raises(ValueError, match=r"a1 vid1_1: residual is float32"):
+        cd.read_residual_chip(res, "a1", "vid1_1")
+    np.save(res / "data_a3" / "vid2_1.npy", np.zeros((16, 32, 31), np.float16))
+    with pytest.raises(ValueError, match=r"a3 vid2_1: residual is float16 \(16, 32, 31\)"):
+        cd.read_residual_chip(res, "a3", "vid2_1")
+    with pytest.raises(ValueError, match="residual input configuration must be one of"):
+        cd.read_residual_chip(res, "raw", "vid1_1")
+
+
+# --- A block of a training chip set, read from its index file (spec_0005 Note 3 item 5; spec_0006 Note 1) ---
+
+def write_block_index(chip_root: Path, n: int, name: str = "chip_index_A.csv", js: list[int] | None = None,
+                      stems: dict[int, str] | None = None) -> Path:
+    """Write a block's index file at a chip set's root: ``j``, ``stem``, ``block``, ``label``, one row a chip.
+
+    The stems are the chip files' own unless ``stems`` overrides one; ``js``
+    replaces the ``j`` column (a fail-loud case writes a gap).
+    """
+    js = list(range(n)) if js is None else js
+    found = {int(p.stem.split("_")[0][3:]): p.stem for p in (chip_root / "data_all").glob("vid*.npy")}
+    lines = ["j,stem,block,label"]
+    for j in js:
+        stem = (stems or {}).get(j, found.get(j, f"vid{j}_1"))
+        lines.append(f"{j},{stem},A,{stem[-1]}")
+    path = chip_root / name
+    path.write_text("\n".join(lines) + "\n")
+    return path
+
+
+def test_training_block_is_the_index_files_range_and_ignores_higher_j(tmp_path):
+    """The block is [0, N) of its list, with the list's sha256; chips of higher j and a later block's list in the
+    same folders change neither the range nor the hash, and the loader reads exactly the block's chips."""
+    chips, res = make_sets(tmp_path / "train", list(range(8)))
+    path = write_block_index(chips, 6)
+    blk = cd.training_block(chips, res, "a3", "chip_index_A.csv")
+    assert (blk.n_chips, blk.index_range, blk.index_path) == (6, (0, 5), str(path))
+    assert blk.record() == {"index_file": str(path), "index_sha256": blk.index_sha256, "n_chips": 6,
+                            "index_range": [0, 5]}
+    # Block B promoted beside it: more chips of higher j, and its own list.
+    make_sets(tmp_path / "train", [8, 9, 10], seed=3)
+    write_block_index(chips, 11, name="chip_index_B.csv", js=list(range(6, 11)))
+    again = cd.training_block(chips, res, "a3", "chip_index_A.csv")
+    assert again == blk
+    for arm in cd.ARMS:
+        ds = cd.LayeredChipDataset(chips, res, arm, again.index_range, 16.0)
+        assert [i for i, _ in ds.chips] == list(range(6))
+    # The raw input configuration needs no residual set.
+    assert cd.training_block(chips, None, "raw", "chip_index_A.csv").index_range == (0, 5)
+
+
+def test_training_block_fails_loud(tmp_path):
+    """A missing or empty list, a first column that is not j, a gap or a non-integer in j, a stem that is not the
+    file's, a missing chip file, or a bad name raise and name the value."""
+    chips, res = make_sets(tmp_path / "train", list(range(5)))
+    with pytest.raises(ValueError, match=r"no training index file .*chip_index_A\.csv"):
+        cd.training_block(chips, res, "a3", "chip_index_A.csv")
+    (chips / "chip_index_A.csv").write_text("stem,j\nvid0_1,0\n")
+    with pytest.raises(ValueError, match=r"the first column must be 'j'; header is \['stem', 'j'\]"):
+        cd.training_block(chips, res, "a3", "chip_index_A.csv")
+    (chips / "chip_index_A.csv").write_text("j,stem\n")
+    with pytest.raises(ValueError, match="lists no chip"):
+        cd.training_block(chips, res, "a3", "chip_index_A.csv")
+    write_block_index(chips, 0, js=[0, 1, 3])
+    with pytest.raises(ValueError, match="j is not contiguous from 0: row 3 holds j=3, expected 2"):
+        cd.training_block(chips, res, "a3", "chip_index_A.csv")
+    (chips / "chip_index_A.csv").write_text("j,stem\n0,vid0_1\nx,vid1_1\n")
+    with pytest.raises(ValueError, match="row 2 holds j='x', not an integer"):
+        cd.training_block(chips, res, "a3", "chip_index_A.csv")
+    write_block_index(chips, 3, stems={1: "vid1_0"})
+    with pytest.raises(ValueError, match=r"j=1 lists stem 'vid1_0'; the chip file is vid1_1\.npy"):
+        cd.training_block(chips, res, "a3", "chip_index_A.csv")
+    write_block_index(chips, 7)    # j 5 and 6 have no volume
+    with pytest.raises(ValueError, match=r"index range \[0, 6\] lies outside the chip set .*first 5"):
+        cd.training_block(chips, res, "a3", "chip_index_A.csv")
+    write_block_index(chips, 5)
+    (chips / "label_msk" / "vid2_1_mask.npy").unlink()
+    with pytest.raises(ValueError, match=r"1 chip files missing, first .*label_msk/vid2_1_mask\.npy"):
+        cd.training_block(chips, res, "raw", "chip_index_A.csv")
+    chips2, res2 = make_sets(tmp_path / "train2", list(range(3)))
+    write_block_index(chips2, 3)
+    (res2 / "data_a3" / "vid1_1.npy").unlink()
+    assert cd.training_block(chips2, res2, "a1", "chip_index_A.csv").n_chips == 3   # a1 does not read data_a3
+    with pytest.raises(ValueError, match=r"first .*data_a3/vid1_1\.npy"):
+        cd.training_block(chips2, res2, "a3", "chip_index_A.csv")
+    with pytest.raises(ValueError, match="reads residual chips; the training residual root is None"):
+        cd.training_block(chips2, None, "a1", "chip_index_A.csv")
+    with pytest.raises(ValueError, match="must be a file name at the chip set's root"):
+        cd.training_block(chips2, res2, "raw", "sub/chip_index_A.csv")
+
+
+# --- spec_0005 Note 6 item 4: the oversampling flags of a 0/1 column of a block's index file --------------------
+
+
+def write_marked_index(chip_root: Path, n: int, marked: set[int], name: str = "chip_index_A.csv",
+                       column: str = "holds_followed", values: dict[int, str] | None = None) -> Path:
+    """Write a block's index file with a 0/1 column: ``j``, ``stem``, ``block``, ``label``, ``column``.
+
+    Chip ``j`` holds 1 in ``column`` when ``j`` is in ``marked``; ``values``
+    overrides the text of a row (a fail-loud case writes ``2`` or nothing).
+    """
+    found = {int(p.stem.split("_")[0][3:]): p.stem for p in (chip_root / "data_all").glob("vid*.npy")}
+    lines = [f"j,stem,block,label,{column}"]
+    for j in range(n):
+        stem = found.get(j, f"vid{j}_1")
+        v = (values or {}).get(j, "1" if j in marked else "0")
+        lines.append(f"{j},{stem},A,{stem[-1]},{v}")
+    path = chip_root / name
+    path.write_text("\n".join(lines) + "\n")
+    return path
+
+
+def test_block_marks_read_the_column_in_j_order(tmp_path):
+    """The flags are the column's 0/1 values in j order, for the block's chips; rows of other columns do not
+    count."""
+    chips, res = make_sets(tmp_path / "train", list(range(6)))
+    write_marked_index(chips, 6, {1, 4})
+    blk = cd.training_block(chips, res, "a3", "chip_index_A.csv")
+    m = cd.block_marks(blk, "holds_followed")
+    assert m.dtype == bool and m.tolist() == [False, True, False, False, True, False]
+    write_marked_index(chips, 6, set())
+    blk0 = cd.training_block(chips, res, "a3", "chip_index_A.csv")
+    assert not cd.block_marks(blk0, "holds_followed").any()
+
+
+def test_block_marks_fail_loud(tmp_path):
+    """A file changed since the block was read, a missing column, or a value that is not 0 or 1 raises and names
+    it."""
+    chips, res = make_sets(tmp_path / "train", list(range(4)))
+    write_marked_index(chips, 4, {2})
+    blk = cd.training_block(chips, res, "raw", "chip_index_A.csv")
+    with pytest.raises(ValueError, match="has no column 'followed'"):
+        cd.block_marks(blk, "followed")
+    write_marked_index(chips, 4, {3})          # same range, other flags: not the file the block was read from
+    with pytest.raises(ValueError, match="the block was read from a file of sha256"):
+        cd.block_marks(blk, "holds_followed")
+    for bad, shown in (("2", "'2'"), ("", "''"), ("1.0", "'1.0'")):
+        write_marked_index(chips, 4, {2}, values={1: bad})
+        b = cd.training_block(chips, res, "raw", "chip_index_A.csv")
+        with pytest.raises(ValueError, match=f"column 'holds_followed' must hold 0 or 1; j=1 holds {shown}"):
+            cd.block_marks(b, "holds_followed")
+
+
+# --- spec_0005 Note 10 (D15, D16): one model given a multi-channel early-fusion input ------------------
+
+
+def test_arm_lists_channels_and_inputs():
+    """The single-channel input configurations are D1's three with one channel; raw_a3 has 3 channels and raw_a3_a1
+    has 5, in D15's order; an unknown input configuration raises naming it."""
+    assert cd.ARMS == ("raw", "a1", "a3") and cd.ALL_ARMS == ("raw", "a1", "a3", "raw_a3", "raw_a3_a1")
+    assert cd.RESIDUAL_ARMS == ("a1", "a3")
+    for arm in cd.ARMS:
+        assert cd.arm_channels(arm) == 1 and cd.arm_inputs(arm) == (arm,)
+    assert cd.arm_residuals("raw") == () and cd.arm_residuals("a1") == ("a1",)
+    assert (cd.arm_inputs("raw_a3"), cd.arm_residuals("raw_a3"), cd.arm_channels("raw_a3")) == (("raw", "a3"),
+                                                                                                ("a3",), 3)
+    assert (cd.arm_inputs("raw_a3_a1"), cd.arm_residuals("raw_a3_a1"),
+            cd.arm_channels("raw_a3_a1")) == (("raw", "a3", "a1"), ("a3", "a1"), 5)
+    for f in (cd.arm_channels, cd.arm_inputs, cd.arm_residuals, cd.check_arm):
+        with pytest.raises(ValueError, match="'raw_a1'"):
+            f("raw_a1")
+
+
+@pytest.mark.parametrize("arm", ["raw_a3", "raw_a3_a1"])
+def test_multi_input_item_holds_each_single_arms_input_and_valid_in_d15_order(arm, tmp_path):
+    """Each data channel of an early-fusion item equals the single-channel input configuration's input for the same
+    chip, bit for bit; each "where" channel is that configuration's valid as 1.0 or 0.0; valid is all True; the
+    ground truth is the raw configuration's; the order is D15's (raw; A3; [A1]; where A3; [where A1]). Present and
+    absent chips, with the fixture's A1 and A3 masks, which differ (a column band and a row band with the first and
+    last frame), so a swapped channel would fail."""
+    chips, res = make_sets(tmp_path, [0, 1, 2, 3])
+    ds = cd.LayeredChipDataset(chips, res, arm, (0, 3), 16.0)
+    singles = {a: cd.LayeredChipDataset(chips, res, a, (0, 3), 16.0) for a in cd.ARMS}
+    order = {"raw_a3": [("input", "raw"), ("input", "a3"), ("valid", "a3")],
+             "raw_a3_a1": [("input", "raw"), ("input", "a3"), ("input", "a1"), ("valid", "a3"), ("valid", "a1")]}[arm]
+    for i in range(4):
+        it = ds[i]
+        assert it["input"].dtype == np.float32 and it["input"].shape == (len(order),) + SHAPE
+        assert it["valid"].dtype == bool and it["valid"].shape == (1,) + SHAPE and it["valid"].all()
+        for c, (field, a) in enumerate(order):
+            want = singles[a][i][field][0]
+            np.testing.assert_array_equal(it["input"][c], want.astype(np.float32))
+        ref = singles["raw"][i]
+        np.testing.assert_array_equal(it["truth"], ref["truth"])
+        assert (it["stem"], it["idx"], it["label"]) == (ref["stem"], ref["idx"], ref["label"])
+        # The two residual masks differ in the fixture, so the order of the "where" channels is seen.
+        assert not np.array_equal(singles["a1"][i]["valid"], singles["a3"][i]["valid"])
+        assert set(np.unique(it["input"][len(cd.arm_inputs(arm)):])) <= {0.0, 1.0}
+
+
+def test_multi_input_loader_batches_b_c_t_h_w(tmp_path):
+    """Through the loader an early-fusion batch is (B, C, T, H, W) with ground truth and valid (B, 1, T, H, W)."""
+    chips, res = make_sets(tmp_path, [0, 1, 2, 3])
+    for arm, c in (("raw_a3", 3), ("raw_a3_a1", 5)):
+        b = next(iter(cd.make_chip_loader(cd.LayeredChipDataset(chips, res, arm, (0, 3), 16.0), 2, 0, False)))
+        assert tuple(b["input"].shape) == (2, c) + SHAPE and b["input"].dtype == torch.float32
+        assert tuple(b["truth"].shape) == (2, 1) + SHAPE and tuple(b["valid"].shape) == (2, 1) + SHAPE
+
+
+def test_multi_input_arms_fail_loud_and_need_their_residual_files(tmp_path):
+    """An early-fusion input configuration without a residual root raises; its training block needs every residual
+    among its inputs: a missing A1 file stops raw_a3_a1 and not raw_a3."""
+    chips, res = make_sets(tmp_path / "train", list(range(4)))
+    write_block_index(chips, 4)
+    for arm in ("raw_a3", "raw_a3_a1"):
+        with pytest.raises(ValueError, match="reads residual chips"):
+            cd.LayeredChipDataset(chips, None, arm, (0, 3), 16.0)
+        with pytest.raises(ValueError, match="reads residual chips"):
+            cd.training_block(chips, None, arm, "chip_index_A.csv")
+        assert cd.training_block(chips, res, arm, "chip_index_A.csv").n_chips == 4
+    (res / "data_a1" / "vid2_1.npy").unlink()
+    assert cd.training_block(chips, res, "raw_a3", "chip_index_A.csv").n_chips == 4
+    with pytest.raises(ValueError, match="data_a1"):
+        cd.training_block(chips, res, "raw_a3_a1", "chip_index_A.csv")

@@ -1,7 +1,7 @@
 """Tests for the multi_target_swarm_128 dataset (spec §6).
 
 Covers the six required tests from
-documents/specs/multi_target_swarm_128_dataset_spec.md §6:
+Specs/multi_target_swarm_128_dataset_spec.md §6:
 
 - 6.1: test_swarm_grf_128_n_distribution
 - 6.2: test_swarm_grf_128_fraction_distribution_shape
@@ -162,7 +162,7 @@ def test_swarm_grf_128_n_distribution(tmp_path: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
-# 6.2 -- per-scene non-empty-chip fraction distribution shape
+# 6.2 -- per-scene fraction of non-empty sampler grid cells, distribution shape
 # ---------------------------------------------------------------------------
 
 def test_swarm_grf_128_fraction_distribution_shape(tmp_path: Path) -> None:
@@ -278,8 +278,8 @@ def test_swarm_grf_128_field_contiguity(tmp_path: Path) -> None:
 
 def test_swarm_grf_128_count_gradient(tmp_path: Path) -> None:
     """Spec §6.4: per-chip target count tracks the GRF field value
-    (linear-by-field-value mapping in _sample_grf_cluster_targets Stage D).
-    Spearman rho across all non-empty chips pooled across 300 scenes is
+    (linear-by-field-value mapping in _sample_grf_cluster_targets step D).
+    Spearman rho across all non-empty sampler grid cells aggregated across 300 scenes is
     positive and significant (rho > 0.3, p < 0.001).
 
     Reduced threshold vs v2 (rho > 0.5): count range [1, 3] gives less

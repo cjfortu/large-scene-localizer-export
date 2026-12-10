@@ -1,0 +1,41 @@
+# One-frame local-contrast baseline (non-learned, spec_0002 D13).
+# Code: src/localizer/gate/one_frame_contrast.py.
+#
+# Per D14 every value here is argued from sensor facts only: the frame size,
+# the PSF width, the read noise and the bit depth. No value was read from or
+# fitted to the dataset's scene statistics.
+
+# Gaussian PSF full width at half maximum, px. Sensor fact. sigma = 0.849 px.
+psf_fwhm_px: 2.0
+
+# White Gaussian read noise, counts (1 sigma). Sensor fact. The score divides
+# by this, so pure read noise scores with unit standard deviation.
+read_noise_counts: 16.0
+
+# Inner radius of the background ring, px. A point at the centre pixel puts
+# 0.65 percent of its flux at r >= 3 px (pixel-integrated Gaussian, sigma
+# 0.849 px), and a point at a pixel corner 1.9 percent, so the ring measures
+# the background and not the target. 2.5 px would double the leak (1.2
+# percent) for no gain in locality.
+inner_radius_px: 3.0
+
+# Outer radius of the background ring, px. 3 <= r <= 6 holds 88 pixel
+# centres, so the ring mean adds 1/88 to the kernel's noise power and the
+# score's noise sigma is 1.055x that of the PSF term alone (5 px: 56 pixels,
+# 1.085x; 7 px: 124 pixels, 1.039x). 6 px keeps the background estimate
+# within 3 PSF FWHM of the pixel; a larger ring buys under 2 percent of noise
+# and lets curvature of the background (anything a ring cannot cancel beyond
+# a linear ramp) grow with the square of the radius.
+outer_radius_px: 6.0
+
+# Peak window half-size, px: a peak is the maximum of its 5 x 5 window. Two
+# points closer than one PSF FWHM (2 px) are not resolved by the sensor, so
+# a window of +/- 2 px keeps one peak per resolvable source and no more.
+peak_radius_px: 2
+
+# Lowest peak score, read-noise sigma. A 64 x 512 x 512 volume holds 1.68e7
+# pixels; under pure read noise the score is Gaussian with unit sigma, and
+# P(score >= 5) = 2.9e-7 gives at most about 5 noise peaks per volume (fewer,
+# since the score is spatially correlated and only local maxima count). 4
+# sigma would allow up to about 530.
+peak_floor: 5.0

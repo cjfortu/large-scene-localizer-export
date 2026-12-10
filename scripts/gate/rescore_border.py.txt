@@ -1,20 +1,22 @@
-"""Border-flood attribution + interior-only localization re-score (v0.10).
+"""Attribution of the border's high false-positive rate + interior-only localization re-score (v0.10).
 
 INFERENCE-ONLY diagnostic (no training, no backward, no checkpoint/code mutation).
 Follow-up to scripts/gate/rescore_percell.py (then rescore_v0_10_percell_coverage.py, commit c4aa080), which found
-the gate's positives are dominated by a content-independent perimeter frame.
+that the positive predictions of the Stage 1 region-proposal model are dominated by a content-independent
+perimeter frame.
 
-Part 1 - content-dependence map: per 8x8 cell, P(flag|present), P(flag|absent),
-         and contrast = P(flag|present) - P(flag|absent). Artifact cells fire in
-         both (contrast~0); signal cells fire more on present (contrast>0).
+Part 1 - content-dependence map: per 8x8 cell, P(pos|present), P(pos|absent)
+         (pos: the cell is predicted positive), and contrast = P(pos|present) -
+         P(pos|absent). Artifact cells are predicted positive in both (contrast~0);
+         signal cells are predicted positive more often on present (contrast>0).
 Part 2 - interior-only re-score: drop the outer ring (keep interior 6x6=36 cells)
-         for truth AND prediction; recompute caught-rate, strict per-cell recall,
-         absent-FP load, and the border-only-target fairness count.
+         for ground truth AND prediction; recompute scene-level recall, per-cell recall,
+         false-positive (FP) cells per absent scene, and the border-only-target fairness count.
 Part 3 - seam attribution: (3.1) measure the input border-ring vs interior motion
-         (mean |frame-diff|) on a sample, as an 8x8 map to overlay on P(flag|absent);
+         (mean |frame-diff|) on a sample, as an 8x8 map to overlay on P(pos|absent);
          (3.2) input-border ablation - blank the input outer 64px band (maps to the
-         outer cell ring) and re-run inference; if the perimeter prediction flood
-         vanishes it is input-content driven (data fix), if it persists it is an
+         outer cell ring) and re-run inference; if the perimeter's high false-positive
+         rate vanishes it is input-content driven (data fix), if it persists it is an
          architectural boundary effect (architecture fix).
 
 Native grid 32x128x128; cell = 16x16 voxels => 8x8=64 cells. Outer cell ring maps
@@ -259,7 +261,8 @@ def main() -> int:
             b1_model = model
         results[arm] = r
         print(f"  {arm}: ring P(abs)={r['ring_mean_P_absent']:.3f} ring contrast={r['ring_mean_contrast']:.3f} "
-              f"| INT caught={r['interior_caught_rate_scoreable']:.3f} INT recall={r['interior_strict_recall']:.3f} "
+              f"| INT sceneRecall={r['interior_caught_rate_scoreable']:.3f} "
+              f"INT recall={r['interior_strict_recall']:.3f} "
               f"INT absFP mean={r['interior_absent_flagged_mean']:.2f} p95={r['interior_absent_flagged_p95']:.1f} "
               f"border-only-tgt={r['interior_border_only_target_count']}")
 
@@ -274,13 +277,13 @@ def main() -> int:
         print(f"  {tag}: ring {a['ring_cells_orig_mean']:.2f} -> {a['ring_cells_blanked_mean']:.2f} | "
               f"interior {a['interior_cells_orig_mean']:.2f} -> {a['interior_cells_blanked_mean']:.2f}")
 
-    print("--- anchor (B1 interior) ---", flush=True)
+    print("--- reference measurement (B1 interior) ---", flush=True)
     anchors = anchor_interior(b1_model, dataset, device)
 
     payload = {
         "meta": {"threshold": THRESHOLD, "grid": "8x8", "interior": "6x6 (drop outer ring)",
                  "input_band_px": INPUT_BAND, "build": BUILD, "data_root": args.data_root,
-                , "note_generator": "swarm generator uses border CLIPPING, not toroidal wrap"},
+                 "note_generator": "swarm generator uses border CLIPPING, not toroidal wrap"},
         "results": results, "input_motion_part3_1": motion,
         "border_ablation_part3_2": ablation, "anchors_B1_interior": anchors,
     }

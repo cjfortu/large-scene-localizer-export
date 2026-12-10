@@ -1,0 +1,17 @@
+"""Generate layered scenes (spec_0002, spec_0003) from a YAML config, e.g. configs/data/layered_512_v2.yaml.
+
+Thin wrapper around ``localizer.synth.layered.main``. BLAS is held to one
+thread per process before NumPy loads, so each worker uses one core and the
+worker count alone sets the parallelism. Run with ``--help`` for the
+arguments.
+"""
+
+import os
+
+for _var in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
+    os.environ.setdefault(_var, "1")
+
+from localizer.synth.layered import main  # noqa: E402
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,84 @@
+"""The stand-in end-to-end run's score of the ``raw`` model on every validation chip
+(brief_0019 Note 2 item 1).
+
+The non-learned baselines need the front end's A1 and A3 residuals, so a chip
+whose scene the front end refused has no evaluation region common to every
+baseline, and a model scored over that region scores such a chip not at all.
+The ``raw`` model reads the chip alone. These tests hold that the end-to-end
+run's step asks the scorer for every validation chip with no common
+evaluation region and no regions, and that the scorer, given those
+arguments, scores a chip that has no residual file over every voxel of it.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from tests.segmenter.test_score_chips import CHIP, N_T, _ScaleModel, _tiny_sets, sc
+from tests.synth.test_walk_stand_in import _module
+
+
+def _args(tmp_path: Path, d: dict) -> list[str]:
+    """The end-to-end run's arguments for the step, on the tiny chip set, with one fake checkpoint file."""
+    w = _module("walk_stand_in")
+    ckpt = tmp_path / "ep002.pth"
+    ckpt.write_bytes(b"ep002")
+    base = ["--chips-dir", str(d["chips"]), "--residual-dir", str(d["res"]), "--scenes-dir", str(d["scenes"]),
+            "--workers", "1"]
+    return w.raw_every_dev_chip_args(base, [0, 1], ckpt, "cpu", 1, tmp_path / "scores")
+
+
+def test_the_step_asks_for_every_development_chip_with_no_region(tmp_path):
+    """Every validation index, refused ones included, the raw input configuration, and neither
+    region option."""
+    w = _module("walk_stand_in")
+    args = w.raw_every_dev_chip_args(["--workers", "2"], [0, 1, 2, 3], tmp_path / "ep002.pth", "cpu", 2,
+                                     tmp_path / "out")
+    a = sc.build_parser().parse_args(args)
+    assert a.indices == "0-3" and a.arm == "raw" and a.checkpoint == str(tmp_path / "ep002.pth")
+    assert a.common_region is None and a.regions is None
+    assert a.batch_size == 2 and a.device == "cpu" and a.out_dir == str(tmp_path / "out")
+
+
+def test_a_chip_with_no_residual_is_scored_over_the_whole_chip(tmp_path, monkeypatch):
+    """Chip 0's residual files are removed, as for a refused scene; the raw model still scores both chips.
+
+    Each line has no common evaluation region and no regions, and its voxel
+    counts are over the whole chip (``N_T * CHIP * CHIP`` voxels). The summary
+    aggregates both chips. The model is ``_ScaleModel`` (a gain of 1 on the
+    chip), so the test needs no trained weights.
+    """
+    d = _tiny_sets(tmp_path / "data")
+    for sub in ("data_a1", "data_a3"):
+        (d["res"] / sub / "vid0_1.npy").unlink()
+    (d["res"] / "front_end" / "vid0_1.npz").unlink()
+    fake = _ScaleModel({"ep002": 1.0})
+    monkeypatch.setattr(sc, "load_model", fake)
+    sc.main(_args(tmp_path, d))
+    assert fake.loaded == ["ep002.pth"]
+    lines = [json.loads(x) for x in (tmp_path / "scores" / "per_chip.jsonl").read_text().splitlines()]
+    assert sorted(x["idx"] for x in lines) == [0, 1]
+    for x in lines:
+        assert x["common_region"] is None and "regions" not in x
+        rec = x["sources"]["S3_raw"]
+        assert rec["common"] is None and rec["voxels_common"] is None
+        assert rec["voxels"]["voxels"] == N_T * CHIP * CHIP
+    present = next(x for x in lines if x["idx"] == 0)
+    assert np.sum(present["sources"]["S3_raw"]["tf_counted"]) > 0
+    summ = tmp_path / "summary.json"
+    sc.main(["--summarize", str(tmp_path / "scores" / "per_chip.jsonl"), "--out", str(summ)])
+    assert summ.is_file() and (tmp_path / "summary_lead.md").is_file()
+
+
+def test_the_references_cannot_score_that_chip(tmp_path):
+    """The baselines need the residual chip, so the same set fails for the baselines: the reason
+    for the step."""
+    d = _tiny_sets(tmp_path / "data")
+    (d["res"] / "data_a1" / "vid0_1.npy").unlink()
+    sets = ["--chips-dir", str(d["chips"]), "--residual-dir", str(d["res"]), "--scenes-dir", str(d["scenes"])]
+    with pytest.raises(FileNotFoundError, match="vid0_1"):
+        sc.main(sets + ["--indices", "0-1", "--out-dir", str(tmp_path / "refs"), "--workers", "1"])

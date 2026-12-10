@@ -1,4 +1,6 @@
 > **Scrubbed copy.** Source: the originating repository's dataset spec at commit `42fe7b3`. Host names, storage paths and process notes from the originating compute environment were replaced with generic terms ("node 1-3", "shared storage", `$LSL_DATA_ROOT`); file paths were mapped to the current layout (`src/localizer/synth/swarm.py`, `configs/data/`, `scripts/data/generate.py`), but line-number references still point at the pre-reorganization files. The generation recipe, parameters, seeds and rationale are unchanged. Shell commands below are records of how the set was originally produced; for current, copy-pasteable commands see `docs/data.md`, which is authoritative where the two differ.
+>
+> **Names.** In this copy a *sampler grid cell*, or *grid cell*, is one square of the target sampler's grid over the scene, `chip_size` px on a side; the record calls it a *chip*, and the text below still does in places. A *target* is one generated moving object (a mover). *Present* and *absent* scenes are target-present and target-absent scenes: the positive and negative samples. A stage with a number is a stage of the cascade, and Step A to Step D (the record's Stage A to Stage D) are the steps of the `grf_cluster` sampler. Stage and smoke test are defined in [the glossary](../glossary.md).
 
 # Multi-target swarm 1024×1024×64 dataset spec — v2 (GRF-clustered)
 
@@ -23,12 +25,12 @@ and changes only the **target-presence and spatial-distribution
 sampler**:
 
 - **75% target-present, 25% target-absent** (was 50/50).
-- **Per-scene non-empty-chip fraction `p ~ Beta(2, 5)` scaled to
+- **Per-scene non-empty grid-cell fraction `p ~ Beta(2, 5)` scaled to
   `[1/10, 2/3]`** (was Uniform on `[24/64, 40/64]`). Right-skewed
   toward sparse scenes; rare-but-present dense scenes; the modal
   scene is sparse-to-moderate.
-- **Spatial clustering of non-empty chips via a Gaussian random
-  field (GRF) over the 8×8 chip grid** (was uniform-without-replacement
+- **Spatial clustering of non-empty grid cells via a Gaussian random
+  field (GRF) over the 8×8 sampler grid** (was uniform-without-replacement
   scatter). Direct-covariance method with an anisotropic-capable
   kernel; production setting `[ℓ_y, ℓ_x] = [1.5, 1.5]` chips
   (isotropic). The GRF + threshold mechanism gives contiguous
@@ -37,10 +39,10 @@ sampler**:
   (linear-by-field-value mapping into `[1, 10]` plus Gaussian
   noise σ=1, rounded and clipped), so cluster cores carry more
   targets than cluster edges. Per-chip count is no longer uniform
-  across non-empty chips.
+  across non-empty grid cells.
 
-**Why:** the v1 sampler produced scenes that, at the per-scene chip-
-level, looked like a uniform salt-shaker pattern (k non-empty chips
+**Why:** the v1 sampler produced scenes that, at the per-scene grid-cell
+level, looked like a uniform salt-shaker pattern (k non-empty grid cells
 out of 64 scattered without replacement, with `k` tightly concentrated
 around 32). This does not reflect the operational regime of overhead
 persistent surveillance, where target density varies sharply across a
@@ -49,8 +51,8 @@ empty rural / undeveloped tracts. A Stage 1 region-proposal model
 trained on uniformly-scattered chips never has to learn to produce
 contrast between populated and unpopulated regions of the *same*
 scene, which is exactly the operational signal a heatmap-based
-region proposer needs to deliver. v2 reshapes the per-scene chip-
-density distribution to mirror this structure: most scenes are
+region-proposal method needs to deliver. v2 reshapes the per-scene
+grid-cell density distribution to mirror this structure: most scenes are
 sparse with one or two clusters of activity; some are dense; some
 are entirely empty. The GRF mechanism makes the spatial clusters
 contiguous rather than scattered. The Beta(2,5) shape on per-scene
@@ -199,7 +201,7 @@ location:
    identifies the dataset by directory path, not by content. Keeping
    v1 around at a separate path would invite accidental cross-version
    training runs, with no benefit.
-3. Per the user's framing, the v1 dataset's on-disk artifacts have no
+3. Per the project owner's framing, the v1 dataset's on-disk artifacts have no
    research value once v2 is generated. The v1 specifics relevant to
    the project history are captured in commits `db104ee` (v1 spec),
    `7a854ff` (v1 handoff), `0f8fee1` (v1 generator code), and the
@@ -290,7 +292,7 @@ to save generation wall and disk.
 whoever launches the bulk run must verify each node's
 node-local storage has ≥150 GiB free (post-v1-deletion) AND the shared storage
 has ≥400 GiB free (post-v1-deletion) before launching. Abort the
-launch and surface to the user if preflight fails — there's no
+launch and surface to the project owner if preflight fails — there's no
 graceful in-flight recovery from a disk-full failure on a
 1000-scene worker.
 
@@ -331,13 +333,13 @@ The dataset is designed so that the per-scene chip-level structure,
 across a tiling of the 1024² scene into 64 non-overlapping 128²
 chips, **varies sharply scene-to-scene**:
 
-- **Per-scene non-empty-chip fraction `p` is drawn from a right-
+- **Per-scene non-empty grid-cell fraction `p` is drawn from a right-
   skewed distribution on `[1/10, 2/3]`.** Most scenes are sparse
   (p typically 15–30%); a long-tail of dense scenes exists
   (p approaching 2/3); the absolute floor is 1/10 (6 non-empty
-  chips out of 64).
-- **The non-empty chips form contiguous spatial clusters**
-  ("urban patches") via a Gaussian random field over the 8×8 chip
+  grid cells out of 64).
+- **The non-empty grid cells form contiguous spatial clusters**
+  ("urban patches") via a Gaussian random field over the 8×8 sampler
   grid, rather than the v1 uniform-without-replacement scatter.
 - **Per-chip target count varies with the GRF field value**:
   chips at cluster cores carry more targets (up to 10); chips at
@@ -345,13 +347,13 @@ chips, **varies sharply scene-to-scene**:
   preserved from v1 but the *distribution* within that range is
   no longer uniform.
 
-**Sampler (`grf_cluster`, four-stage).** This is the algorithm the
+**Sampler (`grf_cluster`, four-step).** This is the algorithm the
 spec mandates. Run once per target-present scene. RNG draw order
 is specified explicitly in §3.2.1 to preserve cross-node
 reproducibility (the same property v1 had, extended to the new
 draws).
 
-#### Stage A — draw per-scene non-empty-chip fraction `p`.
+#### Step A — draw per-scene non-empty grid-cell fraction `p`.
 
 Draw `u ~ Beta(α=2, β=5)`, then rescale to `[p_lo, p_hi] = [1/10, 2/3]`:
 
@@ -362,12 +364,12 @@ p = p_lo + u · (p_hi - p_lo)
 `Beta(2, 5)` has mode `(α-1)/(α+β-2) = 1/5 = 0.2`, mean
 `α/(α+β) ≈ 0.286`, and right tail extending to 1. Rescaled to
 `[1/10, 2/3]`, this gives a mode at scaled fraction ≈ 0.213
-(k ≈ 14 non-empty chips out of 64), mean ≈ 0.262 (k ≈ 17), and
+(k ≈ 14 non-empty grid cells out of 64), mean ≈ 0.262 (k ≈ 17), and
 the upper tail reaches 0.667 (k = 43). The lower bound 1/10
 guarantees every target-present scene has at least ~6 non-empty
-chips.
+grid cells.
 
-Compute the realized integer non-empty chip count:
+Compute the realized integer non-empty grid-cell count:
 
 ```
 k = max(1, round(p · 64))
@@ -377,11 +379,11 @@ k = max(1, round(p · 64))
 a safety lower bound — `round(0.1 · 64) = 6` already, so the max
 clause is inert in practice given `p_lo = 1/10`.)
 
-#### Stage B — draw the Gaussian random field `f` over the 8×8 chip grid.
+#### Step B — draw the Gaussian random field `f` over the 8×8 sampler grid.
 
 The GRF mechanism is direct-covariance with an anisotropic-capable
 squared-exponential kernel. Let `n_chips_per_side = H // chip_size`
-(8 for the production config); the chip grid has `T_chips = 64`
+(8 for the production config); the sampler grid has `T_chips = 64`
 nodes indexed by `(i, j)` for `i, j ∈ {0, ..., 7}` (row, col).
 
 The covariance kernel between chip `(i, j)` and chip `(i', j')` is
@@ -416,18 +418,18 @@ over the 8×8 grid with the chosen correlation length. The mean of
 `f` is exactly zero by construction; the marginal variance at any
 chip is exactly 1 (since the diagonal of `K` is 1).
 
-#### Stage C — threshold the field to obtain the chip mask, sized exactly to `k`.
+#### Step C — threshold the field to obtain the grid-cell mask, sized exactly to `k`.
 
 Sort the 64 field values in descending order; pick the top `k` as
-the non-empty chips:
+the non-empty grid cells:
 
 ```
 chip_order = np.argsort(f)[::-1]       # indices of chips, highest-f first
 non_empty_chip_indices = chip_order[:k]
 ```
 
-This guarantees the realized non-empty-chip count is exactly `k`,
-matching the Stage-A draw. The mechanism decouples the GRF
+This guarantees the realized non-empty grid-cell count is exactly `k`,
+matching the Step A draw. The mechanism decouples the GRF
 correlation length from the fraction: the *field* controls *where*
 the populated chips cluster (via the kernel's correlation length);
 the *threshold* controls *how many*.
@@ -441,17 +443,17 @@ the per-scene `k` matches the per-scene `p` draw exactly, so the
 two RNG mechanisms (Beta for fraction, GRF for spatial structure)
 remain conceptually orthogonal.
 
-#### Stage D — assign per-chip target counts and place targets within each chip.
+#### Step D — assign per-cell target counts and place targets within each grid cell.
 
-For each non-empty chip, compute a field-value-driven mean count
+For each non-empty grid cell, compute a field-value-driven mean count
 `μ_c`, then draw a noisy realized count `m_c`.
 
 Let `f_min = min(f[non_empty_chip_indices])` and `f_max =
 max(f[non_empty_chip_indices])` (the smallest and largest field
-values *among the k non-empty chips* — these are the field values
+values *among the k non-empty grid cells* — these are the field values
 at the threshold and at the cluster core, respectively).
 
-For each non-empty chip with field value `f_c`:
+For each non-empty grid cell with field value `f_c`:
 
 ```
 # Linear-by-field-value mapping into [1, 10]:
@@ -463,8 +465,8 @@ else:
 m_c = clip(round(μ_c + ε_c), 1, 10)                 # integer in [1, 10]
 ```
 
-Per-chip target placement within the chip is identical to v1 §3.2
-Stage C: uniform within the chip's pixel extent with a `square_edge`-
+Per-cell target placement within the grid cell is identical to v1 §3.2
+Step C: uniform within the grid cell's pixel extent with a `square_edge`-
 pixel inset from the high-edge boundaries so the 2×2 target
 footprint stays inside the chip at placement time. The chip-to-
 pixel mapping is
@@ -499,7 +501,7 @@ Per target-present scene (`has_mover == 1`):
 4. **z** ← `rng.standard_normal(size=64)` for the GRF draw.
    Compute `f = L @ z`. Determine `non_empty_chip_indices` by
    `argsort(f)[::-1][:k]`.
-5. For each of the `k` non-empty chips, in the order they appear
+5. For each of the `k` non-empty grid cells, in the order they appear
    in `non_empty_chip_indices` (i.e., descending field value):
    a. **ε_c** ← `rng.normal(0, σ_count=1)`. Compute `μ_c` from the
       linear-by-field-value mapping, then `m_c = clip(round(μ_c + ε_c), 1, 10)`.
@@ -829,7 +831,7 @@ def _generate_video(
 ```
 
 **Change 4: New method `_sample_grf_cluster_targets`** — implements
-the four-stage sampler from §3.2. Pure-position sampling, no
+the four-step sampler from §3.2. Pure-position sampling, no
 rendering. Called **only** for target-present scenes (has_mover=1);
 target-absent scenes skip this method entirely per §3.2.1 step 3.
 Draws happen in the exact order specified in §3.2.1.
@@ -860,7 +862,7 @@ def _sample_grf_cluster_targets(
     n_chips_per_side = self.H // cs
     T_chips = n_chips_per_side * n_chips_per_side
 
-    # Stage A — Beta fraction draw. Note: `beta_param` (not `beta`)
+    # Step A — Beta fraction draw. Note: `beta_param` (not `beta`)
     # to avoid shadowing the scipy.stats.beta name should anyone
     # later import it into this module.
     alpha, beta_param = self.grf_fraction_beta
@@ -869,17 +871,17 @@ def _sample_grf_cluster_targets(
     p = p_lo + u * (p_hi - p_lo)
     k = max(1, int(round(p * T_chips)))
 
-    # Stage B — GRF field draw.
+    # Step B — GRF field draw.
     z = rng.standard_normal(size=T_chips)
     f = self._grf_chol_L @ z
 
-    # Stage C — threshold to exact k. non_empty_chip_indices is in
+    # Step C — threshold to exact k. non_empty_chip_indices is in
     # descending-field-value order, so subsequent iteration is also
     # in descending-field-value order (matches §3.2.1 step 5).
     chip_order = np.argsort(f)[::-1]
     non_empty_chip_indices = chip_order[:k]
 
-    # Stage D — per-chip count and per-target placement.
+    # Step D — per-cell count and per-target placement.
     f_at_non_empty = f[non_empty_chip_indices]
     f_min = float(f_at_non_empty.min())
     f_max = float(f_at_non_empty.max())
@@ -895,7 +897,7 @@ def _sample_grf_cluster_targets(
         else:
             mu_c = 0.5 * (lo_count + hi_count)  # degenerate case (k=1)
 
-        # Stage D noise draw (one per non-empty chip, in field-value-descending order).
+        # Step D noise draw (one per non-empty grid cell, in field-value-descending order).
         eps_c = float(rng.normal(0.0, self.grf_count_noise_sigma))
         m_c = int(np.clip(int(round(mu_c + eps_c)), lo_count, hi_count))
 
@@ -1096,9 +1098,9 @@ error (carries forward from v1).
 #
 # Structural changes vs v1:
 #   - target_sampler: grf_cluster (was chip_aware)
-#   - per-scene non-empty chip fraction: Beta(2,5) scaled to [1/10, 2/3]
+#   - per-scene non-empty grid-cell fraction: Beta(2,5) scaled to [1/10, 2/3]
 #     (was uniform on [24/64, 40/64])
-#   - spatial clustering of non-empty chips via 2D GRF (was uniform-without-replacement)
+#   - spatial clustering of non-empty grid cells via 2D GRF (was uniform-without-replacement)
 #   - per-chip target count derived from GRF field value (was uniform[1,10])
 #   - parity rule: idx % 4 == 3 → absent (was idx % 2 ≠ 0)
 #
@@ -1122,11 +1124,11 @@ n_circles: 1920000
 target_sampler: grf_cluster
 chip_size: 128
 
-# Per-scene non-empty-chip fraction p ~ Beta(α, β) scaled to [p_lo, p_hi].
+# Per-scene non-empty grid-cell fraction p ~ Beta(α, β) scaled to [p_lo, p_hi].
 grf_fraction_range: [0.1, 0.6667]      # [1/10, 2/3]
 grf_fraction_beta: [2.0, 5.0]          # Beta(2, 5) — right-skewed toward sparse
 
-# GRF kernel length scales [ℓ_y, ℓ_x] in units of chips on the 8×8 chip grid.
+# GRF kernel length scales [ℓ_y, ℓ_x] in units of grid cells on the 8×8 sampler grid.
 # Production: isotropic 1.5. Anisotropic alternative (e.g., [1.0, 4.0] for
 # east-west urban corridors) is a one-line config change, no code change needed.
 grf_corr_length: [1.5, 1.5]
@@ -1291,7 +1293,7 @@ failure indicates a real bug.
    at least the densest 1-2 of the 15 present scenes showing visibly
    higher density than the rest — a 10000-scene Monte Carlo estimates
    p(max k over 15 ≥ 25) ≈ 83%, p(max k over 15 ≥ 30) ≈ 34%;
-   (b) non-empty chips form *contiguous* clusters, not salt-shaker
+   (b) non-empty grid cells form *contiguous* clusters, not salt-shaker
    scatter — the principal structural property of v2 vs v1, expected
    on every present scene;
    (c) target counts within clusters peak at cluster cores (visible
@@ -1357,7 +1359,7 @@ Identical to v1 §5.2:
 (Three training nodes × 1000 scenes = 3000 scenes total.) With the v2
 parity rule (`idx % 4 == 3 → absent`), each node's 1000-scene
 slice contains exactly 250 target-absent scenes (indices ending
-in 3, 7, 11, ..., 999 within each block of 1000) and 750
+in 3, 7, 11, ..., 999 within each index range of 1000) and 750
 target-present. The overall 750/2250 absent/present ratio is
 realized exactly, not just in expectation.
 
@@ -1381,8 +1383,8 @@ doesn't actually save files). For 200 fixed seeds, construct
 `rng = np.random.default_rng(seed)` and call
 `_sample_grf_cluster_targets(rng)`. For each call, count:
 
-- `k_realized` = number of non-empty chips (recoverable from the
-  test by mirroring the Stages A-C logic: same `rng.beta` then
+- `k_realized` = number of non-empty grid cells (recoverable from the
+  test by mirroring the Steps A-C logic: same `rng.beta` then
   same `rng.standard_normal(64)` would re-derive k; alternatively,
   count distinct chip indices in the returned `target_positions`
   array via `chip_idx = (cy // chip_size) * 8 + (cx // chip_size)`).
@@ -1390,11 +1392,11 @@ doesn't actually save files). For 200 fixed seeds, construct
   (= `[round(0.1·64), round(0.6667·64)]`).
 - `N_realized` = total target count (= `target_positions.shape[0]`).
   Assert `N_realized ∈ [6, 430]` for every run.
-- Per-chip target count `m_c` for each non-empty chip: assert
+- Per-cell target count `m_c` for each non-empty grid cell: assert
   `1 ≤ m_c ≤ 10` (the clip bound, inviolable).
 - Empirical mean over the 200 runs: `mean(N_realized) ∈ [50, 90]`
   (target ~68 per §3.2.2, ±30% wall to absorb sampling noise from
-  the 200-run pool).
+  the aggregate of 200 runs).
 - Empirical mean: `mean(k_realized) ∈ [14, 22]` (target ~17,
   ±30% wall).
 
@@ -1421,13 +1423,13 @@ Verify the empirical distribution shape:
   draw, safe).
 
 This test verifies the Beta-draw is implemented correctly; the
-production version of the `p` scaling (Stage A of §3.2) just
+production version of the `p` scaling (Step A of §3.2) just
 remaps `u` linearly into `[0.1, 0.6667]`, which is checked
 implicitly by §6.1's `k_realized` range.
 
 ### 6.3 Test: `test_swarm_grf_field_contiguity`
 
-The defining structural property of v2 vs v1: non-empty chips
+The defining structural property of v2 vs v1: non-empty grid cells
 form contiguous clusters, not scattered. This test verifies that
 property on a sample of generated chip masks.
 
@@ -1478,7 +1480,7 @@ value: cluster cores get more, edges get fewer.
 Setup: same as §6.1 (DataGenerator with production grf params,
 200 fixed seeds). For each seed, the test cannot directly observe
 the GRF field `f` (the sampler doesn't return it). Instead, the
-test **mirrors** the Stages A-C logic deterministically: given the
+test **mirrors** the Steps A-C logic deterministically: given the
 same `rng = np.random.default_rng(seed)`, draw `u ~ rng.beta(α, β)`,
 then `z ~ rng.standard_normal(64)`, then compute `f = L @ z` using
 the same precomputed Cholesky `L` from `generator._grf_chol_L`.
@@ -1487,7 +1489,7 @@ Then call `generator._sample_grf_cluster_targets(rng_copy)` on a
 per-chip counts `m_c` are recovered by binning the returned
 `target_positions` into chip indices and counting.
 
-For each scene with k ≥ 4 non-empty chips, compute the rank
+For each scene with k ≥ 4 non-empty grid cells, compute the rank
 correlation (Spearman's ρ) between `f_c` (the mirrored field
 value at chip c) and `m_c` (the empirical per-chip count).
 Assertion: **median rank correlation across the 200 scenes ≥ 0.5**
@@ -1507,10 +1509,10 @@ this ratio ≈ 4.5 in expectation, so 1.5 is a safe lower bound.
 the sampler" pattern requires two RNG instances with the same seed
 because the sampler consumes its rng. The implementer can use
 `rng1 = np.random.default_rng(seed); rng2 = np.random.default_rng(seed)`
-and use rng1 for the mirror (Stages A-C only — draw `u`, `z`,
+and use rng1 for the mirror (Steps A-C only — draw `u`, `z`,
 compute `f`) and rng2 for the actual sampler call. The mirror's
-state diverges from the sampler's after Stage C (sampler continues
-with Stage D draws; mirror stops). Both produce the same `f`.
+state diverges from the sampler's after Step C (sampler continues
+with Step D draws; mirror stops). Both produce the same `f`.
 
 ### 6.5 Test: `test_swarm_grf_mask_and_absent_parity`
 
@@ -1840,7 +1842,7 @@ v2-specific out-of-scope items:
 ## 10. Open questions for user decision
 
 (None known at draft time. The spec is internally consistent and
-ready for acceptance. The user explicitly settled the four design
+ready for acceptance. The project owner explicitly settled the four design
 choices that produced the §3.2 sampler:
 - Target-absent fraction = 25% (parity rule `idx % 4 == 3`).
 - Per-scene fraction distribution = Beta(2,5) scaled to [1/10, 2/3].

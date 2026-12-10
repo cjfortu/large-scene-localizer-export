@@ -1,0 +1,612 @@
+"""Per-scene linear predictor: background removal without training.
+
+Each voxel of a scene is predicted as a weighted sum of the voxels in a
+``window_px x window_px`` window of four other frames of the same scene, at
+frame offsets ``-b, -a, +a, +b``. The ``4 * window_px**2`` weights (196 for a
+7x7 window) are fitted by least squares on that scene alone, on a seeded
+random sample of voxels, with the scene's mean removed. The residual is the
+frame minus the prediction. Frames without all four neighbours have no
+residual.
+
+It exists because a still or slowly drifting background is, to within read
+noise, a linear function of the same background in nearby frames: the fit
+learns whatever sub-pixel shift, blur and gain change maps one frame to the
+next, so the residual keeps what the neighbours cannot explain (read noise
+and anything that moves). A method that needs no training and is told only
+sensor facts is the non-learned baseline a learned detector is read against.
+
+Why these shapes. The window is 7x7 because a half-size of 3 px is about
+three PSF widths each way (3.3 sigma of the pixel-integrated PSF of FWHM
+2.0 px), so the window holds the whole footprint of a point. Four frames,
+two on each side, make a symmetric stencil: a steady drift moves the
+background by ``-d`` and ``+d`` in the two frames at the same gap, and a
+symmetric pair of weights cancels the first-order term of that motion.
+
+Noise. With white read noise of sigma ``s`` in every frame, a residual voxel
+is its own noise minus a weighted sum of independent noise in other frames,
+so its noise standard deviation is ``s * sqrt(1 + sum(w**2))`` over the 196
+weights.
+
+Arrays follow the dataset's axis order ``(T, H, W)``: frames x rows x
+columns, values in counts. A boolean ``valid`` volume of the same shape says
+where the input is defined (registered frames have undefined borders, for
+example); voxels outside it never reach a residual.
+
+This module imports NumPy, SciPy and PyYAML and, from the package, only the
+config helpers of ``localizer.gate.one_frame_contrast``.
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass, fields
+from pathlib import Path
+
+import numpy as np
+import yaml
+from scipy import fft as sp_fft
+from scipy import ndimage
+
+from localizer.gate.one_frame_contrast import _check_keys, _is_int, _is_real
+
+# Number of neighbour frames in the stencil: -b, -a, +a, +b. Part of the
+# method's definition (two on each side cancel a steady drift), not a tunable.
+N_NEIGHBOURS = 4
+
+# Every FFT runs on one thread so results do not depend on the host's core
+# count and the residual is reproducible byte for byte.
+_FFT_WORKERS = 1
+
+
+# ---------------------------------------------------------------------------
+# Configuration
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class ScenePredictorConfig:
+    """Values of the per-scene predictor, loaded from YAML.
+
+    Every field is required, so the YAML file is the only place a value is
+    set (``configs/gate/scene_predictor.yaml`` carries the reasons). A bad
+    value raises at construction, naming the field and what was expected.
+    The frame gaps ``(a, b)`` are not config: they are an argument of
+    ``fit_predictor``, because one scene is processed at several gap pairs.
+
+    Attributes:
+        window_px: Side of the square spatial window in each neighbour frame,
+            pixels, odd int >= 1. The window is centred on the predicted
+            voxel's row and column.
+        n_samples: Number of voxels sampled for the least-squares fit, int
+            >= 1. When the scene has fewer predictable voxels, all of them are
+            used.
+        sample_seed: Seed of ``numpy.random.default_rng`` for the voxel
+            sample, int >= 0.
+        chunk_samples: Rows of the design matrix built at a time, int >= 1.
+            Bounds memory to ``chunk_samples * 4 * window_px**2`` float64
+            values plus as many int64 indices.
+    """
+
+    window_px: int
+    n_samples: int
+    sample_seed: int
+    chunk_samples: int
+
+    def __post_init__(self) -> None:
+        """Validate every field so a bad config fails at load, not mid-run."""
+        if not _is_int(self.window_px) or self.window_px < 1 or self.window_px % 2 != 1:
+            raise ValueError(f"window_px must be an odd int >= 1 (pixels); got {self.window_px!r}")
+        if not _is_int(self.n_samples) or self.n_samples < 1:
+            raise ValueError(f"n_samples must be an int >= 1 (voxels); got {self.n_samples!r}")
+        if not _is_int(self.sample_seed) or self.sample_seed < 0:
+            raise ValueError(f"sample_seed must be an int >= 0; got {self.sample_seed!r}")
+        if not _is_int(self.chunk_samples) or self.chunk_samples < 1:
+            raise ValueError(f"chunk_samples must be an int >= 1 (design-matrix rows); "
+                             f"got {self.chunk_samples!r}")
+
+    @property
+    def n_weights(self) -> int:
+        """Number of fitted weights, ``4 * window_px**2`` (196 for a 7x7 window)."""
+        return N_NEIGHBOURS * self.window_px * self.window_px
+
+    @classmethod
+    def from_mapping(cls, mapping: dict) -> "ScenePredictorConfig":
+        """Build a config from a mapping that holds exactly the dataclass's keys.
+
+        Args:
+            mapping: One entry per field. A missing or unknown key raises and
+                names the key.
+
+        Returns:
+            The validated config.
+        """
+        _check_keys(cls, mapping, "scene predictor")
+        return cls(**{f.name: mapping[f.name] for f in fields(cls)})
+
+
+def load_config(path: str | Path) -> ScenePredictorConfig:
+    """Load a scene-predictor config from a YAML file.
+
+    Args:
+        path: YAML file whose top level is a mapping with exactly the fields
+            of ``ScenePredictorConfig``.
+
+    Returns:
+        The validated config.
+    """
+    with open(path) as f:
+        doc = yaml.safe_load(f)
+    if not isinstance(doc, dict):
+        raise ValueError(f"{path}: top level must be a mapping; got {type(doc).__name__}")
+    return ScenePredictorConfig.from_mapping(doc)
+
+
+# ---------------------------------------------------------------------------
+# Input validation
+# ---------------------------------------------------------------------------
+
+def _check_gaps(gaps: object) -> tuple[int, int]:
+    """Check a frame-gap pair ``(a, b)`` and return it as a tuple of Python ints.
+
+    The four neighbour frames must be distinct and differ from the predicted
+    frame, so ``1 <= a < b``; a pair that breaks this would repeat a
+    regressor or put the target in its own prediction.
+
+    Args:
+        gaps: Pair ``(a, b)`` of frame gaps, frames.
+
+    Returns:
+        ``(a, b)`` as Python ints.
+    """
+    if not isinstance(gaps, (tuple, list)) or len(gaps) != 2:
+        raise ValueError(f"gaps must be a pair (a, b) of ints with 1 <= a < b (frames); "
+                         f"got {gaps!r}")
+    a, b = gaps
+    ok = all(isinstance(g, (int, np.integer)) and not isinstance(g, (bool, np.bool_))
+             for g in (a, b))
+    if not ok or not 1 <= a < b:
+        raise ValueError(f"gaps must be a pair (a, b) of ints with 1 <= a < b (frames); "
+                         f"got {gaps!r}")
+    return int(a), int(b)
+
+
+def _frame_offsets(gaps: tuple[int, int]) -> tuple[int, int, int, int]:
+    """Neighbour frame offsets in the weights' order: ``(-b, -a, +a, +b)``."""
+    a, b = gaps
+    return (-b, -a, a, b)
+
+
+def _check_window(window_px: object) -> int:
+    """Raise unless ``window_px`` is an odd int >= 1; return it."""
+    if not _is_int(window_px) or window_px < 1 or window_px % 2 != 1:
+        raise ValueError(f"window_px must be an odd int >= 1 (pixels); got {window_px!r}")
+    return window_px
+
+
+def _check_valid(valid: object, shape: tuple[int, ...]) -> np.ndarray:
+    """Check a validity mask against a volume shape.
+
+    Args:
+        valid: Boolean mask, axis order ``(T, H, W)``, or None for all True.
+        shape: Shape ``(T, H, W)`` the mask must have.
+
+    Returns:
+        The mask as a bool array of ``shape``.
+    """
+    if valid is None:
+        return np.ones(shape, dtype=bool)
+    m = np.asarray(valid)
+    if m.dtype != bool:
+        raise ValueError(f"valid must be a bool array; got dtype {m.dtype}")
+    if m.shape != tuple(shape):
+        raise ValueError(f"valid must have the volume's shape {tuple(shape)}; got {m.shape}")
+    return m
+
+
+def _check_volume(volume: object, valid: object) -> tuple[np.ndarray, np.ndarray]:
+    """Check a frame volume and its validity mask.
+
+    Values outside ``valid`` may be anything, NaN included (an undefined
+    border); values inside must be finite, because one non-finite voxel
+    would spread through the fit and every prediction that reads it.
+
+    Args:
+        volume: Frames, axis order ``(T, H, W)``, counts, any real numeric
+            dtype.
+        valid: Bool mask of the same shape, or None for all True.
+
+    Returns:
+        ``(v, m)``: the volume as a C-contiguous array in its own dtype and
+        the mask as bool, both shape ``(T, H, W)``.
+    """
+    v = np.asarray(volume)
+    if v.ndim != 3:
+        raise ValueError(f"volume must be 3D (T, H, W); got shape {v.shape}")
+    if v.dtype == bool or not (np.issubdtype(v.dtype, np.integer)
+                               or np.issubdtype(v.dtype, np.floating)):
+        raise ValueError(f"volume must hold real numbers (counts); got dtype {v.dtype}")
+    if min(v.shape) < 1:
+        raise ValueError(f"volume must be non-empty on every axis; got shape {v.shape}")
+    m = _check_valid(valid, v.shape)
+    if np.issubdtype(v.dtype, np.floating):
+        bad = ~np.isfinite(v)
+        bad &= m
+        if bad.any():
+            t, y, x = (int(i[0]) for i in np.nonzero(bad))
+            raise ValueError(f"volume holds {int(bad.sum())} non-finite values inside valid, "
+                             f"the first at (t, y, x) = ({t}, {y}, {x}); counts must be finite "
+                             f"where valid is True")
+    return np.ascontiguousarray(v), m
+
+
+# ---------------------------------------------------------------------------
+# Which voxels have a residual
+# ---------------------------------------------------------------------------
+
+def frames_with_residual(n_frames: int, gaps: tuple[int, int]) -> np.ndarray:
+    """Frames that have all four neighbours ``t - b, t - a, t + a, t + b``.
+
+    Frame ``t`` has a residual when ``t - b >= 0`` and ``t + b < T``, so the
+    first ``b`` and the last ``b`` frames have none, and a scene of fewer
+    than ``2 b + 1`` frames has none at all. Callers use it to know which
+    frames a residual volume covers without running the fit.
+
+    Args:
+        n_frames: Number of frames ``T`` of the scene, int >= 1.
+        gaps: Frame gaps ``(a, b)``, ints with ``1 <= a < b``, frames.
+
+    Returns:
+        Bool array of shape ``(T,)``, True for frames ``b`` to ``T - b - 1``.
+    """
+    if not _is_int(n_frames) or n_frames < 1:
+        raise ValueError(f"n_frames must be an int >= 1 (frames); got {n_frames!r}")
+    _, b = _check_gaps(gaps)
+    t = np.arange(n_frames)
+    return (t - b >= 0) & (t + b < n_frames)
+
+
+def predictor_valid(valid: np.ndarray, gaps: tuple[int, int], window_px: int) -> np.ndarray:
+    """Voxels whose prediction reads only defined voxels inside the frame.
+
+    Voxel ``(t, y, x)`` is predictable when its own value is valid and, in
+    each of the four frames ``t - b, t - a, t + a, t + b``, every voxel of the
+    ``window_px x window_px`` window centred on ``(y, x)`` is valid and inside
+    the frame. So it is False on the frames without all four neighbours
+    (``frames_with_residual``), within ``window_px // 2`` pixels of the frame
+    edge, and, around an invalid input voxel at ``(t0, y0, x0)``, on the
+    ``window_px x window_px`` square centred on ``(y0, x0)`` in each frame
+    that uses ``t0`` as a neighbour. Without it a fit or a residual would
+    mix undefined border values into the result.
+
+    Args:
+        valid: Bool mask, axis order ``(T, H, W)``, True where the input
+            volume is defined.
+        gaps: Frame gaps ``(a, b)``, ints with ``1 <= a < b``, frames.
+        window_px: Window side, pixels, odd int >= 1.
+
+    Returns:
+        Bool array of shape ``(T, H, W)``.
+    """
+    m = np.asarray(valid)
+    if m.ndim != 3:
+        raise ValueError(f"valid must be 3D (T, H, W); got shape {m.shape}")
+    m = _check_valid(m, m.shape)
+    gaps = _check_gaps(gaps)
+    window_px = _check_window(window_px)
+    n_frames = m.shape[0]
+    b = gaps[1]
+    out = np.zeros(m.shape, dtype=bool)
+    if n_frames < 2 * b + 1:
+        return out
+    # A neighbour frame's window is fully defined at (y, x) when the minimum
+    # of the mask over the window is 1; outside the frame counts as 0, which
+    # removes the window_px // 2 border.
+    whole = ndimage.minimum_filter(m.view(np.uint8), size=(1, window_px, window_px),
+                                   mode="constant", cval=0).view(bool)
+    # Output frames b .. T - b - 1; the neighbour at offset g of that range is
+    # frames b + g .. T - b - 1 + g.
+    out[b:n_frames - b] = m[b:n_frames - b]
+    for g in _frame_offsets(gaps):
+        out[b:n_frames - b] &= whole[b + g:n_frames - b + g]
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Fit
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class PredictorFit:
+    """Weights of a per-scene predictor and what the fit saw.
+
+    It is the hand-off between ``fit_predictor`` and ``apply_predictor``, so
+    one fit can be applied to the whole scene or to additive parts of it
+    with the same weights.
+
+    Attributes:
+        weights: float64, shape ``(4, window_px, window_px)``, axis order
+            (neighbour frame, row, column), unitless. Neighbour order is
+            ``(-b, -a, +a, +b)``. ``weights[j, u, v]`` multiplies the
+            neighbour frame's voxel at row offset ``u - window_px // 2`` and
+            column offset ``v - window_px // 2`` from the predicted voxel.
+        gaps: Frame gaps ``(a, b)``, frames.
+        mean: The scene mean removed before fitting, counts (mean over the
+            valid voxels).
+        n_samples: Number of voxels the fit used.
+        rms_fit_residual: Root mean square of the fitted residual over the
+            sampled voxels, counts.
+    """
+
+    weights: np.ndarray
+    gaps: tuple[int, int]
+    mean: float
+    n_samples: int
+    rms_fit_residual: float
+
+    def __post_init__(self) -> None:
+        """Validate the fields so a hand-built fit fails here, not inside apply."""
+        w = self.weights
+        if not isinstance(w, np.ndarray) or w.dtype != np.float64 or w.ndim != 3 \
+                or w.shape[0] != N_NEIGHBOURS or w.shape[1] != w.shape[2] or w.shape[1] % 2 != 1:
+            shape = getattr(w, "shape", None)
+            dtype = getattr(w, "dtype", type(w).__name__)
+            raise ValueError(f"weights must be a float64 array of shape ({N_NEIGHBOURS}, n, n) "
+                             f"with n odd; got shape {shape}, dtype {dtype}")
+        if not np.isfinite(w).all():
+            raise ValueError("weights must be finite")
+        object.__setattr__(self, "gaps", _check_gaps(self.gaps))
+        if not _is_real(self.mean) or not math.isfinite(self.mean):
+            raise ValueError(f"mean must be a finite number (counts); got {self.mean!r}")
+        if not _is_int(self.n_samples) or self.n_samples < 1:
+            raise ValueError(f"n_samples must be an int >= 1 (voxels); got {self.n_samples!r}")
+        if not _is_real(self.rms_fit_residual) or not math.isfinite(self.rms_fit_residual) \
+                or self.rms_fit_residual < 0:
+            raise ValueError(f"rms_fit_residual must be a finite number >= 0 (counts); "
+                             f"got {self.rms_fit_residual!r}")
+
+    @property
+    def window_px(self) -> int:
+        """Window side, pixels."""
+        return int(self.weights.shape[1])
+
+    @property
+    def noise_gain(self) -> float:
+        """``sqrt(1 + sum(weights**2))``: residual noise sigma per unit input read noise.
+
+        White read noise of sigma ``s`` in every frame gives residual noise of
+        standard deviation ``s * noise_gain``.
+        """
+        return float(math.sqrt(1.0 + float(np.sum(self.weights * self.weights))))
+
+
+def _flat_offsets(gaps: tuple[int, int], window_px: int, shape: tuple[int, int, int]) -> np.ndarray:
+    """Flat-index offsets of the regressors of a voxel, in the weights' C order.
+
+    For a C-contiguous ``(T, H, W)`` volume, voxel ``(t + g, y + du, x + dv)``
+    sits ``g * H * W + du * W + dv`` flat positions after ``(t, y, x)``.
+
+    Args:
+        gaps: Frame gaps ``(a, b)``, frames.
+        window_px: Window side, pixels.
+        shape: Volume shape ``(T, H, W)``.
+
+    Returns:
+        int64, shape ``(4 * window_px**2,)``, ordered as
+        ``weights.reshape(-1)``: neighbour frame, then row, then column.
+    """
+    _, h, w = shape
+    half = window_px // 2
+    d = np.arange(window_px, dtype=np.int64) - half
+    g = np.asarray(_frame_offsets(gaps), dtype=np.int64)
+    off = (g[:, None, None] * (h * w) + d[None, :, None] * w + d[None, None, :])
+    return off.reshape(-1)
+
+
+def fit_predictor(volume: np.ndarray, valid: np.ndarray | None, gaps: tuple[int, int],
+                  config: ScenePredictorConfig) -> PredictorFit:
+    """Fit the 4 x window x window weights of one scene by least squares.
+
+    Steps. The mean over valid voxels is removed from the scene. Among the
+    voxels of ``predictor_valid``, ``config.n_samples`` are drawn uniformly
+    without replacement with ``numpy.random.default_rng(config.sample_seed)``
+    (all of them when fewer exist; ``n_samples`` of the result records the
+    count used). For each sampled voxel the target is its own value and the
+    regressors are the ``4 * window_px**2`` voxels of its windows in the four
+    neighbour frames. The design matrix is built ``config.chunk_samples`` rows
+    at a time and the normal equations ``G = X^T X``, ``h = X^T y`` are
+    accumulated in float64, then solved with ``numpy.linalg.lstsq(G, h,
+    rcond=None)``: the regressors of a smooth scene are nearly collinear, and
+    lstsq returns the minimum-norm solution of the near-singular system
+    instead of amplifying its null space. A second pass over the same chunks
+    computes the RMS of the fitted residual.
+
+    The fit sees one scene only, so nothing learned elsewhere enters the
+    residual; the seed makes the sample, and so the weights and the residual,
+    reproducible byte for byte.
+
+    Args:
+        volume: Frames, axis order ``(T, H, W)``, counts, any real numeric
+            dtype. Finite where ``valid`` is True; anything elsewhere.
+        valid: Bool mask of the same shape, True where the volume is
+            defined. None (the default when the caller has no mask) means
+            all True.
+        gaps: Frame gaps ``(a, b)``, ints with ``1 <= a < b``, frames.
+        config: Predictor config.
+
+    Returns:
+        The fitted weights, the mean removed, the sample count used and the
+        RMS fit residual.
+
+    Raises:
+        ValueError: On bad input, or when no voxel of the scene is
+            predictable (no frame has all four neighbours, or the valid
+            region is too small for the window).
+    """
+    if not isinstance(config, ScenePredictorConfig):
+        raise ValueError(f"config must be a ScenePredictorConfig; got {type(config).__name__}")
+    v, m = _check_volume(volume, valid)
+    gaps = _check_gaps(gaps)
+    n_valid = int(np.count_nonzero(m))
+    if n_valid == 0:
+        raise ValueError("valid holds no True voxel; the scene mean is undefined")
+    # Sum over valid voxels only; voxels outside may be NaN.
+    mean = float(np.sum(v, where=m, dtype=np.float64) / n_valid)
+
+    pv = predictor_valid(m, gaps, config.window_px)
+    candidates = np.flatnonzero(pv)
+    del pv
+    n_avail = int(candidates.size)
+    if n_avail == 0:
+        raise ValueError(
+            f"no predictable voxel for gaps={gaps} and window_px={config.window_px}: the scene "
+            f"has {v.shape[0]} frames (at least {2 * gaps[1] + 1} needed) and the valid "
+            f"region must hold a full window in all four neighbour frames")
+    if n_avail <= config.n_samples:
+        sample = candidates
+    else:
+        rng = np.random.default_rng(config.sample_seed)
+        pick = rng.choice(n_avail, size=config.n_samples, replace=False, shuffle=False)
+        # Sorted flat indices walk the volume in memory order, so the gathers
+        # below touch each cache line of the volume once per chunk.
+        sample = candidates[np.sort(pick)]
+    del candidates
+    n_used = int(sample.size)
+
+    flat = v.reshape(-1)
+    offsets = _flat_offsets(gaps, config.window_px, v.shape)
+    n_w = offsets.size
+    gram = np.zeros((n_w, n_w), dtype=np.float64)
+    rhs = np.zeros(n_w, dtype=np.float64)
+
+    def chunk(start: int) -> tuple[np.ndarray, np.ndarray]:
+        """Design rows ``(c, n_w)`` and targets ``(c,)`` of one chunk, mean removed."""
+        idx = sample[start:start + config.chunk_samples]
+        x = flat[idx[:, None] + offsets[None, :]].astype(np.float64, copy=False)
+        x -= mean
+        y = flat[idx].astype(np.float64)
+        y -= mean
+        return x, y
+
+    for start in range(0, n_used, config.chunk_samples):
+        x, y = chunk(start)
+        gram += x.T @ x
+        rhs += x.T @ y
+    sol = np.linalg.lstsq(gram, rhs, rcond=None)[0]
+
+    sq = 0.0
+    for start in range(0, n_used, config.chunk_samples):
+        x, y = chunk(start)
+        r = y - x @ sol
+        sq += float(r @ r)
+    rms = math.sqrt(sq / n_used)
+
+    w = config.window_px
+    return PredictorFit(weights=np.ascontiguousarray(sol.reshape(N_NEIGHBOURS, w, w)),
+                        gaps=gaps, mean=mean, n_samples=n_used, rms_fit_residual=rms)
+
+
+# ---------------------------------------------------------------------------
+# Apply
+# ---------------------------------------------------------------------------
+
+def _kernel_spectra(weights: np.ndarray, shape: tuple[int, int]) -> np.ndarray:
+    """Real-FFT spectra of the four correlation kernels on an FFT grid.
+
+    Correlation ``c[y, x] = sum_{u, v} w[u, v] f[y + u - r, x + v - r]`` with
+    ``r = window_px // 2`` is circular convolution with the kernel
+    ``k[(r - u) mod P, (r - v) mod Q] = w[u, v]``, so that kernel is placed
+    on the ``P x Q`` grid and transformed.
+
+    Args:
+        weights: float64, shape ``(4, n, n)``, axis order (neighbour frame,
+            row, column).
+        shape: FFT grid ``(P, Q)``, pixels, each >= the frame size.
+
+    Returns:
+        complex128, shape ``(4, P, Q // 2 + 1)``.
+    """
+    p, q = shape
+    n = weights.shape[1]
+    r = n // 2
+    rows = (r - np.arange(n)) % p
+    cols = (r - np.arange(n)) % q
+    k = np.zeros((weights.shape[0], p, q), dtype=np.float64)
+    k[:, rows[:, None], cols[None, :]] = weights
+    return sp_fft.rfft2(k, axes=(1, 2), workers=_FFT_WORKERS)
+
+
+def apply_predictor(volume: np.ndarray, valid: np.ndarray | None, fit: PredictorFit,
+                    offset: float | None = None) -> tuple[np.ndarray, np.ndarray]:
+    """Residual of a scene under a fitted predictor.
+
+    ``residual_t = (x_t - offset) - sum_j weights_j (*) (x_{t + g_j} - offset)``
+    where ``g = (-b, -a, +a, +b)`` and ``(*)`` is 2D correlation within the
+    frame with the window centred on the voxel. Invalid input voxels are set
+    to 0 after the offset is removed; ``predictor_valid`` keeps every output
+    that reads one out of the result.
+
+    The correlations are done by FFT over whole frames: each frame is
+    transformed once, the four neighbour spectra are multiplied by the four
+    kernel spectra and summed, and one inverse transform per output frame
+    gives the residual. The FFT grid is the frame size rounded up to a fast
+    length; a valid output reads only voxels within ``window_px // 2`` of
+    itself inside the frame, so no circular wrap reaches it.
+
+    For a fixed fit and a given ``offset`` the map is linear in the volume:
+    ``apply(a + b, offset=oa + ob) == apply(a, offset=oa) + apply(b,
+    offset=ob)`` on valid voxels, to float32 rounding. That lets a scene be
+    split into additive parts (background, targets, noise) and each part's
+    residual be read with the scene's own weights.
+
+    Args:
+        volume: Frames, axis order ``(T, H, W)``, counts, any real numeric
+            dtype. Finite where ``valid`` is True; anything elsewhere.
+        valid: Bool mask of the same shape, True where the volume is
+            defined. None means all True.
+        fit: Output of ``fit_predictor`` (or a hand-built ``PredictorFit``).
+        offset: Counts subtracted from every voxel before prediction. None
+            (the default) uses ``fit.mean``. Pass an explicit offset (0 for
+            a part with no pedestal) to keep the map linear across parts.
+
+    Returns:
+        ``(residual, valid_out)``. ``residual`` is float32, shape
+        ``(T, H, W)``, counts, NaN where ``valid_out`` is False.
+        ``valid_out`` is bool, shape ``(T, H, W)``, equal to
+        ``predictor_valid(valid, fit.gaps, fit.window_px)``.
+    """
+    if not isinstance(fit, PredictorFit):
+        raise ValueError(f"fit must be a PredictorFit; got {type(fit).__name__}")
+    if offset is None:
+        offset = fit.mean
+    if not (_is_real(offset) or isinstance(offset, (np.integer, np.floating))) \
+            or isinstance(offset, (bool, np.bool_)) or not math.isfinite(offset):
+        raise ValueError(f"offset must be a finite number (counts) or None; got {offset!r}")
+    v, m = _check_volume(volume, valid)
+    n_frames, h, w = v.shape
+    b = fit.gaps[1]
+    pv = predictor_valid(m, fit.gaps, fit.window_px)
+    residual = np.full(v.shape, np.nan, dtype=np.float32)
+    if n_frames < 2 * b + 1:
+        return residual, pv
+
+    x = np.array(v, dtype=np.float64)          # (T, H, W), a copy we may overwrite
+    x -= float(offset)
+    x[~m] = 0.0
+    grid = (sp_fft.next_fast_len(h, real=True), sp_fft.next_fast_len(w, real=True))
+    spec = sp_fft.rfft2(x, s=grid, axes=(1, 2), workers=_FFT_WORKERS)   # (T, P, Q//2+1)
+    del x
+    kern = _kernel_spectra(fit.weights, grid)                            # (4, P, Q//2+1)
+
+    # Output frames b .. T - b - 1; neighbour j of that range is frames
+    # b + g_j .. T - b - 1 + g_j. Accumulate target minus prediction.
+    out = spec[b:n_frames - b].copy()
+    tmp = np.empty_like(out)
+    for j, g in enumerate(_frame_offsets(fit.gaps)):
+        np.multiply(spec[b + g:n_frames - b + g], kern[j][None], out=tmp)
+        out -= tmp
+    del spec, tmp
+    res = sp_fft.irfft2(out, s=grid, axes=(1, 2), workers=_FFT_WORKERS)
+    del out
+    residual[b:n_frames - b] = res[:, :h, :w]
+    del res
+    residual[~pv] = np.nan
+    return residual, pv

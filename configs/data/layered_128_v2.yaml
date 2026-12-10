@@ -1,0 +1,24 @@
+# layered_v2_128x128x64 -- one 128x128x64 chip per scene of
+# layered_v2_512x512x64, chip idx cut from scene idx (spec_0003 D8): all 64
+# frames of one cell of the 4 x 4 grid that localizer.pipeline.system_eval
+# cuts a 512x512 scene into, which is what Stage 2 is handed.
+# Cutter: localizer.synth.layered_chips (scripts/data/cut_layered_chips.py).
+#
+# The comment on each value says where it comes from. Keys marked
+# "implementation" are spec_0003 section 11's open items: values chosen by
+# the cutter's author, with the reason beside them.
+
+dataset: layered_v2_128x128x64          # spec_0003 D8 and section 4 (chip dataset), R11, R12
+source_dataset: layered_v2_512x512x64   # spec_0003 D8 (chip idx cut from scene idx), section 4
+# Every chip's cell is drawn from SeedSequence([chip_seed, idx]) (spec_0003
+# D8). implementation (section 11): 20261126, the day after dataset_seed
+# 20261125 of layered_512_v2.yaml, so the two seeds are distinct and dated.
+chip_seed: 20261126
+cells_per_side: 4      # spec_0003 D8 and section 4: the 4 x 4 grid of system_eval (NCHIP = 4), R11
+chip_px: 128           # spec_0003 D8 and section 4: 128 px cells (system_eval CHIP_IN = 128); 4 * 128 = 512, R11
+# Probability that a target-following present scene's chip is the followed target's
+# cell, else uniform among the other occupied cells (spec_0003 D8 choice
+# (1), section 4): under a uniform draw that cell would be picked about one
+# time in four, and the scene with a seemingly fixed target is what the set
+# is regenerated for (R11).
+followed_cell_probability: 0.5

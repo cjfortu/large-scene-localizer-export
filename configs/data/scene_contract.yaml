@@ -1,0 +1,88 @@
+# The scene contract: what scripts/data/check_scene_set.py holds a scene set against.
+# docs/external_scenes.md states the contract in words; this file holds the few values
+# that no other config of the path holds. Every other value the checker uses is read
+# from the config the path itself reads, named below, so the checker and the path
+# cannot drift apart. Paths are relative to the repository root.
+
+# Where the frame count and the scene size come from: the generator config's n_frames
+# and image_size (64 frames of 512 x 512 px). The checker's --frames and --size
+# replace them for a set of another size.
+generator_config: configs/data/layered_512_v2.yaml
+
+# The chip grid (cells_per_side, chip_px): the one-chip-a-scene cutter's config.
+# localizer.synth.layered_chips.check_grid refuses a scene whose side is not
+# cells_per_side * chip_px.
+chip_config: configs/data/layered_128_v2.yaml
+
+# The terrain alignment's config: coarse_tile_px (the smallest ground every frame must
+# share once the pointing path is undone), min_template_frames (the fewest frames a
+# scene may have) and reference_frame (the frame the pointing path is taken against).
+alignment_config: configs/gate/terrain_alignment.yaml
+
+# The registered median's config: min_valid_frames, the fewest frames a scene may have
+# for method variant A1 to give a residual anywhere.
+median_config: configs/gate/registered_median.yaml
+
+# The front end's config: its read_noise_counts is the value the chip scorer holds
+# every scene record's read_noise_counts against (scripts/segmenter/score_chips.py
+# _chip_head raises on a difference). It is the checker's default read noise.
+front_end_config: configs/gate/front_end_arms.yaml
+
+# Every config that holds read_noise_counts and turns counts into read-noise sigma on
+# the path: the five configs under configs/gate/ that the front end and the non-learned
+# baselines read, and the chip trainer's run configs. They must all hold the one value,
+# the sensor's; a config left at another value puts one input in another unit with no
+# error.
+read_noise_configs:
+  - configs/gate/front_end_arms.yaml
+  - configs/gate/one_frame_contrast.yaml
+  - configs/gate/registered_median.yaml
+  - configs/gate/sensor_artifacts.yaml
+  - configs/gate/terrain_alignment.yaml
+  - configs/segmenter/chips_*.yaml
+
+# Storage type of a volume. uint16 counts are what the generator writes and what every
+# number on record was measured on. Other real types run through the front end and the
+# chip loader, so --volume-dtypes may widen this list; a float type then also gets the
+# finite-value check, since the chip loader passes a NaN into the model with no error.
+volume_dtypes: [uint16]
+
+# Storage type and values of a ground-truth mask: uint8, 0 where no target is visible and
+# 255 where one is (localizer.synth.layered). Every step reads a voxel as ground truth when
+# it is nonzero, so any other value would be read as ground truth; the contract fixes 255
+# so that a soft mask or a mask of class codes is refused rather than read as all
+# ground truth.
+mask_dtype: uint8
+mask_values: [0, 255]
+
+# Storage type of a pointing file: float64, as the generator writes it.
+# localizer.gate.pointed_front_end.check_pointing accepts any integer or float type and
+# casts to float64, so another real type is a warning, not a failure.
+pointing_dtype: float64
+
+# Each of T, and the chip's two sides, must be a multiple of this: VolumetricUNet
+# (src/localizer/segmenter/model.py) halves every axis four times (four MaxPool3d(2))
+# and its four up-convolutions must meet the encoder's skips, so 2 ** 4 = 16.
+model_divisor: 16
+
+# Largest distance, px, from a ground-truth voxel to its target's recorded position in that
+# frame (target_pos_image[k, t] against (truth_y, truth_x)). Measured: at most 2.41 px
+# over every ground-truth voxel of the 225 present scenes among scenes 0 to 299 of
+# layered_v2_512x512x64 (PSF FWHM 2.0 px, ground truth where one target's own light is at
+# least 1 read-noise sigma). 4.0 px leaves room for brighter targets, and a position
+# written as (col, row) or in another frame lands farther than that from its ground truth in
+# every frame where the target is off the diagonal. The chip scorer matches a detection
+# to a target within 2.0 px of the recorded position, so a position that is not where
+# the target's peak signal is turns every true positive into a false positive with no
+# error.
+truth_position_radius_px: 4.0
+
+# Cloud-layer counts the chip scorer breaks its results down by
+# (scripts/segmenter/score_chips.py LAYER_GROUPS). A scene whose n_layers is outside
+# them is counted in the "all" subsets only.
+layer_groups: [0, 1, 2]
+
+# Scene side the chip scorer assumes when a record's config_json holds no image_size
+# (scripts/segmenter/score_chips.py --scene-px default). It sets the evaluation region
+# at the scene's edge.
+scorer_scene_px: 512

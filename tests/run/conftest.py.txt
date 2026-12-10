@@ -1,0 +1,226 @@
+"""Fixtures of the run tooling's tests (scripts/run/): a stub nvidia-smi, small settings, and cleanup.
+
+No test here can reach a real run or a real GPU:
+
+- every run folder is under pytest's ``tmp_path``, and the commands take the
+  run folder with no default;
+- ``LSL_RUNS_ROOT`` is removed from the environment the commands run in,
+  unless a test sets it to a folder under ``tmp_path``;
+- the settings name a stub ``nvidia-smi`` written into ``tmp_path``, which
+  prints the GPUs and compute processes the test gives it and logs every
+  call, and the stub's folder comes first on PATH;
+- ``CUDA_VISIBLE_DEVICES`` is empty in the environment the commands start from,
+  and ``PYTHONDONTWRITEBYTECODE`` is set so no bytecode cache lands in ``scripts/run/``;
+- every process group a test started is killed with SIGKILL at teardown,
+  whatever the test's outcome.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import os
+import signal
+import subprocess
+import sys
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import pytest
+import yaml
+
+REPO = Path(__file__).resolve().parents[2]
+SCRIPTS = REPO / "scripts" / "run"
+
+
+def _load_runlib():
+    """Import ``scripts/run/runlib.py`` by path, registered in ``sys.modules`` as its dataclasses need."""
+    if "runlib" in sys.modules:
+        return sys.modules["runlib"]
+    spec = importlib.util.spec_from_file_location("runlib", SCRIPTS / "runlib.py")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["runlib"] = mod
+    # No bytecode cache beside the shipped script: the tests write under tmp_path only.
+    was, sys.dont_write_bytecode = sys.dont_write_bytecode, True
+    try:
+        spec.loader.exec_module(mod)
+    finally:
+        sys.dont_write_bytecode = was
+    return mod
+
+
+runlib = _load_runlib()
+
+STUB = """#!/bin/sh
+# Stand-in for nvidia-smi: answers the two queries the launcher makes from files beside it.
+here=$(dirname "$0")
+echo "$*" >> "$here/calls.log"
+case "$1" in
+  --query-gpu=*) cat "$here/gpus.csv" ;;
+  --query-compute-apps=*) cat "$here/apps.csv" ;;
+  *) echo "stub nvidia-smi: unexpected arguments $*" >&2; exit 9 ;;
+esac
+"""
+
+GPUS = ("0, GPU-aaaa-0000, NVIDIA A100-SXM4-80GB, 81920\n"
+        "1, GPU-bbbb-1111, NVIDIA H200, 143771\n")
+"""The stub's two GPUs: index, uuid, name, memory in MiB, as nvidia-smi prints them with noheader,nounits."""
+
+
+@dataclass
+class Tooling:
+    """One test's harness: where the stub and settings are, and every process to kill at teardown.
+
+    Attributes:
+        root: A folder under ``tmp_path`` for this test's run folders.
+        stub_dir: The stub nvidia-smi's folder (``gpus.csv``, ``apps.csv``, ``calls.log``).
+        settings: The settings YAML the commands are given.
+        env: The environment every command runs in.
+        run_dirs: Run folders whose ``job.pid`` and ``watch.pid`` groups are killed at teardown.
+        pids: Further process groups to kill at teardown.
+    """
+
+    root: Path
+    stub_dir: Path
+    settings: Path
+    env: dict
+    run_dirs: list = field(default_factory=list)
+    pids: list = field(default_factory=list)
+
+    def write_settings(self, **overrides: object) -> Path:
+        """Rewrite the settings file with the test defaults updated by ``overrides``; returns its path."""
+        vals = {**TEST_SETTINGS, "nvidia_smi": str(self.stub_dir / "nvidia-smi"), **overrides}
+        self.settings.write_text(yaml.safe_dump(vals))
+        return self.settings
+
+    def set_apps(self, text: str) -> None:
+        """Set the compute processes the stub reports (CSV lines: gpu_uuid, pid, name, MiB)."""
+        (self.stub_dir / "apps.csv").write_text(text)
+
+    def run(self, script: str, *args: str, timeout: float = 60.0, env: dict | None = None,
+            settings: bool = True) -> subprocess.CompletedProcess:
+        """Run one of the four commands to completion and capture its output.
+
+        Args:
+            script: The script's file name under ``scripts/run/``.
+            *args: Its arguments.
+            timeout: Seconds it may take (a bound on every test's wait).
+            env: The environment; ``None`` means ``self.env``.
+            settings: Pass ``--settings`` with this test's settings file.
+
+        Returns:
+            The completed process.
+        """
+        argv = [sys.executable, str(SCRIPTS / script)]
+        extra = ["--settings", str(self.settings)] if settings else []
+        if script == "launch_run.py" and "--" in args:
+            # The launcher's own options go before the -- that starts the job's command.
+            i = args.index("--")
+            argv += list(args[:i]) + extra + list(args[i:])
+        else:
+            argv += list(args) + extra
+        return subprocess.run(argv, capture_output=True, text=True, timeout=timeout,
+                              env=self.env if env is None else env, cwd=self.root)
+
+    def launch(self, run_dir: Path, *command: str, gpu: str = "none", wall_h: float = 1.0,
+               expect: tuple[str, ...] = ("out.txt",), extra: tuple[str, ...] = ()) -> subprocess.CompletedProcess:
+        """Launch a job into ``run_dir`` and register the folder for teardown.
+
+        Args:
+            run_dir: The run folder.
+            *command: The job's argv.
+            gpu: ``--gpu``.
+            wall_h: ``--wall-h``, hours.
+            expect: ``--expect`` files.
+            extra: Further launcher options.
+
+        Returns:
+            The launcher's completed process.
+        """
+        self.run_dirs.append(run_dir)
+        return self.run("launch_run.py", "--run-dir", str(run_dir), "--gpu", gpu, "--wall-h", repr(wall_h),
+                        "--expect", *expect, *extra, "--", *command)
+
+    def kill_all(self) -> None:
+        """SIGKILL the process group of every supervisor, watcher and extra pid this test started."""
+        groups = set(self.pids)
+        for d in self.run_dirs:
+            for name, scripts in ((runlib.PID_FILE, (runlib.SUPERVISOR_SCRIPT, runlib.LAUNCHER_SCRIPT)),
+                                  (runlib.WATCH_PID_FILE, (runlib.WATCHER_SCRIPT,))):
+                try:
+                    pid = runlib.read_pid(Path(d) / name)
+                except ValueError:
+                    continue
+                # Only a live process of the tooling: a stale pid may name someone else's process now.
+                if pid is not None and runlib.pid_state(pid, scripts) == "alive":
+                    groups.add(pid)
+        for pid in groups:
+            try:
+                os.killpg(pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+
+
+TEST_SETTINGS = {
+    "poll_interval_s": 0.2,
+    "silence_limit_s": 1200,
+    "wall_factor": 1.5,
+    "bound_grace_h": 2.0,
+    "max_checks": 2016,
+    "sentinel_poll_s": 0.05,
+    "record_wait_s": 5,
+    "subprocess_timeout_s": 60,
+    "epoch_regex": r"\[epoch (\d+)\] wall train=",
+    "log_tail_bytes": 4194304,
+    "status_max_depth": 4,
+}
+"""The shipped settings with the watcher's polls shortened so a test lasts seconds, not minutes."""
+
+
+@pytest.fixture
+def tooling(tmp_path: Path):
+    """A ``Tooling`` under ``tmp_path``; kills every process group it started at teardown."""
+    stub_dir = tmp_path / "stub"
+    stub_dir.mkdir()
+    exe = stub_dir / "nvidia-smi"
+    exe.write_text(STUB)
+    exe.chmod(0o755)
+    (stub_dir / "gpus.csv").write_text(GPUS)
+    (stub_dir / "apps.csv").write_text("")
+    env = {k: v for k, v in os.environ.items() if k != "LSL_RUNS_ROOT"}
+    env["PATH"] = f"{stub_dir}{os.pathsep}{env.get('PATH', '')}"
+    env["CUDA_VISIBLE_DEVICES"] = ""
+    env["PYTHONDONTWRITEBYTECODE"] = "1"  # the commands import runlib; no cache is written beside it
+    root = tmp_path / "runs"
+    root.mkdir()
+    t = Tooling(root=root, stub_dir=stub_dir, settings=tmp_path / "settings.yaml", env=env)
+    t.write_settings()
+    try:
+        yield t
+    finally:
+        t.kill_all()
+
+
+def wait_for(path: Path, timeout_s: float = 20.0, poll_s: float = 0.02) -> bool:
+    """Wait for a file to exist, bounded by ``timeout_s`` seconds; returns whether it does."""
+    deadline = time.time() + timeout_s
+    while not path.exists():
+        if time.time() > deadline:
+            return False
+        time.sleep(poll_s)
+    return True
+
+
+def wait_dead(pid: int, timeout_s: float = 10.0) -> bool:
+    """Wait for a tooling pid to stop being alive, bounded by ``timeout_s`` seconds; returns whether it did."""
+    deadline = time.time() + timeout_s
+    while runlib.pid_state(pid, (runlib.SUPERVISOR_SCRIPT, runlib.LAUNCHER_SCRIPT, runlib.WATCHER_SCRIPT)) == "alive":
+        if time.time() > deadline:
+            return False
+        time.sleep(0.02)
+    return True
+
+
+def py(code: str) -> tuple[str, ...]:
+    """A job command running ``code`` with this interpreter."""
+    return (sys.executable, "-c", code)

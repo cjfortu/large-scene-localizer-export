@@ -1,8 +1,8 @@
 """Shared building blocks.
 
-``DoubleConv3D`` is used by both the gate (``localizer.gate.model``) and the
-segmenter (``localizer.segmenter.model``). It lives here so that neither
-stage depends on the other.
+``DoubleConv3D`` is used by both the Stage 1 region-proposal model
+(``localizer.gate.model``) and the segmenter (``localizer.segmenter.model``).
+It lives here so that neither stage depends on the other.
 """
 
 import torch
@@ -14,9 +14,11 @@ class DoubleConv3D(nn.Module):
 
     ``padding_mode`` is threaded through to both ``Conv3d`` layers. The
     default ``'zeros'`` preserves the original behavior bit-identically
-    (Stage 2 volseg and every pre-existing Stage 1 caller are unchanged);
-    Stage 1's gate-precision ladder (§4.2 of the 512 gate-precision spec)
-    passes ``'replicate'`` to remove the zero-padding perimeter flood.
+    (the Stage 3 segmenter, ``localizer.segmenter.model``, and every
+    pre-existing Stage 1 caller are unchanged);
+    Stage 1's proposal-precision ladder (§4.2 of the 512 gate-precision spec)
+    passes ``'replicate'`` to remove the high false-positive rate that zero
+    padding gave along the perimeter.
     """
 
     def __init__(

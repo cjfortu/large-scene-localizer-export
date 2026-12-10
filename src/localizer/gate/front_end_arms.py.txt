@@ -1,0 +1,436 @@
+"""Non-learned background-removal front ends: the five method variants and their score.
+
+Each method variant turns a scene into a residual, the frames minus a prediction of what
+does not move with a target, and the residual into a score per voxel that a
+detector thresholds. The variants are built from three components of this package
+(``sensor_artifacts``, ``terrain_alignment``, ``scene_predictor``) and the
+median over time of ``registered_median``:
+
+| Variant | Frames it works on | Removal |
+|---|---|---|
+| A1 | artifact-corrected, then registered | median over time |
+| A2 | as they come | predictor on the frames 1 and 2 away |
+| A3 | artifact-corrected, then registered | predictor on the frames 1 and 2 away |
+| A4 | artifact-corrected, then registered | predictor on the frames 2 and 4 away |
+| A5 | artifact-corrected, then registered | predictor on the frames 4 and 8 away |
+
+(``Specs/brief_0013_background_removal_without_training.md`` section 4; the
+table lives in ``configs/gate/front_end_arms.yaml``.) It exists so that the
+question "how far does background removal get on these scenes with nothing
+learned" is answered by method variants that share their components and their score,
+and so differ only where the table says they do.
+
+The score of a voxel is the residual in read-noise sigma passed through the
+filter matched to the PSF (the pixel-integrated Gaussian of
+``one_frame_contrast.psf_kernel``), scaled so that white noise of 1 sigma
+comes out at 1. A voxel whose filter footprint touches a voxel without a
+residual has no score.
+
+Where the residual lives. A median variant returns it in each frame's own
+coordinates (``registered_median`` samples the background back at the
+frame's shift). A predictor variant on registered frames returns it in reference
+coordinates, where a point at frame position ``p`` sits at ``p - d_t``; its
+``ArmOutput.position_shifts`` carries ``d`` so a scorer can move positions.
+
+Every step after the artifact correction's choice of pixels, the alignment's shifts and
+the predictor's weights is linear in the frames, so ``apply_to_part`` can run
+a method variant with those fixed on an additive part of a scene, and the parts' residuals
+add up to the whole's.
+
+Arrays follow ``(T, H, W)``: frames x rows x columns, counts unless stated.
+NumPy, SciPy and PyYAML; from the package only ``localizer.gate``.
+"""
+
+from __future__ import annotations
+
+import math
+import time
+from dataclasses import dataclass, field, fields
+from pathlib import Path
+
+import numpy as np
+import yaml
+from scipy import fft as sp_fft
+from scipy import ndimage
+
+from localizer.gate import one_frame_contrast as ofc
+from localizer.gate import registered_median as rgm
+from localizer.gate import scene_predictor as sp
+from localizer.gate import sensor_artifacts as sa
+from localizer.gate import terrain_alignment as ta
+
+REMOVALS = ("median", "predictor")
+
+
+# ---------------------------------------------------------------------------
+# Configuration
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class ArmSpec:
+    """One method variant: which frames it works on and what removes the background.
+
+    Attributes:
+        name: Variant name, e.g. ``"A3"``.
+        clean: Remove the sensor's artifacts first.
+        line_up: Register the frames to the terrain first (after artifact correction).
+        removal: ``"median"`` (median over time) or ``"predictor"``.
+        gaps: ``(a, b)`` frame gaps of the predictor, frames; None for the
+            median.
+    """
+
+    name: str
+    clean: bool
+    line_up: bool
+    removal: str
+    gaps: tuple[int, int] | None
+
+    def __post_init__(self) -> None:
+        """Validate so a bad table of method variants fails at load."""
+        if not isinstance(self.name, str) or not self.name:
+            raise ValueError(f"method variant name must be a non-empty string; got {self.name!r}")
+        for flag in ("clean", "line_up"):
+            if not isinstance(getattr(self, flag), bool):
+                raise ValueError(f"method variant {self.name}: {flag} must be true or false; "
+                                 f"got {getattr(self, flag)!r}")
+        if self.removal not in REMOVALS:
+            raise ValueError(f"method variant {self.name}: removal must be one of {REMOVALS}; "
+                             f"got {self.removal!r}")
+        if self.removal == "predictor":
+            g = self.gaps
+            if not (isinstance(g, (tuple, list)) and len(g) == 2 and all(_is_int(x) for x in g)
+                    and 1 <= g[0] < g[1]):
+                raise ValueError(f"method variant {self.name}: gaps must be two ints 1 <= a < b; got {g!r}")
+            object.__setattr__(self, "gaps", (int(g[0]), int(g[1])))
+        elif self.gaps is not None:
+            raise ValueError(f"method variant {self.name}: a median variant takes no gaps; got {self.gaps!r}")
+
+
+@dataclass(frozen=True)
+class FrontEndConfig:
+    """The table of method variants and the score's values, loaded from YAML.
+
+    Attributes:
+        psf_fwhm_px: PSF FWHM, px, > 0. A sensor fact; sets the matched filter.
+        read_noise_counts: Read noise, counts, > 0. A sensor fact; the
+            residual is divided by it.
+        matched_filter_half_size_px: Half-size of the matched filter's
+            square support, px, int >= 1.
+        arms: The method variants, in table order.
+    """
+
+    psf_fwhm_px: float
+    read_noise_counts: float
+    matched_filter_half_size_px: int
+    arms: tuple[ArmSpec, ...]
+
+    def __post_init__(self) -> None:
+        """Validate every field."""
+        for name in ("psf_fwhm_px", "read_noise_counts"):
+            value = getattr(self, name)
+            if not _is_real(value) or not math.isfinite(value) or value <= 0:
+                raise ValueError(f"{name} must be a finite number > 0; got {value!r}")
+        if not _is_int(self.matched_filter_half_size_px) or self.matched_filter_half_size_px < 1:
+            raise ValueError(f"matched_filter_half_size_px must be an int >= 1 (px); "
+                             f"got {self.matched_filter_half_size_px!r}")
+        names = [a.name for a in self.arms]
+        if not names or len(set(names)) != len(names):
+            raise ValueError(f"method variants must be a non-empty table of distinct names; got {names}")
+
+    def arm(self, name: str) -> ArmSpec:
+        """The method variant called ``name``; raises if there is none."""
+        for a in self.arms:
+            if a.name == name:
+                return a
+        raise ValueError(f"no method variant {name!r}; the table holds {[a.name for a in self.arms]}")
+
+    @classmethod
+    def from_mapping(cls, mapping: dict) -> "FrontEndConfig":
+        """Build from a mapping with keys ``psf_fwhm_px``, ``read_noise_counts``,
+        ``matched_filter_half_size_px`` and ``arms`` (name -> ``{clean, line_up, removal, gaps}``).
+
+        Args:
+            mapping: The parsed YAML.
+
+        Returns:
+            The validated config.
+        """
+        if not isinstance(mapping, dict):
+            raise ValueError(f"front-end config must be a mapping; got {type(mapping).__name__}")
+        names = {f.name for f in fields(cls)}
+        if set(mapping) != names:
+            raise ValueError(f"front-end config keys must be exactly {sorted(names)}; "
+                             f"got {sorted(mapping, key=str)}")
+        table = mapping["arms"]
+        if not isinstance(table, dict):
+            raise ValueError(f"the table of method variants must be a mapping of name to variant; "
+                             f"got {type(table).__name__}")
+        arms = []
+        for name, row in table.items():
+            keys = {"clean", "line_up", "removal", "gaps"}
+            if not isinstance(row, dict) or set(row) != keys:
+                raise ValueError(f"method variant {name!r} must have exactly the keys {sorted(keys)}; "
+                                 f"got {row!r}")
+            gaps = row["gaps"]
+            arms.append(ArmSpec(name=str(name), clean=row["clean"], line_up=row["line_up"],
+                                removal=row["removal"], gaps=tuple(gaps) if gaps is not None else None))
+        return cls(psf_fwhm_px=mapping["psf_fwhm_px"], read_noise_counts=mapping["read_noise_counts"],
+                   matched_filter_half_size_px=mapping["matched_filter_half_size_px"], arms=tuple(arms))
+
+
+def load_config(path: str | Path) -> FrontEndConfig:
+    """Load the front-end config from YAML (see ``FrontEndConfig.from_mapping``)."""
+    with open(path) as f:
+        doc = yaml.safe_load(f)
+    return FrontEndConfig.from_mapping(doc)
+
+
+def _is_real(value: object) -> bool:
+    """True for an int or float that is not a bool."""
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _is_int(value: object) -> bool:
+    """True for an int that is not a bool."""
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+# ---------------------------------------------------------------------------
+# The score
+# ---------------------------------------------------------------------------
+
+def matched_filter_score(residual: np.ndarray, valid: np.ndarray, psf_fwhm_px: float,
+                         read_noise_counts: float, half_size_px: int) -> np.ndarray:
+    """Residual in read-noise sigma through the PSF's matched filter, unit gain on white noise.
+
+    ``score = (k * (r / sigma)) / ||k||_2`` with ``k`` the pixel-integrated
+    PSF of a point at a pixel centre (``one_frame_contrast.psf_kernel``) and
+    ``*`` 2D convolution within each frame: white noise of 1 sigma scores
+    with unit standard deviation, and a point of light scores its
+    matched-filter signal-to-noise ratio. Voxels without a residual enter as
+    0, and any voxel whose ``(2 h + 1)^2`` footprint holds one, or leaves the
+    frame, gets no score (NaN): a zero inside the footprint would lower the
+    noise and bias the score low.
+
+    Args:
+        residual: ``(T, H, W)`` counts; any value where ``valid`` is False.
+        valid: bool ``(T, H, W)``, where the residual is defined.
+        psf_fwhm_px: PSF FWHM, px.
+        read_noise_counts: Read noise, counts.
+        half_size_px: Filter half-size ``h``, px.
+
+    Returns:
+        float32 ``(T, H, W)`` score in sigma, NaN where undefined.
+    """
+    r = np.asarray(residual)
+    m = np.asarray(valid, dtype=bool)
+    if r.ndim != 3 or m.shape != r.shape:
+        raise ValueError(f"residual and valid must be (T, H, W) of one shape; got {r.shape}, {m.shape}")
+    n_t, h, w = r.shape
+    k = ofc.psf_kernel(psf_fwhm_px * ofc.FWHM_TO_SIGMA, half_size_px)
+    x = np.where(m, r.astype(np.float64), 0.0) / read_noise_counts
+    grid = (sp_fft.next_fast_len(h + 2 * half_size_px, real=True),
+            sp_fft.next_fast_len(w + 2 * half_size_px, real=True))
+    spec = sp_fft.rfft2(x, s=grid, axes=(1, 2))
+    del x
+    spec *= sp_fft.rfft2(k, s=grid)[None]
+    full = sp_fft.irfft2(spec, s=grid, axes=(1, 2))
+    del spec
+    # A kernel stored from index 0 delays the output by its half-size; with
+    # zero padding past the frame no wrapped value reaches an output whose
+    # footprint is inside the frame, and the others are removed below.
+    conv = full[:, half_size_px:half_size_px + h, half_size_px:half_size_px + w]
+    size = 2 * half_size_px + 1
+    ok = ndimage.minimum_filter(m.view(np.uint8), size=(1, size, size), mode="constant",
+                                cval=0).view(bool)
+    out = (conv / float(np.sqrt(np.sum(k * k)))).astype(np.float32)
+    out[~ok] = np.nan
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Running the method variants
+# ---------------------------------------------------------------------------
+
+@dataclass
+class ArmOutput:
+    """What one method variant made of one scene.
+
+    Attributes:
+        name: Variant name.
+        residual: float32 ``(T, H, W)`` counts, NaN where undefined.
+        valid: bool ``(T, H, W)``.
+        position_shifts: float64 ``(T, 2)`` px when the residual is in
+            reference coordinates (a frame position ``p`` is at
+            ``p - position_shifts[t]``); None when it is in each frame's own.
+        frames_with_residual: Frames holding at least one residual voxel.
+        seconds: Wall time of this variant's own removal, s (shared components are
+            in ``SceneState.seconds``).
+        fit: The predictor's fit, or None for a median variant.
+    """
+
+    name: str
+    residual: np.ndarray
+    valid: np.ndarray
+    position_shifts: np.ndarray | None
+    frames_with_residual: int
+    seconds: float
+    fit: sp.PredictorFit | None = None
+
+
+@dataclass
+class SceneState:
+    """What the shared components fixed on a scene, so a method variant can be re-run on a part of it.
+
+    Attributes:
+        cleaning: The artifact-correction result, or None if no variant corrected artifacts.
+        shifts: float64 ``(T, 2)`` px used for registration, or None.
+        shifts_given: True when the shifts were passed in, not measured.
+        alignment: The alignment result when the shifts were measured.
+        seconds: Wall time of each shared component, s (``clean``, ``align``,
+            ``line_up``).
+    """
+
+    cleaning: sa.CleaningResult | None = None
+    shifts: np.ndarray | None = None
+    shifts_given: bool = False
+    alignment: ta.AlignmentResult | None = None
+    seconds: dict = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class PieceConfigs:
+    """The configs of the components a method variant uses.
+
+    Attributes:
+        cleaning: Sensor-artifact correction.
+        alignment: Terrain alignment.
+        median: The median over time (``registered_median``).
+        predictor: The scene-fitted predictor.
+    """
+
+    cleaning: sa.SensorArtifactConfig
+    alignment: ta.TerrainAlignmentConfig
+    median: rgm.RegisteredMedianConfig
+    predictor: sp.ScenePredictorConfig
+
+
+def run_arms(volume: np.ndarray, arms: tuple[ArmSpec, ...], pieces: PieceConfigs,
+             shifts: np.ndarray | None = None,
+             cleaning: sa.CleaningResult | None = None) -> tuple[dict[str, ArmOutput], SceneState]:
+    """Run method variants on one scene, each shared component once.
+
+    The artifact correction runs on the raw frames if any variant corrects
+    artifacts; the shifts are measured on the artifact-corrected frames (or the
+    raw ones if no variant corrects artifacts) unless given; the registered
+    frames are made once for every predictor variant that registers its frames.
+
+    Args:
+        volume: ``(T, H, W)`` counts, any real dtype.
+        arms: The method variants to run.
+        pieces: The components' configs.
+        shifts: ``(T, 2)`` px to register with instead of measuring (the
+            "exact" runs pass the recorded terrain displacement); default
+            None measures them.
+        cleaning: The artifact correction of this same volume from an earlier
+            call, to reuse instead of repeating it (it depends on the volume and
+            the artifact-correction config only); default None corrects artifacts.
+
+    Returns:
+        ``(outputs, state)``: each variant's output by name, and the shared state.
+    """
+    v = rgm.as_volume(volume)
+    n_t = v.shape[0]
+    state = SceneState()
+    if any(a.clean for a in arms):
+        if cleaning is not None:
+            if cleaning.cleaned.shape != v.shape:
+                raise ValueError(f"cleaning shape {cleaning.cleaned.shape} differs from the volume's {v.shape}")
+            state.cleaning = cleaning
+        else:
+            t0 = time.perf_counter()
+            state.cleaning = sa.clean(v, pieces.cleaning)
+            state.seconds["clean"] = time.perf_counter() - t0
+    cleaned = state.cleaning.cleaned if state.cleaning is not None else v
+    if any(a.line_up for a in arms):
+        if shifts is None:
+            t0 = time.perf_counter()
+            state.alignment = ta.estimate_terrain_shifts(cleaned, pieces.alignment)
+            state.shifts = state.alignment.shifts
+            state.seconds["align"] = time.perf_counter() - t0
+        else:
+            d = np.asarray(shifts, dtype=np.float64)
+            if d.shape != (n_t, 2) or not np.isfinite(d).all():
+                raise ValueError(f"shifts must be finite with shape ({n_t}, 2); got {d.shape}")
+            state.shifts, state.shifts_given = d, True
+    lined = None
+    if any(a.line_up and a.removal == "predictor" for a in arms):
+        t0 = time.perf_counter()
+        lined = ta.line_up(cleaned, state.shifts, pieces.alignment.spline_order,
+                           pieces.alignment.edge_margin_px)
+        state.seconds["line_up"] = time.perf_counter() - t0
+    out = {}
+    for a in arms:
+        base = cleaned if a.clean else v
+        t0 = time.perf_counter()
+        if a.removal == "median":
+            d = state.shifts if a.line_up else np.zeros((n_t, 2))
+            if not a.clean and a.line_up:
+                raise ValueError(f"method variant {a.name}: registration without artifact correction is not "
+                                 f"a variant of the table")
+            res = rgm.registered_median(base, pieces.median, shifts=d)
+            o = ArmOutput(a.name, res.residual, res.valid, None, int(res.valid.any(axis=(1, 2)).sum()),
+                          0.0)
+        else:
+            if a.line_up:
+                if not a.clean:
+                    raise ValueError(f"method variant {a.name}: registration without artifact correction is "
+                                     f"not a variant of the table")
+                frames, ok = lined
+                frames = np.where(ok, frames, 0.0)
+                pos = state.shifts
+            else:
+                frames, ok, pos = base, np.ones(base.shape, dtype=bool), None
+            fit = sp.fit_predictor(frames, ok, a.gaps, pieces.predictor)
+            resid, rv = sp.apply_predictor(frames, ok, fit)
+            o = ArmOutput(a.name, resid, rv, pos, int(rv.any(axis=(1, 2)).sum()), 0.0, fit)
+        o.seconds = time.perf_counter() - t0
+        out[a.name] = o
+    return out, state
+
+
+def apply_to_part(arm: ArmSpec, part: np.ndarray, output: ArmOutput, state: SceneState,
+                  pieces: PieceConfigs) -> tuple[np.ndarray, np.ndarray]:
+    """Run a predictor variant on an additive part of its scene with everything the scene fixed.
+
+    The artifact correction's replaced pixels, the shifts and the predictor's weights are
+    those of the scene; the part's own mean over the variant's valid input is
+    removed (the scene's mean is the sum of its parts' means). Every step is
+    then linear, so the residuals of parts that sum to the scene sum to the
+    scene's residual, to the rounding of the stored volume.
+
+    Args:
+        arm: A predictor variant.
+        part: ``(T, H, W)`` counts, float.
+        output: The variant's output on the whole scene (its ``fit``).
+        state: The scene's shared state.
+        pieces: The components' configs.
+
+    Returns:
+        ``(residual, valid)`` as ``ArmOutput``'s, in the same coordinates.
+    """
+    if arm.removal != "predictor" or output.fit is None:
+        raise ValueError(f"method variant {arm.name}: only a predictor variant is applied to parts")
+    x = np.asarray(part, dtype=np.float64)
+    if arm.clean:
+        if state.cleaning is None:
+            raise ValueError(f"method variant {arm.name}: the scene state holds no artifact correction")
+        x = sa.replace_pixels(x, state.cleaning.replaced)
+    if arm.line_up:
+        frames, ok = ta.line_up(x, state.shifts, pieces.alignment.spline_order,
+                                pieces.alignment.edge_margin_px)
+        frames = np.where(ok, frames.astype(np.float64), 0.0)
+    else:
+        frames, ok = x, np.ones(x.shape, dtype=bool)
+    offset = float(np.sum(frames, where=ok, dtype=np.float64) / max(int(ok.sum()), 1))
+    return sp.apply_predictor(frames, ok, output.fit, offset=offset)

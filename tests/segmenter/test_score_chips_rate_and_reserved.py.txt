@@ -1,0 +1,298 @@
+"""Tests of the scorer's rate behind T_1 (``--frames-per-rate``) and its test-set range (``--reserved-range``).
+
+``scripts/segmenter/score_chips.py`` fixed both: T_1 was one false positive
+per 16 chip-frames, which is one per scene-frame only when a scene tiles into
+16 chip cells, and chips at or over index 2400 were refused whatever a set's
+split. Both are arguments now, with the old values as defaults. The hand-made
+candidate detections and lines come from ``test_score_chips``; thresholds are compared to
+their hand values within ``EDGE_TOL`` (1e-9, the float64 rounding of
+``floor + width * j``, well under a bin of 0.1).
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+from fractions import Fraction
+
+import numpy as np
+import pytest
+
+from tests.segmenter.test_score_chips import (BIN, EDGE_TOL, FLOOR, _hand_chip, _line, _marks, _tiny_sets,
+                                              _two_chips, sc)
+
+RATES = [0.1, 1.0, 10.0]
+"""The scorer's default rates, false positives per ``--frames-per-rate`` chip-frames."""
+
+
+def _hand_rec() -> dict:
+    """``_hand_chip``'s R0 record: 16 frames, false-positive candidates 9.05, 7.05, 5.05, 4.05, 3.05; targets 8.0 and
+    6.0."""
+    s, tpos, hot = _hand_chip()
+    return sc.marks_json(_marks(s, tpos, [0, 0], [0, 1], hot=hot, hit_t=[5], hit_pos=[[8.0, 25.0]]))
+
+
+def _grid_line(idx: int, scene: int, chip: int | None) -> dict:
+    """A per-chip line of ``_two_chips``'s first record on a ``scene`` px scene cut in ``chip`` px cells."""
+    line = _line(idx, 1, _two_chips()[0], [0])
+    line["scene_px"] = [scene, scene]
+    if chip is not None:
+        line["chip_px"] = chip
+    return line
+
+
+# ---------------------------------------------------------------------------
+# The arguments
+# ---------------------------------------------------------------------------
+
+def test_defaults_are_sixteen_and_2400_to_3000():
+    """With no argument the rate is per 16 chip-frames and the test-set range is [2400, 3000)."""
+    a = sc.build_parser().parse_args([])
+    assert a.frames_per_rate == 16 == sc.FRAMES_PER_RATE
+    assert a.reserved_range == [2400, 3000] == [sc.RESERVED_FIRST_INDEX, sc.RESERVED_END_INDEX]
+
+
+def test_frames_per_rate_is_validated_loudly():
+    """0, a negative, a float and a bool are refused naming the value; argparse refuses a non-integer."""
+    assert sc.check_frames_per_rate(16) == 16
+    assert sc.check_frames_per_rate(np.int64(25)) == 25
+    for bad in (0, -16, 2.0, True):
+        with pytest.raises(ValueError, match=f"--frames-per-rate {bad!r}"):
+            sc.check_frames_per_rate(bad)
+    with pytest.raises(ValueError, match="--frames-per-rate 0"):
+        sc.thresholds([_hand_rec()], [1.0], FLOOR, BIN, 0)
+    with pytest.raises(ValueError, match="--frames-per-rate 0"):
+        sc.main(["--frames-per-rate", "0", "--summarize", "unused.jsonl", "--out", "unused.json"])
+    with pytest.raises(SystemExit):
+        sc.build_parser().parse_args(["--frames-per-rate", "1.5"])
+
+
+def test_reserved_range_is_validated_loudly():
+    """A reversed, empty or negative range, or one of the wrong length, is refused naming it."""
+    assert sc.check_reserved_range([2400, 3000]) == (2400, 3000)
+    for bad in ((3000, 2400), (5, 5), (-1, 5)):
+        with pytest.raises(ValueError, match=f"\\[{bad[0]}, {bad[1]}\\)"):
+            sc.check_reserved_range(bad)
+    for bad in ((1,), (1, 2, 3), (1.0, 2)):
+        with pytest.raises(ValueError, match="two integers"):
+            sc.check_reserved_range(bad)
+    with pytest.raises(ValueError, match="0 <= LO < HI"):
+        sc.main(["--reserved-range", "10", "5", "--indices", "0", "--out-dir", "unused"])
+    with pytest.raises(SystemExit):
+        sc.build_parser().parse_args(["--reserved-range", "10"])
+
+
+# ---------------------------------------------------------------------------
+# T_1 at another rate
+# ---------------------------------------------------------------------------
+
+def test_thresholds_at_32_and_8_frames_per_rate_by_hand():
+    """T_1 per 32 chip-frames is the default's threshold at rate 0.5; per 8, the default's at rate 2.
+
+    ``_hand_chip``: 16 frames, false-positive candidates in bins 70, 50, 30,
+    20, 10 (9.05, 7.05, 5.05, 4.05, 3.05). Per 32 chip-frames one false
+    positive over 16 frames allows 0.5: none may lie at or above T_1, which is just over
+    9.05's bin, 9.1. Per 8 it allows 2: T_1 is just over 5.05's bin, 5.1.
+    The equality with the default code at rate 0.5 is exact (tolerance 0):
+    1/32 and 0.5/16 are the same binary fraction, so ``threshold_at_rate``
+    gets the same arguments. Rate 10 per 32 allows 5, all the candidates, so it
+    is censored at the floor.
+    """
+    rec = _hand_rec()
+    t32 = sc.thresholds([rec], RATES, FLOOR, BIN, 32)
+    t8 = sc.thresholds([rec], RATES, FLOOR, BIN, 8)
+    t16 = sc.thresholds([rec], [0.5, 1.0, 2.0], FLOOR, BIN)
+    assert t32["1"] == t16["0.5"]
+    assert t8["1"] == t16["2"]
+    assert t32["1"]["threshold"] == pytest.approx(9.1, abs=EDGE_TOL)
+    assert t8["1"]["threshold"] == pytest.approx(5.1, abs=EDGE_TOL)
+    assert t16["1"]["threshold"] == pytest.approx(7.1, abs=EDGE_TOL)      # the default, as test_score_chips has it
+    assert t32["10"]["threshold"] == FLOOR and t32["10"]["censored_at_floor"]
+    # The rate itself is k / frames_per_rate false positives a chip-frame, straight from mark_scoring.
+    bins = sc.ms.pool_histograms([sc._all_marks(rec)])
+    assert t32["1"] == sc.ms.threshold_at_rate(*bins, 16, 1 / 32, FLOOR, BIN)
+
+
+def test_a_chips_own_t1_follows_the_rate():
+    """A chip's per-chip T_1 and its recall there: 9.1 and 0 per 32 chip-frames, 5.1 and 1 per 8, 7.1 and 1/2 per 16.
+
+    The targets score 8.0 and 6.0: neither reaches 9.1, both reach 5.1, one
+    reaches 7.1. The count of false-positive candidates over 6 sigma (9.05 and 7.05,
+    2 of 16 frames) does not depend on the rate. Recalls are ratios of
+    small counts, exact.
+    """
+    rec = _hand_rec()
+    for fpr, t1, recall in ((32, 9.1, 0.0), (8, 5.1, 1.0), (16, 7.1, 0.5)):
+        own = sc.chip_own(rec, FLOOR, BIN, 6.0, fpr)
+        assert own["T1"] == pytest.approx(t1, abs=EDGE_TOL)
+        assert own["recall_at_own_T1"] == recall
+        assert own["over_mark_sigma"] == 2 / 16
+    assert sc.chip_own(rec, FLOOR, BIN, 6.0) == sc.chip_own(rec, FLOOR, BIN, 6.0, 16)
+
+
+def test_summary_and_checkpoint_statistics_at_32_frames_per_rate():
+    """``summarize`` and ``checkpoint_statistics`` take the rate through to the split's and each chip's T_1.
+
+    One chip (``_hand_chip``) summarized per 32 chip-frames: split-level T_1
+    9.1, recall 0 of 2, per-chip T_1 9.1. ``_two_chips`` as a model's lines,
+    per 32: over 32 frames together one false positive is allowed, the
+    candidates 9.05, 7.05, 5.05, 3.05 put T_1 just over 7.05's bin, 7.1,
+    where neither target (6.0, 4.0) is detected; alone, chip 0's T_1 is 9.1 and
+    chip 1's 7.1, neither detected, so the macro-averaged recall over chips at
+    per-chip T_1 is 0 (it is 1 per 16, as
+    test_score_chips has it). Fractions are exact.
+    """
+    line = _line(0, 1, _hand_rec(), [0, 0])
+    summ = sc.summarize([line], RATES, 6.0, 32)
+    assert summ["frames_per_rate"] == 32
+    blk = summ["sources"]["R0"]["full"]["all_all"]
+    assert blk["thresholds"]["whole_split"]["1"]["threshold"] == pytest.approx(9.1, abs=EDGE_TOL)
+    assert blk["recall"]["whole_split"]["1"]["all"] == {"hit": 0, "counted": 2, "recall": 0.0}
+    assert blk["per_chip"]["own_T1"]["median"] == pytest.approx(9.1, abs=EDGE_TOL)
+    assert sc.summarize([line], RATES, 6.0)["frames_per_rate"] == 16
+    r0, r1 = _two_chips()
+    lines = [_line(0, 1, r0, [0], src="S3_raw", kind="model"), _line(1, 1, r1, [0], src="S3_raw", kind="model")]
+    st32 = sc.checkpoint_statistics(lines, "S3_raw", 32)
+    assert st32["split_T1"] == pytest.approx(7.1, abs=EDGE_TOL)
+    assert st32["mean_chip_recall_at_own_T1"] == Fraction(0)
+    assert st32["recall_at_split_T1"] == Fraction(0, 2)
+    assert sc.checkpoint_statistics(lines, "S3_raw")["mean_chip_recall_at_own_T1"] == Fraction(1)
+
+
+# ---------------------------------------------------------------------------
+# What the summary records, and the plain line
+# ---------------------------------------------------------------------------
+
+def test_summary_records_the_rate_and_each_scene_grids_cell_count():
+    """512 px scenes of 128 px chips are 16 cells, 640 px 25, 384 px 9; grids combined in one summary are listed apart.
+
+    ``T1_marks_per_scene_frame`` is cells over the rate: 25 / 16 = 1.5625
+    and 9 / 16 = 0.5625 are exact binary fractions (tolerance 0). A 500 px
+    scene does not tile into 128 px cells and gives its area in chip areas,
+    250000 / 16384, compared within 1e-12 (float64 division). Lines without
+    ``chip_px`` give an unknown cell count.
+    """
+    lines = [_grid_line(0, 512, 128), _grid_line(1, 640, 128), _grid_line(2, 640, 128), _grid_line(3, 384, 128)]
+    summ = sc.summarize(lines, RATES, 6.0)
+    assert summ["frames_per_rate"] == 16
+    assert summ["scene_grids"] == [
+        {"scene_px": [384, 384], "chip_px": 128, "cells": 9, "chips": 1, "T1_marks_per_scene_frame": 0.5625},
+        {"scene_px": [512, 512], "chip_px": 128, "cells": 16, "chips": 1, "T1_marks_per_scene_frame": 1.0},
+        {"scene_px": [640, 640], "chip_px": 128, "cells": 25, "chips": 2, "T1_marks_per_scene_frame": 1.5625}]
+    assert [g["T1_marks_per_scene_frame"] for g in sc.summarize(lines, RATES, 6.0, 25)["scene_grids"]] == \
+        [9 / 25, 16 / 25, 1.0]
+    odd = sc.scene_grids([_grid_line(0, 500, 128)])
+    assert odd[0]["cells"] == pytest.approx(250000 / 16384, abs=1e-12) and isinstance(odd[0]["cells"], float)
+    assert sc.scene_grids([_grid_line(0, 512, None)]) == [
+        {"scene_px": [512, 512], "chip_px": None, "cells": None, "chips": 1, "T1_marks_per_scene_frame": None}]
+    assert json.loads(json.dumps(summ))["scene_grids"] == summ["scene_grids"]
+
+
+def test_the_plain_line_appears_off_a_4_by_4_grid_and_not_on_it():
+    """The note fires when the cells differ from the rate: 640 px at 16, 512 px at 25; never 512 at 16 or 640 at 25.
+
+    Its text is fixed here word for word, and it reaches the Markdown of the
+    summary only when it fires, so a 4 x 4 summary's tables keep their text.
+    """
+    g512 = sc.scene_grids([_grid_line(0, 512, 128)])
+    g640 = sc.scene_grids([_grid_line(0, 640, 128), _grid_line(1, 640, 128)])
+    assert sc.rate_notes(g512, 16) == [] and sc.rate_notes(g640, 25) == []
+    assert sc.rate_notes(g640, 16) == [
+        "scenes of 640 x 640 px tile into 25 cells of 128 px, not 16: T_1 is one false positive per 16 "
+        "chip-frames (--frames-per-rate), which is 1.5625 per scene-frame, not one (chips on this grid: 2)"]
+    assert sc.rate_notes(g512, 25) == [
+        "scenes of 512 x 512 px tile into 16 cells of 128 px, not 25: T_1 is one false positive per 25 "
+        "chip-frames (--frames-per-rate), which is 0.64 per scene-frame, not one (chips on this grid: 1)"]
+    assert sc.rate_notes(sc.scene_grids([_grid_line(0, 640, None)]), 16) == []
+    s512 = sc.summarize([_grid_line(0, 512, 128)], RATES, 6.0)
+    old = {k: v for k, v in s512.items() if k != "scene_grids"}       # a summary as the scorer wrote it before
+    assert sc.markdown_tables(s512, "t") == sc.markdown_tables(old, "t")
+    assert sc.lead_markdown(s512, "t") == sc.lead_markdown(old, "t")
+    s640 = sc.summarize([_grid_line(0, 640, 128)], RATES, 6.0)
+    for md in (sc.markdown_tables(s640, "t"), sc.lead_markdown(s640, "t")):
+        assert "\n\nScenes of 640 x 640 px tile into 25 cells of 128 px, not 16: " in md
+
+
+def test_the_plain_line_is_logged_by_the_summary(tmp_path, caplog):
+    """``--summarize`` of 640 px lines logs the note once and writes it in both Markdown files; 512 px logs none."""
+    for scene in (640, 512):
+        f = tmp_path / f"per_chip_{scene}.jsonl"
+        f.write_text(json.dumps(_grid_line(0, scene, 128)) + "\n")
+        out = tmp_path / f"summary_{scene}.json"
+        caplog.clear()
+        with caplog.at_level(logging.INFO, logger="score_chips"):
+            sc.main(["--summarize", str(f), "--out", str(out)])
+        notes = [r.getMessage() for r in caplog.records if "tile into" in r.getMessage()]
+        md = out.with_suffix(".md").read_text() + (tmp_path / f"summary_{scene}_lead.md").read_text()
+        summ = json.loads(out.read_text())
+        assert summ["frames_per_rate"] == 16 and summ["scene_grids"][0]["cells"] == scene * scene // 128 ** 2
+        if scene == 640:
+            assert notes == [sc.rate_notes(summ["scene_grids"], 16)[0]] and md.count("tile into 25 cells") == 2
+        else:
+            assert notes == [] and "tile into" not in md
+
+
+def test_a_scoring_run_records_the_arguments_and_logs_the_note(tmp_path, caplog):
+    """The tiny set (64 px chips of 128 px scenes, 4 cells): the scoring run logs the note at the default rate.
+
+    The lines hold ``chip_px`` 64 and ``scene_px`` [128, 128]; ``run_args.json``
+    records ``frames_per_rate`` and ``reserved_range``. A custom test-set
+    range that holds chip 1 refuses the run before any chip is read; one
+    past the chips lets it run. Summarized per 4 chip-frames the grid's
+    T_1 is one per scene-frame and no note is logged.
+    """
+    d = _tiny_sets(tmp_path / "data")
+    out = tmp_path / "run"
+    argv = ["--chips-dir", str(d["chips"]), "--residual-dir", str(d["res"]), "--scenes-dir", str(d["scenes"]),
+            "--indices", "0-1", "--out-dir", str(out), "--workers", "1"]
+    with pytest.raises(ValueError, match=r"chip index 1 is in the test set \(in \[1, 2\)\)"):
+        sc.main(argv + ["--reserved-range", "1", "2"])
+    assert not out.exists()
+    with caplog.at_level(logging.INFO, logger="score_chips"):
+        sc.main(argv + ["--reserved-range", "2", "3"])
+    notes = [r.getMessage() for r in caplog.records if "tile into" in r.getMessage()]
+    assert notes == ["scenes of 128 x 128 px tile into 4 cells of 64 px, not 16: T_1 is one false positive per "
+                     "16 chip-frames (--frames-per-rate), which is 0.25 per scene-frame, not one "
+                     "(chips on this grid: 2)"]
+    lines = [json.loads(x) for x in (out / "per_chip.jsonl").read_text().splitlines()]
+    assert {(tuple(s["scene_px"]), s["chip_px"]) for s in lines} == {((128, 128), 64)}
+    args = json.loads((out / "run_args.json").read_text())["args"]
+    assert args["frames_per_rate"] == 16 and args["reserved_range"] == [2, 3]
+    caplog.clear()
+    summ_path = tmp_path / "summary.json"
+    with caplog.at_level(logging.INFO, logger="score_chips"):
+        sc.main(["--summarize", str(out / "per_chip.jsonl"), "--frames-per-rate", "4", "--out", str(summ_path)])
+    assert not [r for r in caplog.records if "tile into" in r.getMessage()]
+    summ = json.loads(summ_path.read_text())
+    assert summ["frames_per_rate"] == 4
+    assert summ["scene_grids"] == [{"scene_px": [128, 128], "chip_px": 64, "cells": 4, "chips": 2,
+                                    "T1_marks_per_scene_frame": 1.0}]
+
+
+# ---------------------------------------------------------------------------
+# The test-set range (--reserved-range)
+# ---------------------------------------------------------------------------
+
+def test_the_default_range_refuses_2400_and_2999_and_passes_2399_and_3000():
+    """Default [2400, 3000): both ends refused naming the index; 2399 and 3000 pass (3000 was refused before)."""
+    for idx in (2400, 2999):
+        with pytest.raises(ValueError, match=f"chip index {idx} is in the test set \\(in \\[2400, 3000\\)\\)"):
+            sc.check_reserved([idx], False)
+        sc.check_reserved([idx], True)
+    sc.check_reserved([0, 2399, 3000, 5000], False)
+    with pytest.raises(ValueError, match="chip index 2999"):
+        sc.main(["--indices", "2999", "--out-dir", "unused", "--chips-dir", "unused"])
+
+
+def test_a_custom_range_refuses_inside_and_passes_outside():
+    """[100, 200): 100 and 199 refused, 99, 200 and 2400 pass; the --choose path reads the range too."""
+    rng = (100, 200)
+    for idx in (100, 199):
+        with pytest.raises(ValueError, match=f"chip index {idx} is in the test set \\(in \\[100, 200\\)\\)"):
+            sc.check_reserved([idx], False, rng)
+        sc.check_reserved([idx], True, rng)
+    sc.check_reserved([99, 200, 2400, 2999], False, rng)
+    with pytest.raises(ValueError, match="chip index 150"):
+        sc.main(["--choose", "x", "--indices", "150-160", "--reserved-range", "100", "200", "--out", "unused.json"])
+    with pytest.raises(ValueError, match="chip index 2400"):
+        sc.main(["--choose", "x", "--indices", "2399-2400", "--out", "unused.json"])

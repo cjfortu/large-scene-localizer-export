@@ -1,0 +1,35 @@
+# Per-scene linear predictor: background removal without training.
+# Code: src/localizer/gate/scene_predictor.py.
+#
+# Every value here is argued from the method's definition and two sensor
+# facts only: the PSF (Gaussian, FWHM 2.0 px, then pixel integration) and the
+# read noise (16 counts, 1 sigma). No value was read from or fitted to any
+# dataset. The frame gaps (a, b) are not set here: they are an argument of
+# the fit, because one scene is processed at (1, 2), (2, 4) and (4, 8).
+
+# Side of the square window in each of the four neighbour frames, px. The
+# half-size of 3 px is about three PSF widths each way: the pixel-integrated
+# PSF has sigma sqrt(0.849^2 + 1/12) = 0.897 px, so 3 px is 3.3 sigma (1.5
+# FWHM), and a point at the centre pixel puts 7.5e-5 of its flux outside the
+# 7x7 window (5 px: 6.5e-3, 87x more). 9 px would add 128 unknowns (324
+# against 196) to capture 7.5e-5 of the flux. 4 frames x 7 x 7 = 196 weights.
+window_px: 7
+
+# Voxels sampled for the least-squares fit. The method's definition asks for
+# at least 200,000; with 196 unknowns, 250,000 is 1276 samples per unknown,
+# and the estimation error of the weights inflates the residual variance on
+# voxels outside the sample by about 1 + 196 / 250000 = 1.0008 (residual std
+# +0.04 percent). A 64x512x512 scene at gaps (4, 8) holds 48 x 506 x 506 =
+# 12.3 million predictable voxels, so the sample is 2 percent of them.
+n_samples: 250000
+
+# Seed of numpy.random.default_rng for the voxel sample. Any fixed value
+# works; fixing it makes the weights and the residual reproducible byte for
+# byte.
+sample_seed: 0
+
+# Rows of the design matrix built at a time. 25000 rows x 196 columns is
+# 37.4 MiB of float64 plus 37.4 MiB of int64 gather indices, and 10 chunks
+# cover the 250,000 samples, so the fit stays far below the 134 MB of a
+# float64 64x512x512 volume.
+chunk_samples: 25000

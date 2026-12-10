@@ -1,0 +1,25 @@
+{
+  "indices": [
+    0,
+    91
+  ],
+  "chips_dir": "stand_in_train_chips_128_raw",
+  "residuals_dir": null,
+  "every_voxel": {
+    "chips": 92,
+    "truth": 35942,
+    "total": 96468992,
+    "not_truth": 96433050,
+    "pos_weight": 2683.018474208447
+  },
+  "present_chips": {
+    "chips": 85,
+    "truth": 35942,
+    "total": 89128960,
+    "not_truth": 89093018,
+    "pos_weight": 2478.7996772578044
+  },
+  "valid_voxels": {},
+  "used": "every_voxel",
+  "seconds": 0.24694547802209854
+}

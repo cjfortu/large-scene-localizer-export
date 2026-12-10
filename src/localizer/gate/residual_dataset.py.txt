@@ -1,0 +1,349 @@
+"""The front-end method variants' residuals written as a derived dataset, and read back.
+
+A learned stage that trains on what a non-learned front end leaves needs the
+residual volumes themselves, not only their scores. This module writes one
+scene's residuals for a chosen set of variants, as ``float16`` volumes in units of
+read-noise sigma, beside a small record of what the front end fixed on that
+scene (the measured shifts, where each variant has a residual, the artifact
+correction's count, the commit), and reads them back. It exists so that the writer, the
+checks of the written set and a later reader agree on one layout and one
+encoding. Without it each would restate the layout and the meaning of a zero
+voxel, and a reader would have no way to tell a voxel without a residual from
+a residual that rounds to zero.
+
+Layout under a dataset folder ``root`` (``Specs/brief_0013_background_removal_without_training.md``
+section 16.3 item 2), with ``stem`` the source scene's file stem
+(``vid{idx}_{label}``):
+
+| Path | What it holds |
+|---|---|
+| ``data_<arm>/<stem>.npy`` | ``float16`` ``(T, H, W)`` residual in read-noise sigma; 0 where the variant has none |
+| ``front_end/<stem>.npz`` | the scene's record (``scene_record``), written byte-deterministically |
+
+Which frame a residual is in depends on the variant. A median variant that registers
+the frames (A1) returns its residual in each frame's own coordinates, the frame the
+sensor delivered and the ground-truth mask uses: it registers the frames to take the
+median, then samples the median back at each frame's shift
+(``registered_median``). A predictor variant that registers the frames (A3) returns its
+residual in reference coordinates, where a point at frame position ``p`` sits
+at ``p - d_t`` with ``d_t`` the scene's measured shift of frame ``t``. The
+record names each variant's frame (``FRAME_SENSOR`` or ``FRAME_LINED_UP``) and
+holds ``d``.
+
+Arrays follow ``(T, H, W)``: frames x rows x columns. NumPy only.
+"""
+
+from __future__ import annotations
+
+import io
+import os
+import zipfile
+from pathlib import Path
+
+import numpy as np
+
+RESIDUAL_DTYPE = np.float16
+"""Storage type of a residual: half the bytes of float32, and its unit roundoff
+of 2**-11 relative is far below the read noise the residual is measured in."""
+
+FLOAT16_UNIT_ROUNDOFF = 2.0 ** -11
+"""Largest relative error of rounding a normal float to float16 (10 fraction bits)."""
+
+FRAME_SENSOR = "sensor"
+"""A residual in each frame's own coordinates, as the sensor delivered the frame."""
+
+FRAME_LINED_UP = "lined_up"
+"""A residual in reference coordinates: frame position ``p`` at ``p - d_t``."""
+
+RECORD_DIR = "front_end"
+"""Folder of the per-scene records."""
+
+
+def arm_dir(arm: str) -> str:
+    """Folder name of a variant's residuals, ``data_<arm in lower case>`` (``A1`` -> ``data_a1``).
+
+    Args:
+        arm: Variant name, non-empty, letters and digits only.
+
+    Returns:
+        The folder name.
+    """
+    if not isinstance(arm, str) or not arm or not arm.isalnum():
+        raise ValueError(f"method variant name must be a non-empty alphanumeric string; got {arm!r}")
+    return f"data_{arm.lower()}"
+
+
+def encode_residual(residual: np.ndarray, valid: np.ndarray, read_noise_counts: float) -> np.ndarray:
+    """A residual in counts as ``float16`` read-noise sigma, 0 where it is not valid.
+
+    Args:
+        residual: ``(T, H, W)`` counts, any real dtype; any value (NaN
+            included) where ``valid`` is False.
+        valid: bool ``(T, H, W)``, where the variant has a residual.
+        read_noise_counts: Read noise, counts, > 0.
+
+    Returns:
+        ``float16`` ``(T, H, W)``, ``residual / read_noise_counts`` where
+        valid, 0 elsewhere.
+
+    Raises:
+        ValueError: on mismatched shapes, a bad noise value, or a valid voxel
+            that is not finite or does not fit in ``float16`` (a silent inf
+            would poison every statistic a reader takes).
+    """
+    r = np.asarray(residual)
+    m = np.asarray(valid)
+    if r.ndim != 3 or m.shape != r.shape:
+        raise ValueError(f"residual and valid must be (T, H, W) of one shape; got {r.shape}, {m.shape}")
+    if m.dtype != bool:
+        raise ValueError(f"valid must be bool; got {m.dtype}")
+    if not (isinstance(read_noise_counts, (int, float)) and np.isfinite(read_noise_counts)
+            and read_noise_counts > 0):
+        raise ValueError(f"read_noise_counts must be a finite number > 0; got {read_noise_counts!r}")
+    x = np.where(m, r.astype(np.float64) / float(read_noise_counts), 0.0)
+    if not np.isfinite(x).all():
+        raise ValueError("a valid residual voxel is not finite")
+    peak = float(np.max(np.abs(x))) if x.size else 0.0
+    limit = float(np.finfo(RESIDUAL_DTYPE).max)
+    if peak > limit:
+        raise ValueError(f"a residual of {peak:.6g} sigma does not fit in float16 (max {limit})")
+    return x.astype(RESIDUAL_DTYPE)
+
+
+def pack_valid(valid: np.ndarray) -> np.ndarray:
+    """Pack a bool ``(T, H, W)`` mask into bits (``numpy.packbits`` along the flattened volume)."""
+    m = np.asarray(valid)
+    if m.dtype != bool or m.ndim != 3:
+        raise ValueError(f"valid must be a bool (T, H, W) array; got {m.dtype} {m.shape}")
+    return np.packbits(m.ravel())
+
+
+def unpack_valid(packed: np.ndarray, shape: tuple[int, int, int]) -> np.ndarray:
+    """Inverse of ``pack_valid``: bool array of ``shape`` ``(T, H, W)``."""
+    n = int(np.prod(shape))
+    p = np.asarray(packed, dtype=np.uint8).ravel()
+    if p.size != (n + 7) // 8:
+        raise ValueError(f"packed mask holds {p.size} bytes; shape {shape} needs {(n + 7) // 8}")
+    return np.unpackbits(p, count=n).astype(bool).reshape(shape)
+
+
+def scene_record(*, stem: str, shifts_px: np.ndarray, reference_index: int,
+                 arms: dict[str, dict], shape: tuple[int, int, int], read_noise_counts: float,
+                 edge_margin_px: dict[str, int], replaced_voxels: int, hot_pixels: int,
+                 hits: int, commit: str, frozen_commit: str) -> dict[str, np.ndarray]:
+    """The arrays of one scene's ``front_end`` record.
+
+    Args:
+        stem: Source scene's file stem, ``vid{idx}_{label}``.
+        shifts_px: float ``(T, 2)`` measured shifts ``(d_row, d_col)``, px:
+            frame position ``p`` sits at ``p - d_t`` in reference coordinates.
+        reference_index: Frame whose shift is the origin.
+        arms: Variant name -> ``{"frame": FRAME_SENSOR | FRAME_LINED_UP,
+            "valid": bool (T, H, W)}``.
+        shape: ``(T, H, W)`` of the residuals.
+        read_noise_counts: The sigma the residuals are divided by, counts.
+        edge_margin_px: Name -> margin, px, of each resampling step
+            (for example ``{"alignment": 4, "median": 4}``).
+        replaced_voxels: Voxels the artifact correction replaced.
+        hot_pixels: Sensor pixels the artifact correction called hot.
+        hits: Single-frame hits the artifact correction replaced.
+        commit: Commit the residuals were written from.
+        frozen_commit: Commit the variants were frozen at.
+
+    Returns:
+        Name -> array, every member a plain (non-object) array:
+        ``stem``, ``shape``, ``shifts_px``, ``reference_index``,
+        ``read_noise_counts``, ``units``, ``arms``, per variant ``frame_<arm>``,
+        ``has_residual_<arm>`` (bool ``(T,)``, the frames holding a residual
+        voxel) and ``valid_<arm>`` (``pack_valid``), ``edge_margin_<name>_px``,
+        ``replaced_voxels``, ``hot_pixels``, ``hits``, ``commit``,
+        ``frozen_commit``.
+    """
+    d = np.asarray(shifts_px, dtype=np.float64)
+    if len(shape) != 3 or d.shape != (shape[0], 2) or not np.isfinite(d).all():
+        raise ValueError(f"shifts_px must be finite (T, 2) for shape {shape}; got {d.shape}")
+    out: dict[str, np.ndarray] = {
+        "stem": np.array(stem), "shape": np.asarray(shape, dtype=np.int64), "shifts_px": d,
+        "reference_index": np.int64(reference_index), "read_noise_counts": np.float64(read_noise_counts),
+        "units": np.array("read_noise_sigma"), "arms": np.array(sorted(arms)),
+        "replaced_voxels": np.int64(replaced_voxels), "hot_pixels": np.int64(hot_pixels),
+        "hits": np.int64(hits), "commit": np.array(commit), "frozen_commit": np.array(frozen_commit)}
+    for name, margin in edge_margin_px.items():
+        out[f"edge_margin_{name}_px"] = np.int64(margin)
+    for arm, info in arms.items():
+        if info["frame"] not in (FRAME_SENSOR, FRAME_LINED_UP):
+            raise ValueError(f"method variant {arm}: frame must be {FRAME_SENSOR!r} or {FRAME_LINED_UP!r}; "
+                             f"got {info['frame']!r}")
+        v = np.asarray(info["valid"])
+        if v.shape != tuple(shape):
+            raise ValueError(f"method variant {arm}: valid has shape {v.shape}, expected {tuple(shape)}")
+        key = arm.lower()
+        out[f"frame_{key}"] = np.array(info["frame"])
+        out[f"has_residual_{key}"] = v.any(axis=(1, 2))
+        out[f"valid_{key}"] = pack_valid(v)
+    return out
+
+
+def save_npz_deterministic(path: str | Path, arrays: dict[str, np.ndarray]) -> None:
+    """Write arrays as an ``.npz`` whose bytes depend only on the arrays.
+
+    ``numpy.savez`` stamps each member with the current time, so two writes of
+    one scene would differ and a second write could not be checked byte-equal.
+    This writes the same zip layout with a fixed timestamp, fixed permissions
+    and members in name order, deflated. (``localizer.synth`` has the same
+    writer for scene records; ``localizer.gate`` may not import it.)
+
+    Args:
+        path: Output file.
+        arrays: Name -> array; names become ``<name>.npy`` members. Object
+            arrays are refused (no pickles).
+    """
+    with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for name in sorted(arrays):
+            buf = io.BytesIO()
+            np.lib.format.write_array(buf, np.asarray(arrays[name]), allow_pickle=False)
+            info = zipfile.ZipInfo(name + ".npy", date_time=(1980, 1, 1, 0, 0, 0))
+            info.compress_type = zipfile.ZIP_DEFLATED
+            info.external_attr = 0o644 << 16
+            zf.writestr(info, buf.getvalue())
+
+
+def _replace_into(path: Path, write) -> int:
+    """Write through a temporary file beside ``path`` and rename it into place; return the bytes.
+
+    A scene interrupted mid-write then leaves no file at ``path`` that looks
+    complete, and a resumed run writes it again.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.tmp{os.getpid()}")
+    try:
+        write(tmp)
+        os.replace(tmp, path)
+    finally:
+        if tmp.exists():
+            tmp.unlink()
+    return path.stat().st_size
+
+
+def write_scene(root: str | Path, stem: str, residuals: dict[str, np.ndarray],
+                record: dict[str, np.ndarray]) -> dict[str, int]:
+    """Write one scene's residuals and record under ``root``.
+
+    Args:
+        root: Dataset folder.
+        stem: Source scene's file stem.
+        residuals: Variant name -> ``float16`` ``(T, H, W)`` from ``encode_residual``.
+        record: ``scene_record`` of the same scene and variants.
+
+    Returns:
+        Path relative to ``root`` -> bytes written.
+    """
+    root = Path(root)
+    if set(residuals) != set(str(a) for a in np.atleast_1d(record["arms"])):
+        raise ValueError(f"residual method variants {sorted(residuals)} differ from the record's "
+                         f"{record['arms']}")
+    out = {}
+    for arm, vol in residuals.items():
+        v = np.asarray(vol)
+        if v.dtype != RESIDUAL_DTYPE or v.shape != tuple(int(x) for x in record["shape"]):
+            raise ValueError(f"method variant {arm}: residual must be {RESIDUAL_DTYPE.__name__} of shape "
+                             f"{tuple(record['shape'])}; got {v.dtype} {v.shape}")
+        rel = f"{arm_dir(arm)}/{stem}.npy"
+
+        def _w(p: Path, v=v) -> None:
+            with open(p, "wb") as fh:
+                np.lib.format.write_array(fh, v, allow_pickle=False)
+        out[rel] = _replace_into(root / rel, _w)
+    rel = f"{RECORD_DIR}/{stem}.npz"
+    out[rel] = _replace_into(root / rel, lambda p: save_npz_deterministic(p, record))
+    return out
+
+
+def load_record(root: str | Path, stem: str) -> dict[str, np.ndarray]:
+    """Read a scene's ``front_end`` record; every member loaded."""
+    with np.load(Path(root) / RECORD_DIR / f"{stem}.npz", allow_pickle=False) as z:
+        return {k: z[k] for k in z.files}
+
+
+def load_residual(root: str | Path, arm: str, stem: str,
+                  record: dict[str, np.ndarray] | None = None) -> tuple[np.ndarray, np.ndarray, str]:
+    """Read one variant's residual of one scene, with where it is valid and its frame.
+
+    Args:
+        root: Dataset folder.
+        arm: Variant name, e.g. ``"A3"``.
+        stem: Source scene's file stem.
+        record: The scene's record if already read; default None reads it.
+
+    Returns:
+        ``(residual, valid, frame)``: ``float16`` ``(T, H, W)`` sigma, bool
+        ``(T, H, W)``, and ``FRAME_SENSOR`` or ``FRAME_LINED_UP``.
+    """
+    rec = load_record(root, stem) if record is None else record
+    shape = tuple(int(x) for x in rec["shape"])
+    res = np.load(Path(root) / arm_dir(arm) / f"{stem}.npy", allow_pickle=False)
+    if res.shape != shape or res.dtype != RESIDUAL_DTYPE:
+        raise ValueError(f"{arm} {stem}: residual {res.dtype} {res.shape}, record says {shape}")
+    return res, unpack_valid(rec[f"valid_{arm.lower()}"], shape), str(rec[f"frame_{arm.lower()}"])
+
+
+def rms_sums_away(residual_sigma: np.ndarray, valid: np.ndarray, near_truth: np.ndarray) -> tuple[float, int]:
+    """Sum of squares (float64) and count of a residual in sigma over valid voxels away from ground truth.
+
+    The quantity the scorer's per-scene residual RMS is made of
+    (``sqrt(sumsq / n)``), so a residual read back from its file can be held
+    to the scorer's number.
+
+    Args:
+        residual_sigma: ``(T, H, W)`` sigma, any real dtype.
+        valid: bool ``(T, H, W)``.
+        near_truth: bool ``(T, H, W)``, voxels left out (the grown ground truth, in
+            the residual's frame).
+
+    Returns:
+        ``(sumsq, n)``.
+    """
+    away = np.asarray(valid, dtype=bool) & ~np.asarray(near_truth, dtype=bool)
+    x = np.asarray(residual_sigma)[away].astype(np.float64)
+    return float(np.sum(x * x)), int(away.sum())
+
+
+def residual_chip(residual: np.ndarray, valid: np.ndarray,
+                  chip_record: dict[str, np.ndarray]) -> tuple[np.ndarray, np.ndarray]:
+    """One chip of a scene's residual: the crop at the cell its chip record names.
+
+    A residual chip set is to its scene set what ``layered_v2_128x128x64``
+    is to ``layered_v2_512x512x64`` (brief_0014 section 8, P3.4 step 4):
+    chip ``idx`` is the crop of scene ``idx``'s residual, all frames, at the
+    cell ``localizer.synth.layered_chips`` recorded for it, so a chip's
+    residual, its volume and its mask cover the same pixels. The residual
+    must be in each frame's own coordinates, as the chip is; the crop is the
+    same index operation as the chip cutter's, so a chip equals its scene's
+    residual there exactly.
+
+    Args:
+        residual: ``(T, H, W)`` the scene's residual, any dtype, in the
+            sensor's frame.
+        valid: bool ``(T, H, W)``, where the variant has a residual.
+        chip_record: The chip's record (``scene_meta/<stem>.npz`` of the chip
+            set), read for ``origin_row``, ``origin_col`` and ``chip_px``.
+
+    Returns:
+        ``(residual_chip, valid_chip)``: ``(T, chip_px, chip_px)`` each,
+        contiguous copies.
+    """
+    r = np.asarray(residual)
+    m = np.asarray(valid)
+    if r.ndim != 3 or m.shape != r.shape or m.dtype != bool:
+        raise ValueError(f"residual and a bool valid must be (T, H, W) of one shape; got {r.shape}, "
+                         f"{m.dtype} {m.shape}")
+    try:
+        r0, c0, cp = (int(chip_record[k]) for k in ("origin_row", "origin_col", "chip_px"))
+    except KeyError as exc:
+        raise ValueError(f"chip record lacks {exc.args[0]!r}; it must name origin_row, origin_col and chip_px") \
+            from None
+    _, h, w = r.shape
+    if cp < 1 or r0 < 0 or c0 < 0 or r0 + cp > h or c0 + cp > w:
+        raise ValueError(f"chip of {cp} px at origin ({r0}, {c0}) does not lie inside the {h} x {w} scene")
+    return (np.ascontiguousarray(r[:, r0:r0 + cp, c0:c0 + cp]),
+            np.ascontiguousarray(m[:, r0:r0 + cp, c0:c0 + cp]))

@@ -1,0 +1,96 @@
+# Track-before-detect, the component named track integration
+# (localizer.gate.track_integration; Specs/spec_0004_track_integration.md section 5): sums a
+# front-end residual's matched-filter score along the paths a target could have taken over
+# the ground. Nothing here comes from the dataset's configs, its specs' values, or a scene
+# record (spec_0004 section 4, rule 1). Each constant carries its reason; the two chosen from
+# validation scores list the values tried and the score at each (section 4, rule 2).
+
+# Largest ground speed a path may have, px/frame, on each straight window and for B.
+# Chosen on validation scenes (indices 0 to 79) by the median over present scenes of S9's
+# recall on A3 at each scene's per-scene T_1 (its operating threshold at one false positive a
+# frame), track-aware: 1.0 gave 0.655, 1.5 gave 0.675, 2.0 gave 0.670, 2.5 gave 0.668. A
+# larger speed adds paths that noise can line up along as well as the targets that move that
+# fast; the straight bank's size, and S9's cost, grow as its square (A3 S9, median seconds a
+# scene on one core: 27, 54, 90, 157). The tables by subset are in the WS5 P5.1 handoff.
+max_speed_px_per_frame: 1.5
+
+# Straight windows, frames, each centred on the frame scored: the method variants S5, S9, S17 of
+# spec_0004 section 6. Odd, so the window has a centre frame.
+straight_windows_frames: [5, 9, 17]
+
+# B: frames between a forward run's start and the first frame it scores. A path of B spans
+# three of these, 18 frames: the shortest span of this block layout that is at least the 17
+# frames spec_0004 section 6 asks of B, so B is set against S17 at nearly its length.
+bend_block_frames: 6
+
+# B: velocity grid step, px/frame, and the largest change of velocity from one frame to the
+# next (one grid step on each axis). 0.5 lets a path reverse a 1 px/frame motion in four
+# frames, and a speed between grid points is followed by alternating neighbouring grid
+# velocities. A finer step multiplies the cost by the square of the refinement; the cost at
+# this step is in the handoff (spec_0004 section 7 item 9).
+bend_velocity_step_px_per_frame: 0.5
+
+# Share of a path's nominal frames (its window, or B's span) that must take part for the path
+# to have a score. More than half, so a sum is never mostly one-sided or mostly missing; a
+# shorter sum is what the shorter windows are for.
+min_share: 0.6
+
+# Quantiles whose half-difference is the measured spread of a score. For a normal
+# distribution it is the standard deviation; a sum over several frames is close to normal.
+# Robust to the few percent of voxels a target or a cloud's residual clutter holds.
+spread_quantiles: [0.158655, 0.841345]
+
+# Voxels sampled from the interior of a frame to measure a path's spread and its
+# frame-to-frame covariance. 2048 voxels hold a spread to about 2 percent (1 / sqrt(2 n)).
+scale_samples: 2048
+
+# Fewest voxels a frame must hold, in the interior used for those measurements or in one
+# count group of B, for the scale to be measured at all; fewer give no score there. At 256
+# the spread is held to about 4.4 percent.
+min_group_voxels: 256
+
+# Seed of the voxel samples, so the same input gives the same bytes.
+sample_seed: 20261127
+
+# The choice of spec_0004 section 5.6 (Note 1, section 15.3): a scene takes A1's residual
+# unless A1's matched-filter score shows a cloud's residual clutter, and A3's when it does.
+# Residual clutter stays at the same place over the ground from one frame to the next and is
+# wider than one point of light; read noise does neither, and a target is one point. Two
+# readings, each against the spread of the frame-to-frame difference at the same ground
+# position, in which persisting residual clutter cancels (track_integration.pick_statistics). A
+# scene takes A3 when either passes its limit. The values tried on the validation scenes,
+# indices 0 to 599, and the scenes on each side at each are in the WS5 P5.1a handoff.
+
+# First reading: the frame's own spread over the spread of its difference with the next frame,
+# median over frames. Independent noise gives 1 / sqrt(2) = 0.7071; residual clutter over a large
+# share of the frame raises it. On indices 0 to 599 it read 0.7027 to 0.7063 on the 110 scenes
+# with no cloud and 0.7316 or more on the 490 with cloud. Every limit tried inside that gap (0.71,
+# 0.715, 0.72, 0.725, 0.73) gave the same choice; 0.72 is the one nearest the middle of the gap
+# on a ratio scale (0.7189). The value sits just above 1 / sqrt(2) because A1's noise is
+# independent between frames by measurement (WS5 P5.1, lag-1 correlation -0.005 with no cloud),
+# not by assumption; a front end whose A1 noise is correlated between frames moves the
+# no-cloud value and needs the limit chosen again.
+pick_frame_ratio_max: 0.72
+
+# Second reading: residual-clutter pairs a frame, mean over frames. It counts residual clutter
+# by its area, so strong residual clutter on a small share of the frame, which the first
+# reading cannot see, is counted in full. On indices 0 to 599 the scenes with no cloud read at
+# most 8.34 (bright targets near one another) and every scene with cloud on which A1 alone has
+# per-scene T_1 over 20 read 1702 or more. 100 is the value tried nearest the middle of that
+# gap on a ratio scale (119): twelve times the most a scene with no cloud made, and a
+# seventeenth of the least a scene that A1 fails on made.
+pick_pairs_max: 100
+
+# Level both voxels of a residual-clutter pair pass, in units of the spread of the frame-to-frame
+# difference: about 5.7 times the frame's own noise spread with no cloud (sqrt(2) x 4), so read
+# noise makes on average well under one pair a frame. Tried 4, 6 and 8 at offsets 8 and 12 px
+# (handoff): 4 left the widest gap between the scenes with no cloud and the cloud scenes A1 fails
+# on (8.34 against 1702 pairs a frame; 5.39 against 196 at 6, 3.61 against 17 at 8).
+pick_pair_level: 4.0
+
+# Distance of a residual-clutter pair's two voxels along a row or a column, px. A point's
+# matched-filter response is the PSF (FWHM 2.0 px) seen through the filter of half-size 3 px
+# (configs/gate/front_end_arms.yaml); 8 = 2 x (3 + 1) puts the two voxels on opposite sides of
+# any one point's response, so one target cannot make a pair. 12 was tried and gave a narrower
+# gap (10.6 against 1576).
+pick_pair_offset_px: 8

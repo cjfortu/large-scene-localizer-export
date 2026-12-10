@@ -1,0 +1,39 @@
+# Registered-residual proposal baseline (non-learned).
+# Spec: Specs/brief_0002_registered_residual_baseline.md (sections 5 and 11).
+# Code: src/localizer/gate/registered_residual.py.
+#
+# Every value below was set from the generator's parameters
+# (configs/data/multi_target_swarm_512_v2.yaml) before any run on the
+# evaluation scenes (brief section 5.7).
+
+method:
+  # Per-pair background search bound, px/frame on each axis. The fastest
+  # background in the dataset moves 1.0 px/frame per axis, so its integer
+  # pair shift is at most 1; 2 is one more, so the search is not fitted to
+  # the generator's maximum (brief 5.2). 25 candidates per pair.
+  max_shift_px: 2
+
+  # A canvas pixel seen in fewer frames is not scored. A 2 px target at the
+  # slowest relative speed, 0.25 px/frame, covers one background pixel for at
+  # most 8 consecutive frames, so 9 sightings include one without it
+  # (brief 5.4).
+  min_valid_frames: 9
+
+  # Near-tie margin, fraction of overlap pixels. Two candidates whose mismatch
+  # fractions differ by no more than this are reported as tied. The 2x2-block
+  # background at the dataset's density (480000 members over 1536^2
+  # positions, about 0.20 per position) gives an expected mismatch of about
+  # 0.30 at one pixel off the true shift, and movers add at most about 0.003
+  # (about 100 targets x 8 changed pixels over 512^2) at the true shift. 0.01
+  # sits 30x below the first and 3x above the second.
+  tie_margin: 0.01
+
+percell_score:
+  # 64 px cells make the 8 x 8 grid of scripts/gate/rescore_percell.py on a
+  # 512 x 512 scene (its 16 x 16 low-res blocks of 4 px).
+  cell_px: 64
+  # Thresholds for predicting a cell positive, in full-resolution background-subtracted
+  # voxels over all frames.
+  # Only k = 1 compares directly with the Stage 1 region-proposal model,
+  # whose k counts 2x4x4 low-res voxels (brief M2).
+  k_sweep: [1, 2, 4, 8]

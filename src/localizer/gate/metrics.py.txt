@@ -105,7 +105,7 @@ def extract_proposals(
     ``labeled == comp_id`` mask over the entire labeled volume and then
     walked it via ``argwhere``. This blows up to hours on a 1M-voxel
     volume when an untrained model thresholds into tens of thousands of
-    tiny components (the Arm 3 epoch-1 hang signature). The vectorized
+    tiny components (the Variant 3 epoch-1 hang signature). The vectorized
     path runs in O(N_voxels) regardless of component count.
 
     The two paths produce the same ``PatchProposal`` set within float
@@ -184,7 +184,7 @@ def extract_proposals_legacy(
 
     Do not call from production code paths — pathologically slow on
     high-component-count outputs (see :func:`extract_proposals` docstring
-    for the Arm 3 incident).
+    for the Variant 3 incident).
     """
     if connectivity_structure is None:
         connectivity_structure = _DEFAULT_STRUCTURE
@@ -323,13 +323,13 @@ class DetectionEpochAccumulator:
     threshold: float = 0.5
     patch_h: int = 128
     patch_w: int = 128
-    # Phase 2 Section A: GRF-cluster-level coverage recall. When
+    # Phase 2 Section A: GRF-cluster-level recall. When
     # ``cluster_chip_size`` is set (full-res chip size in input voxels:
     # 32 at 128², 128 at 512²/1024²), each present scene's frame-0
     # chip-occupancy mask is 4-connectivity-labeled into GRF clusters,
     # and a cluster counts as "covered" if any top-``cluster_recall_k``
     # proposal contains a target belonging to it (the dataset-spec CC
-    # test). This is the coverage verdict metric -- robust to the
+    # test). This is the metric of the cluster-level recall verdict -- robust to the
     # sub-chip-crop artifact that depresses per-component recall@K at the
     # tight 1/8 rung (see the K1 @patch-16 characterization). ``None``
     # disables it (native low-res accumulator, where the full-res chip
@@ -341,8 +341,8 @@ class DetectionEpochAccumulator:
         self.n_absent: int = 0
         self.proposals_present_total: int = 0
         self.proposals_absent_total: int = 0
-        # v0.9 §7.1 multi-target hit accounting: topk_hits counts
-        # **per-target hits** summed across scenes, and topk_target_total
+        # v0.9 §7.1 multi-target true-positive accounting: topk_hits counts
+        # **per-target true positives** summed across scenes, and topk_target_total
         # counts the total number of true targets across scenes.
         # Aggregated recall@K = topk_hits[k] / topk_target_total[k].
         # On single-target data this reduces to v0.8 semantics bit-
@@ -351,20 +351,20 @@ class DetectionEpochAccumulator:
         self.topk_target_total: dict[int, int] = {k: 0 for k in self.ks}
         self.topk_considered_total: dict[int, int] = {k: 0 for k in self.ks}
         self.fp_total: int = 0
-        # Phase 2 (§5 item 6): proposal-centric gate-precision counters,
-        # accumulated on target-present scenes only. ``proposals_hit_total``
-        # counts proposals that contain >=1 true target (each proposal
-        # once, regardless of how many targets it covers);
-        # ``distinct_targets_hit_total`` counts true targets covered by
-        # >=1 proposal. These give a multi-target-safe present-side
+        # Phase 2 (§5 item 6): proposal-centric precision counters of the
+        # proposal model, accumulated on target-present scenes only.
+        # ``proposals_hit_total`` counts proposals that contain >=1 true
+        # target (each proposal once, regardless of how many targets it
+        # covers); ``distinct_targets_hit_total`` counts true targets covered
+        # by >=1 proposal. These give a multi-target-safe present-side
         # precision that the slot-denominator ``precision@K`` cannot
-        # (numerator counts target hits, denominator counts proposal
-        # slots — they no longer cancel for N>1).
+        # (numerator counts detected targets, one per target, denominator
+        # counts proposal slots — they no longer cancel for N>1).
         self.proposals_hit_total: int = 0
         self.distinct_targets_hit_total: int = 0
-        # Phase 2 Section A cluster-coverage counters (present scenes,
+        # Phase 2 Section A cluster-level recall counters (present scenes,
         # only when cluster_chip_size is set). cluster_recall_k = max(ks)
-        # so the coverage check uses the same top-K horizon as the
+        # so the cluster-level recall check uses the same top-K horizon as the
         # secondary recall@K (e.g. 15).
         self.clusters_total: int = 0
         self.clusters_hit_total: int = 0
@@ -400,7 +400,7 @@ class DetectionEpochAccumulator:
         # FP accounting: a "successful proposal" is any proposal that
         # contains any true target; the rest are FPs. Preserves the
         # v0.8 FP definition (was: one slot subtracted if any target
-        # was hit; rest are FP) generalized to multi-target.
+        # was detected; rest are FP) generalized to multi-target.
         any_target_hit_anywhere = any(
             _proposal_contains_target(p, tgt_hw)
             for p in proposals
@@ -410,7 +410,7 @@ class DetectionEpochAccumulator:
             self.fp_total += max(0, n_proposals - 1)
         else:
             self.fp_total += n_proposals
-        # Phase 2 (§5 item 6) gate-precision counters (present scenes).
+        # Phase 2 (§5 item 6) proposal-precision counters (present scenes).
         # Count each proposal once if it contains any true target.
         self.proposals_hit_total += sum(
             1 for p in proposals
@@ -422,7 +422,7 @@ class DetectionEpochAccumulator:
             1 for tgt_hw in target_centroids
             if any(_proposal_contains_target(p, tgt_hw) for p in proposals)
         )
-        # Phase 2 Section A: GRF-cluster-level coverage recall. A cluster
+        # Phase 2 Section A: GRF-cluster-level recall. A cluster
         # (4-conn group of occupied frame-0 chips) is covered if any of
         # the top-cluster_recall_k proposals contains a target assigned to
         # it. Robust to the sub-chip-crop artifact in per-component recall.
@@ -451,9 +451,10 @@ class DetectionEpochAccumulator:
                 cluster_hit[cid] = cluster_hit.get(cid, False) or hit
             self.clusters_total += len(cluster_hit)
             self.clusters_hit_total += sum(1 for v in cluster_hit.values() if v)
-        # Per-target hit counting at each K. A true target is "hit at K"
-        # if any of the top-K proposals contains it. Sum across targets
-        # gives per-scene hits at K, accumulated into topk_hits[k].
+        # Per-target true-positive counting at each K. A true target is a
+        # true positive at K if any of the top-K proposals contains it. Sum
+        # across targets gives per-scene true positives at K, accumulated
+        # into topk_hits[k].
         for k in self.ks:
             top = proposals[:k]
             scene_hits_at_k = sum(
@@ -475,7 +476,7 @@ class DetectionEpochAccumulator:
                 ``mean_fp_per_scene``,
                 ``n_present``, ``n_absent``.
 
-            v0.9 §7.1: ``recall@K`` is the **per-target hit rate**
+            v0.9 §7.1: ``recall@K`` is the **per-target recall**
             (``topk_hits[k] / topk_target_total[k]``) — the fraction of
             true targets across present scenes covered by at least one
             top-K proposal. On single-target data this reduces bit-
@@ -484,8 +485,9 @@ class DetectionEpochAccumulator:
             ``topk_hits[k] / sum(min(K, n_proposals))`` over target-
             present scenes only — diagnostic on multi-target data
             (the denominator counts proposal slots while the numerator
-            counts target hits; the two can no longer cancel cleanly
-            when N>1). Returns NaN where a denominator is zero.
+            counts detected targets, one per target; the two can no
+            longer cancel cleanly when N>1). Returns NaN where a
+            denominator is zero.
         """
         out: dict[str, float] = {
             "n_present": float(self.n_present),
@@ -515,10 +517,10 @@ class DetectionEpochAccumulator:
         out["mean_fp_per_scene"] = (
             self.fp_total / n_total if n_total > 0 else float("nan")
         )
-        # Phase 2 (§5 item 6) gate-precision metrics (present scenes).
+        # Phase 2 (§5 item 6) proposal-precision metrics (present scenes).
         # precision_present: fraction of present-scene proposals that
         # actually contain a target (proposal trustworthiness).
-        # redundancy_present: proposals per distinct target hit
+        # redundancy_present: proposals per distinct target detected
         # (efficiency; >1 means multiple proposals per covered target).
         out["precision_present"] = (
             self.proposals_hit_total / self.proposals_present_total
@@ -528,8 +530,8 @@ class DetectionEpochAccumulator:
             self.proposals_present_total / self.distinct_targets_hit_total
             if self.distinct_targets_hit_total > 0 else float("nan")
         )
-        # Phase 2 Section A: GRF-cluster coverage recall (the coverage
-        # verdict metric). NaN when cluster_chip_size disabled or no
+        # Phase 2 Section A: GRF-cluster-level recall (the metric of the
+        # cluster-level recall verdict). NaN when cluster_chip_size disabled or no
         # present clusters accumulated.
         out["cluster_recall"] = (
             self.clusters_hit_total / self.clusters_total

@@ -1,0 +1,1224 @@
+"""Score layered scenes with the non-learned baselines, by pointing mode and by cloud-layer count.
+
+For a folder of layered scenes (``localizer.synth.layered``) this runs the
+one-frame baseline (``localizer.gate.one_frame_contrast``) and the median over
+time (``localizer.gate.registered_median``) on every scene and writes one
+JSON with the numbers of spec_0002 section 5, P2.1a step 6, extended by
+spec_0003 section 5, P4.1 step 6. The baselines see only the volume (and, for the
+fourth way of the median, the pointing file, which is what a method is
+given); the ground-truth mask and the scene record are read here, to score them.
+
+The median over time is run in up to four ways (spec_0003 D10). Every scene:
+
+1. ``as_frames_come``: no shift.
+2. ``lined_up``: each frame first registered by the global sub-pixel shift the
+   baseline measures from the pixels.
+
+Target-following scenes (mode ``tracked``) only, since in a ground-stabilized
+scene the pointing path is zero and the fourth way would repeat the first:
+
+3. ``exact``: shifts are the recorded whole terrain displacement about the
+   reference frame, ``d(t) - d(ref)`` with ``d`` the record's
+   ``terrain_displacement_px``, so a failure of the baseline can be told from a
+   failure of its shifts.
+4. ``pointing``: shifts from the pointing file alone. Scene content appears
+   displaced by ``-p(t)``, so the shift is ``-(p(t) - p(ref))``; what is
+   left after it is the residual drift and jitter of spec_0002 D5.
+
+The shift convention is ``registered_median``'s: ``frame_t(y, x) ~=
+ref(y - d_row, x - d_col)``.
+
+Subsets. Every number below is given for each cloud-layer count and for all
+scenes together (``by_cloud_layers``, the layout of handoff_0005, so the
+output stays comparable), and again for each mode, over each layer count and
+over all layers (``by_mode``). Each subset sets its own one-frame threshold.
+
+What is counted (``t`` a frame, a "target-frame" a target in a frame whose
+nearest pixel lies inside it, "visible" when that target has a ground-truth voxel in
+that frame; the "followed" target is the one a target-following scene's line of sight
+follows, and every other target, every target of a ground-stabilized scene
+included, is one of the "others"):
+
+- One-frame baseline. Each visible target-frame's score is the baseline's highest
+  score within 1 px of the target's position. The threshold of a subset is
+  the value at or above which 90 percent of its visible target-frames
+  score. At that threshold a detection is a local maximum of the score (the
+  baseline's ``find_peaks``) at or above it; a detection within ``match_radius_px``
+  of a target's position in its frame is on a target, otherwise it is
+  counted under the first of hot pixel, single-frame cosmic-ray hit (in that frame)
+  within the same radius, else under neither. Recall is given for
+  the followed target and the others apart as well.
+- Median over time, each way, residual in read-noise sigma. RMS over valid
+  voxels away from ground truth (outside the ground-truth mask grown by
+  ``truth_guard_px``); the same away from ground truth, hot pixels and cosmic-ray hits; the
+  share of 64 px cells of target-absent scenes holding a valid voxel over 5 sigma;
+  the share of visible target-frames with a voxel over 5 sigma within 1 px
+  of the target, for all targets, for the followed target and for the
+  others. "Over 5 sigma" is ``residual > +5``; the counts for
+  ``|residual| > 5`` are given beside. Each way's shifts against the
+  recorded whole terrain displacement, px RMS per scene, as quantiles and as
+  the share of scenes over 1 px (for ``lined_up`` this is the error of the
+  baseline's own shifts; for ``as_frames_come`` the recorded displacement's own
+  RMS about the reference frame; for ``pointing`` the residual drift and
+  jitter about the reference frame; for ``exact`` zero).
+- The terrain's realized motion: drift speed and drift over the scene,
+  steady jitter, episodes per scene with their lengths and jitter, and the
+  realized jitter RMS outside and inside episodes.
+- The realized target peaks in sigma and as multiples of the terrain
+  variation, and how many sat at the floor.
+- Five scene-level statistics of the volume and how well each predicts the
+  label (area under the ROC curve), and a leave-one-out logistic
+  regression on all five, in every subset, so per mode as well as overall.
+- Redraws under spec_0002 D7 and the realized cloud values, from the scene
+  records.
+- Pointing, from the records (spec_0003 D7): scenes by mode, label and layer
+  count; ``follow_fallback`` scenes; per target-following scene the line of sight's
+  travel (sum of per-frame step lengths of ``p``) and extent (max minus min
+  per axis); the followed target's extent in the frame (max minus min of its
+  image track per axis); the targets inside the frame at the first and the
+  last frame (target-present scenes); and for scenes with cloud, whether some layer
+  travels less in the frame than the terrain does (travel the sum of
+  per-frame step lengths of the layer's ``cloud_displacement_px`` and of
+  ``terrain_displacement_px``).
+- For scenes with cloud, the median's numbers again with the scenes split by
+  whether their slowest layer moves under ``--slow-cloud-px-per-frame``
+  against the terrain's drift (spec_0002 section 5, P2.2 step 8): a cloud
+  that barely moves over the ground is close to part of the still
+  background (Amendment 2). Velocities are over the ground, so the split
+  means the same in both modes.
+
+Every scene's result in the checkpoint holds its mode, its followed target's index and
+every per-scene number above, so a later script can group the scenes
+another way without scoring them again.
+
+A long run writes each scene's result to ``--checkpoint-dir`` as it
+completes and logs its progress, so an interrupted run resumes from the
+scenes already scored and no result is held only in memory. A pass-1 line
+written before the mode was scored (no ``mode`` member) is scored again.
+
+Usage:
+    python scripts/data/score_layered.py --data-dir <root>/layered_v2_512x512x64_sample \
+        --one-frame-config configs/gate/one_frame_contrast.yaml \
+        --registration-config configs/gate/registered_median.yaml \
+        --out <analysis>/sample_scores.json --workers 8 --checkpoint-dir <run>/score_sample
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import os
+import resource
+import time
+from collections.abc import Callable, Hashable
+from multiprocessing import Pool
+from pathlib import Path
+
+for _var in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
+    os.environ.setdefault(_var, "1")
+
+import numpy as np  # noqa: E402
+from scipy import ndimage  # noqa: E402
+
+from localizer.gate import one_frame_contrast as ofc  # noqa: E402
+from localizer.gate import registered_median as rgm  # noqa: E402
+from localizer.synth.layered import MODE_NAMES, load_scene_record, pointing_path  # noqa: E402
+
+CELL_PX = 64            # the Stage 1 region-proposal model's cell, px (spec_0002 section 5, P2.1a step 6)
+DETECT_SIGMA = 5.0      # "over 5 sigma" (spec_0002 section 5, P2.1a step 6)
+NEAR_PX = 1.0           # "within 1 px of the target" (spec_0002 section 5, P2.1a step 6)
+MARK_SHARE = 0.9        # "marks 90 percent of visible target-frames"
+SHIFT_ERROR_PX = 1.0    # "the share of scenes over 1 px" of shift error (spec_0003 section 5, P4.1 step 6)
+SHIFT_QUANTILES = (0, 5, 10, 25, 50, 75, 90, 95, 100)
+"""Percentiles at which the per-scene shift error is reported: the tails and
+the quartiles, so a share of scenes with a large error shows at the 90th and
+95th even when the median is near zero."""
+MEDIAN_WAYS = ("as_frames_come", "lined_up")
+"""The two ways of spec_0002 D13, run on every scene: no shift, and the baseline's own measured shifts."""
+TRACKED_WAYS = ("exact", "pointing")
+"""The two ways spec_0003 D10 adds for target-following scenes: the recorded terrain displacement, and the
+pointing path."""
+ALL_WAYS = MEDIAN_WAYS + TRACKED_WAYS
+TARGET_PARTS = ("followed", "others")
+"""Target-frames counted apart (spec_0003 D10): the followed target, and every other target."""
+MARK_KINDS = ("target", "hot_pixel", "single_frame_hit", "neither")
+STAT_NAMES = ("mean", "std", "mean_abs_frame_diff", "laplacian_p99_9", "frame_diff_excess_kurtosis")
+PROGRESS_SECONDS = 60.0  # a progress line at least this often (conventions 4.3 asks for five minutes)
+
+logger = logging.getLogger("score_layered")
+
+
+def _scene_files(data_dir: Path) -> list[tuple[int, int]]:
+    """List the scenes of a folder that have a record.
+
+    Args:
+        data_dir: The dataset folder (``scene_meta/vid{idx}_{label}.npz``).
+
+    Returns:
+        ``(idx, label)`` of every scene with a record, in index order.
+    """
+    out = []
+    for p in (data_dir / "scene_meta").glob("vid*_*.npz"):
+        stem = p.stem[3:]
+        i, lab = stem.split("_")
+        out.append((int(i), int(lab)))
+    return sorted(out)
+
+
+def _load(data_dir: Path, idx: int, label: int) -> tuple[np.ndarray, np.ndarray, dict, np.ndarray]:
+    """Read the four files of one scene and check the pointing file against the record.
+
+    The pointing file is what a method is given and the record is ground truth; they
+    are written from the same array, so a mismatch means the folder is not
+    what the generator wrote, and the fourth way of the median would be
+    scored on a path the record does not describe.
+
+    Args:
+        data_dir: The dataset folder.
+        idx: Scene index.
+        label: Scene label, 1 present, 0 absent.
+
+    Returns:
+        The volume, counts, uint16 ``(T, H, W)``; the mask, uint8
+        ``(T, H, W)``; the record; the pointing path ``p(t)``, float64
+        ``(T, 2)`` px, ``(row, col)``.
+    """
+    vol = np.load(data_dir / "data_all" / f"vid{idx}_{label}.npy")
+    msk = np.load(data_dir / "label_msk" / f"vid{idx}_{label}_mask.npy")
+    rec = load_scene_record(data_dir / "scene_meta" / f"vid{idx}_{label}.npz")
+    pnt = np.load(pointing_path(data_dir, idx, label))
+    if pnt.shape != (vol.shape[0], 2):
+        raise ValueError(f"scene {idx}: pointing file has shape {pnt.shape}; expected ({vol.shape[0]}, 2)")
+    if not np.array_equal(pnt, rec["los_displacement_px"]):
+        raise ValueError(f"scene {idx}: pointing file differs from the record's los_displacement_px")
+    return vol, msk, rec, pnt
+
+
+def _in_frame(pos: np.ndarray, h: int, w: int) -> np.ndarray:
+    """Say where a position's nearest pixel lies in the frame.
+
+    Args:
+        pos: Positions, px, ``(..., 2)`` as ``(row, col)``.
+        h: Frame height, px.
+        w: Frame width, px.
+
+    Returns:
+        bool ``(...)``.
+    """
+    r = np.rint(pos)
+    return (r[..., 0] >= 0) & (r[..., 0] < h) & (r[..., 1] >= 0) & (r[..., 1] < w)
+
+
+def _visible_target_frames(rec: dict, n_t: int) -> np.ndarray:
+    """Mark the target-frames in which a target has a ground-truth voxel.
+
+    Args:
+        rec: The scene record (``truth_target``, ``truth_t``).
+        n_t: Frame count ``T``.
+
+    Returns:
+        bool ``(N, T)``, targets x frames.
+    """
+    n = rec["target_pos_image"].shape[0]
+    vis = np.zeros((n, n_t), dtype=bool)
+    if rec["truth_t"].size:
+        vis[rec["truth_target"].astype(np.int64), rec["truth_t"].astype(np.int64)] = True
+    return vis
+
+
+def _scene_stats(vol_sigma: np.ndarray) -> dict:
+    """Five scene-level statistics of a volume in sigma.
+
+    mean and std of the voxels; the mean absolute difference between
+    consecutive frames; the 99.9th percentile of the absolute spatial
+    Laplacian over all frames; the excess kurtosis of the frame differences.
+    They exist to show whether a rule could read the label off the volume
+    as a whole (spec_0002 D10).
+
+    Args:
+        vol_sigma: float ``(T, H, W)`` in read-noise sigma.
+
+    Returns:
+        Name (``STAT_NAMES``) to value.
+    """
+    d = np.diff(vol_sigma, axis=0)
+    dc = d - d.mean()
+    kurt = float(np.mean(dc ** 4) / np.mean(dc ** 2) ** 2 - 3.0)
+    lap_2d = np.abs(vol_sigma[:, 1:-1, 1:-1] * 4.0 - vol_sigma[:, :-2, 1:-1] - vol_sigma[:, 2:, 1:-1]
+                    - vol_sigma[:, 1:-1, :-2] - vol_sigma[:, 1:-1, 2:])
+    return {"mean": float(vol_sigma.mean()), "std": float(vol_sigma.std()),
+            "mean_abs_frame_diff": float(np.abs(d).mean()),
+            "laplacian_p99_9": float(np.percentile(lap_2d, 99.9)),
+            "frame_diff_excess_kurtosis": kurt}
+
+
+def _cell_flags(over: np.ndarray, cell: int) -> np.ndarray:
+    """Return, per cell, whether it holds a voxel predicted positive in any frame.
+
+    Args:
+        over: bool ``(T, H, W)``; ``H`` and ``W`` multiples of ``cell``.
+        cell: Cell side, px.
+
+    Returns:
+        bool ``(H / cell, W / cell)``.
+    """
+    t, h, w = over.shape
+    return over.reshape(t, h // cell, cell, w // cell, cell).any(axis=(0, 2, 4))
+
+
+def _travel(disp: np.ndarray) -> float:
+    """Path length of a displacement over the frames, px.
+
+    Args:
+        disp: ``(T, 2)`` px.
+
+    Returns:
+        The sum over frames of the length of each frame-to-frame step.
+    """
+    return float(np.sum(np.linalg.norm(np.diff(disp, axis=0), axis=1)))
+
+
+def _realized(rec: dict) -> dict:
+    """Realized values of one scene from its record: motion, target peaks, cloud.
+
+    Args:
+        rec: The scene record.
+
+    Returns:
+        Name to value or list; see the module docstring.
+    """
+    n_l = int(rec["n_layers"])
+    n_t = rec["jitter_px"].shape[0]
+    drift = float(np.linalg.norm(rec["terrain_drift_velocity"]))
+    sig_t = rec["jitter_sigma_px"]
+    steady = float(rec["steady_jitter_sigma_px"])
+    in_ep = sig_t != steady
+    j = rec["jitter_px"]
+    std = float(rec["realized_terrain_std_rendered_sigma"])
+    out = {
+        "psf_edge_ratio": float(rec["realized_psf_edge_ratio"]),
+        "terrain_std_rendered_sigma": std,
+        "drift_speed_px_per_frame": drift,
+        "drift_over_scene_px": drift * (n_t - 1),
+        "steady_jitter_sigma_px": steady,
+        "n_episodes": int(rec["n_episodes"]),
+        "episode_n_frames": rec["episode_n_frames"].tolist(),
+        "episode_jitter_sigma_px": rec["episode_jitter_sigma_px"].tolist(),
+        "frames_in_episodes": int(in_ep.sum()),
+        # Realized jitter per axis, px: RMS over frames and both axes.
+        "jitter_rms_outside_episodes_px": float(np.sqrt(np.mean(j[~in_ep] ** 2))) if (~in_ep).any() else None,
+        "jitter_rms_inside_episodes_px": float(np.sqrt(np.mean(j[in_ep] ** 2))) if in_ep.any() else None,
+        "terrain_displacement_range_px": float(np.max(np.ptp(rec["terrain_displacement_px"], axis=0))),
+        "target_peak_sigma": rec["target_peak_sigma"].tolist(),
+        "target_peak_over_terrain_std": (rec["target_peak_sigma"] / std).tolist(),
+        "target_peak_multiple_drawn": rec["target_peak_multiple"].tolist(),
+        "targets_at_floor": int(np.sum(rec["target_peak_at_floor"])),
+        "n_hot_pixels": int(rec["hot_pixel_pos"].shape[0]),
+        "n_hits": int(rec["hit_t"].size),
+        "cloud_covered_dark": rec["realized_cloud_covered_dark"].tolist() if n_l else [],
+        "cloud_covered_clear": rec["realized_cloud_covered_clear"].tolist() if n_l else [],
+        "cloud_field_dark": rec["realized_cloud_field_dark"].tolist() if n_l else [],
+        "frame32_transmittance_dark": float(rec["realized_frame32_transmittance_dark"]),
+    }
+    cfg = json.loads(str(rec["config_json"]))
+    chip = cfg["targets"]["chip_size"]
+    p0 = rec["target_pos_image"][:, 0] if rec["target_pos_image"].shape[0] else np.empty((0, 2))
+    if p0.shape[0]:
+        chips = {(int(y // chip), int(x // chip)) for y, x in np.floor(p0)}
+        out["targets_per_occupied_chip"] = float(p0.shape[0] / len(chips))
+    return out
+
+
+def _pointing_realized(rec: dict, pnt: np.ndarray, h: int, w: int) -> dict:
+    """What the line of sight did in one scene, from its record and pointing file (spec_0003 D7).
+
+    It exists so the sample shows the motion a target-following scene asks a method
+    to undo: how far the line of sight went, how far the followed target
+    strayed from where it was held, how many targets the moving window lost,
+    and whether a cloud layer is stiller in the frame than the terrain, the
+    case in which a rule that takes the stillest thing as background
+    registers to the cloud (spec_0003 D12).
+
+    Args:
+        rec: The scene record.
+        pnt: The pointing path ``p(t)``, float64 ``(T, 2)`` px, ``(row, col)``.
+        h: Frame height, px.
+        w: Frame width, px.
+
+    Returns:
+        ``los_travel_px`` (sum of per-frame step lengths of ``p``);
+        ``los_extent_px`` ``[row, col]`` (max minus min of ``p`` per axis);
+        ``anchor_extent_px`` ``[row, col]``, the extent of ``residual(t) -
+        residual(0)``, where the followed target (or, in an absent scene,
+        the point the line of sight is anchored to) sits relative to its
+        start; ``followed_image_extent_px`` ``[row, col]`` from the followed
+        target's recorded image track, None without a followed target;
+        ``targets_in_frame_first`` and ``targets_in_frame_last``, the
+        targets whose nearest pixel is in the frame at frame 0 and at the
+        last frame, None without targets; ``terrain_travel_in_frame_px``
+        and ``cloud_travel_in_frame_px`` (one per layer), path lengths of
+        the whole displacements in the frame; ``layer_slower_than_terrain``,
+        True when some layer's travel is below the terrain's, None without
+        cloud; ``follow_fallback``.
+    """
+    tpos = rec["target_pos_image"]
+    followed = int(rec["followed_target"])
+    res = rec["residual_displacement_px"]
+    terr = _travel(rec["terrain_displacement_px"])
+    cloud = [_travel(c) for c in rec["cloud_displacement_px"]]
+    out = {
+        "los_travel_px": _travel(pnt),
+        "los_extent_px": np.ptp(pnt, axis=0).tolist(),
+        "anchor_extent_px": np.ptp(res - res[0], axis=0).tolist(),
+        "followed_image_extent_px": np.ptp(tpos[followed], axis=0).tolist() if followed >= 0 else None,
+        "targets_in_frame_first": int(_in_frame(tpos[:, 0], h, w).sum()) if tpos.shape[0] else None,
+        "targets_in_frame_last": int(_in_frame(tpos[:, -1], h, w).sum()) if tpos.shape[0] else None,
+        "terrain_travel_in_frame_px": terr,
+        "cloud_travel_in_frame_px": cloud,
+        "layer_slower_than_terrain": bool(min(cloud) < terr) if cloud else None,
+        "follow_fallback": bool(rec["follow_fallback"]),
+    }
+    return out
+
+
+def _slowest_layer_vs_terrain(rec: dict) -> float | None:
+    """Speed of a scene's slowest cloud layer against the terrain's drift, px/frame; None without cloud.
+
+    Both velocities are over the ground, so the line of sight, which moves
+    terrain and cloud alike, does not enter.
+
+    Args:
+        rec: The scene record (``cloud_velocity`` ``(L, 2)`` and
+            ``terrain_drift_velocity`` ``(2,)``, px/frame, axes (y, x)).
+
+    Returns:
+        ``min_l |v_l - v_terrain|``, or None when the scene has no layer.
+    """
+    v = np.asarray(rec["cloud_velocity"], dtype=np.float64).reshape(-1, 2)
+    if v.shape[0] == 0:
+        return None
+    drift = np.asarray(rec["terrain_drift_velocity"], dtype=np.float64)
+    return float(np.min(np.linalg.norm(v - drift[None, :], axis=1)))
+
+
+def _score_median(vol: np.ndarray, msk: np.ndarray, rec: dict, rcfg: rgm.RegisteredMedianConfig,
+                  shifts: np.ndarray | None, sig: float, guard: int, artifact_near: np.ndarray,
+                  tgt: tuple, is_followed: np.ndarray) -> dict:
+    """Score one way of the median over time on one scene.
+
+    Args:
+        vol: uint16 ``(T, H, W)`` counts.
+        msk: uint8 ``(T, H, W)`` ground truth.
+        rec: The scene record.
+        rcfg: The baseline's config.
+        shifts: ``(T, 2)`` px to use (zeros: as the frames come), or None to
+            measure them (registered).
+        sig: Read noise, counts.
+        guard: Ground truth grown by this many px before the RMS is taken.
+        artifact_near: bool ``(T, H, W)``, voxels near a hot pixel or a cosmic-ray hit.
+        tgt: ``(ii, tt, rows, cols)`` of the visible target-frames, each
+            ``(Q,)``: target index, frame, image row and column, px.
+        is_followed: bool ``(Q,)``, the target-frame is the followed
+            target's.
+
+    Returns:
+        Sums and counts for ``_summarize_median``, with the target-frame
+        counts for all targets and for ``followed`` and ``others`` apart,
+        and the shift error against the recorded whole terrain
+        displacement, px RMS.
+    """
+    t0 = time.perf_counter()
+    res = rgm.registered_median(vol, rcfg, shifts=shifts)
+    out: dict = {"seconds": time.perf_counter() - t0}
+    r = res.residual / sig                                   # sigma; NaN where not valid
+    valid = res.valid
+    n_t, h, w = vol.shape
+    grow = np.ones((1, 2 * guard + 1, 2 * guard + 1), dtype=bool)
+    away = valid & ~ndimage.binary_dilation(msk > 0, structure=grow)
+    out["sumsq_away"] = float(np.sum(np.square(r[away], dtype=np.float64)))
+    out["n_away"] = int(away.sum())
+    away_all = away & ~artifact_near
+    out["sumsq_away_artifacts"] = float(np.sum(np.square(r[away_all], dtype=np.float64)))
+    out["n_away_artifacts"] = int(away_all.sum())
+    out["valid_share"] = float(valid.mean())
+    rz = np.nan_to_num(r, nan=0.0)
+    out["cells_flagged_pos"] = int(_cell_flags(valid & (rz > DETECT_SIGMA), CELL_PX).sum())
+    out["cells_flagged_abs"] = int(_cell_flags(valid & (np.abs(rz) > DETECT_SIGMA), CELL_PX).sum())
+    out["cells"] = int((h // CELL_PX) * (w // CELL_PX))
+    ii, tt, ty, tx = tgt
+    if tt.size:
+        near_pos = ofc.max_near(r, tt, ty, tx, NEAR_PX)
+        near_abs = ofc.max_near(np.abs(r), tt, ty, tx, NEAR_PX)
+    else:
+        near_pos = near_abs = np.empty(0)
+    det_pos, det_abs, scored = near_pos > DETECT_SIGMA, near_abs > DETECT_SIGMA, np.isfinite(near_pos)
+    out["target_frames_detected_pos"] = int(det_pos.sum())
+    out["target_frames_detected_abs"] = int(det_abs.sum())
+    out["target_frames_scored"] = int(scored.sum())
+    for part, sel in zip(TARGET_PARTS, (is_followed, ~is_followed)):
+        out[part] = {"detected_pos": int(det_pos[sel].sum()), "detected_abs": int(det_abs[sel].sum()),
+                     "scored": int(scored[sel].sum())}
+    true_d = rec["terrain_displacement_px"]
+    ref = res.reference_index
+    out["shift_error_vs_terrain_px_rms"] = float(np.sqrt(np.mean(np.sum(
+        (res.shifts - (true_d - true_d[ref])) ** 2, axis=1))))
+    return out
+
+
+def score_scene_pass1(args: tuple) -> dict:
+    """Everything of one scene except the one-frame baseline's detections, which need the subset's threshold.
+
+    The two extra ways of the median run only on target-following scenes,
+    inside this one pass, so each scene's files are read once.
+
+    Args:
+        args: ``(data_dir, idx, label, one_frame_config_path, registration_config_path,
+            match_radius_px, truth_guard_px)``.
+
+    Returns:
+        The scene's mode, followed target's index, counts, per-point scores,
+        per-way median sums, statistics and realized values (see the module
+        docstring).
+    """
+    data_dir, idx, label, ofc_path, rgm_path, match_r, guard = args
+    t_scene = time.perf_counter()
+    data_dir = Path(data_dir)
+    ocfg, rcfg = ofc.load_config(ofc_path), rgm.load_config(rgm_path)
+    vol, msk, rec, pnt = _load(data_dir, idx, label)
+    mode = str(np.asarray(rec["mode"]).item())
+    if mode not in MODE_NAMES:
+        raise ValueError(f"scene {idx}: mode {mode!r} is not one of {MODE_NAMES}")
+    followed = int(rec["followed_target"])
+    sig = float(rec["read_noise_counts"])
+    n_t, h, w = vol.shape
+    out: dict = {"idx": idx, "label": label, "n_layers": int(rec["n_layers"]),
+                 "mode": mode, "followed_target": followed,
+                 "psf_fwhm_px": float(rec["psf_fwhm_px"]),
+                 "slowest_layer_vs_terrain_px_per_frame": _slowest_layer_vs_terrain(rec)}
+
+    # Counts of targets and target-frames.
+    tpos = rec["target_pos_image"]
+    vis = _visible_target_frames(rec, n_t)
+    inside = _in_frame(tpos, h, w) if tpos.shape[0] else np.zeros((0, n_t), dtype=bool)
+    out["n_targets"] = int(tpos.shape[0])
+    out["n_target_frames"] = int(inside.sum())
+    vis &= inside
+    out["n_visible_target_frames"] = int(vis.sum())
+    ii, tt = np.nonzero(vis)                                 # target index, frame
+    tgt = (ii, tt, tpos[ii, tt, 0] if tt.size else np.empty(0), tpos[ii, tt, 1] if tt.size else np.empty(0))
+    is_followed = ii == followed                             # all False when followed is -1
+    out["n_visible_target_frames_followed"] = int(is_followed.sum())
+    out["n_visible_target_frames_others"] = int((~is_followed).sum())
+
+    # One-frame baseline: per-target-frame scores.
+    t0 = time.perf_counter()
+    score = ofc.contrast_score(vol, ocfg)
+    out["seconds_one_frame"] = time.perf_counter() - t0
+    out["target_scores"] = ofc.max_near(score, tt, tgt[2], tgt[3], NEAR_PX).tolist() if tt.size else []
+    out["target_score_followed"] = is_followed.astype(int).tolist()
+    del score
+
+    # Voxels near a hot pixel (every frame) or a cosmic-ray hit (its frame), grown as the
+    # one-frame matching radius plus the ground-truth guard, so the "away from
+    # artifacts" RMS leaves out their light and the spline's ringing around it.
+    near = np.zeros((n_t, h, w), dtype=bool)
+    hp = rec["hot_pixel_pos"]
+    if hp.shape[0]:
+        near[:, hp[:, 0], hp[:, 1]] = True
+    if rec["hit_t"].size:
+        near[rec["hit_t"], rec["hit_pos"][:, 0], rec["hit_pos"][:, 1]] = True
+    lgrow = np.ones((1, 2 * (guard + 2) + 1, 2 * (guard + 2) + 1), dtype=bool)
+    near = ndimage.binary_dilation(near, structure=lgrow)
+
+    shifts: dict[str, np.ndarray | None] = {"as_frames_come": np.zeros((n_t, 2)), "lined_up": None}
+    if mode == "tracked":
+        ref = rcfg.reference_index(n_t)
+        d = rec["terrain_displacement_px"]
+        # Content of frame t sits at its ground position plus d(t); against the
+        # reference frame that is a shift of d(t) - d(ref).
+        shifts["exact"] = d - d[ref]
+        # The line of sight displaces content by -p(t), so the pointing file
+        # alone gives the shift -(p(t) - p(ref)); it leaves the residual drift
+        # and jitter of spec_0002 D5 unregistered.
+        shifts["pointing"] = -(pnt - pnt[ref])
+    out["median"] = {w: _score_median(vol, msk, rec, rcfg, s, sig, guard, near, tgt, is_followed)
+                     for w, s in shifts.items()}
+    del near
+
+    out["stats"] = _scene_stats(vol.astype(np.float64) / sig)
+    out["redraws"] = {"span": int(rec["target_span_redraws"].sum()) if rec["target_span_redraws"].size else 0,
+                      "speed": int(rec["target_speed_redraws"].sum()) if rec["target_speed_redraws"].size else 0,
+                      "set": max(0, int(rec["n_set_draws"]) - 1)}
+    out["realized"] = _realized(rec)
+    out["pointing"] = _pointing_realized(rec, pnt, h, w)
+    out["seconds_pass1"] = time.perf_counter() - t_scene
+    out["peak_rss_mib"] = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024.0
+    return out
+
+
+def _pass1_job(args: tuple) -> list[dict]:
+    """``score_scene_pass1`` as a one-result list, the shape ``_run_checkpointed`` takes.
+
+    Args:
+        args: As ``score_scene_pass1``.
+
+    Returns:
+        ``[result]``.
+    """
+    return [score_scene_pass1(args)]
+
+
+def _classify_marks(pk: dict, rec: dict, n_t: int, match_r: float) -> dict:
+    """Count one-frame detections by what they sit on.
+
+    Args:
+        pk: Peaks as ``find_peaks`` gives them (``t``, ``y``, ``x``, each ``(P,)``).
+        rec: The scene record.
+        n_t: Frame count ``T``.
+        match_r: A detection this close to an object's position is on it, px.
+
+    Returns:
+        Counts under ``MARK_KINDS``: on a target, else a hot pixel, else a
+        single-frame cosmic-ray hit of that frame, else neither.
+    """
+    counts = dict.fromkeys(MARK_KINDS, 0)
+    tpos = rec["target_pos_image"]
+    hot = rec["hot_pixel_pos"].astype(np.float64)
+    for t in range(n_t):
+        sel = pk["t"] == t
+        if not np.any(sel):
+            continue
+        pts = np.stack([pk["y"][sel], pk["x"][sel]], axis=1).astype(np.float64)
+        left = np.ones(pts.shape[0], dtype=bool)
+        groups = [("target", tpos[:, t] if tpos.shape[0] else np.empty((0, 2))),
+                  ("hot_pixel", hot),
+                  ("single_frame_hit", rec["hit_pos"][rec["hit_t"] == t].astype(np.float64))]
+        for name, obj in groups:
+            if obj.shape[0] == 0 or not left.any():
+                continue
+            d = np.min(np.hypot(pts[left, None, 0] - obj[None, :, 0], pts[left, None, 1] - obj[None, :, 1]), axis=1)
+            hit = np.zeros_like(left)
+            hit[np.nonzero(left)[0][d <= match_r]] = True
+            counts[name] += int(hit.sum())
+            left &= ~hit
+        counts["neither"] += int(left.sum())
+    return counts
+
+
+def score_scene_pass2(args: tuple) -> list[dict]:
+    """The one-frame baseline's detections at each of a scene's subset thresholds, classified by what they sit on.
+
+    A scene belongs to four subsets (its layer count, all scenes, its mode at
+    its layer count, its mode over all layers), each with its own
+    threshold. The score is computed once and its peaks found once at the
+    lowest threshold: a peak is a local maximum of its window regardless of
+    the floor, so the peaks at a higher threshold are exactly those at the
+    lowest with a value at or above it.
+
+    Args:
+        args: ``(data_dir, idx, label, one_frame_config_path, thresholds,
+            match_radius_px)``; ``thresholds`` a tuple of sigma values.
+
+    Returns:
+        One result per threshold, in the order given: ``idx``, ``marks``
+        (counts under ``MARK_KINDS``) and ``n_frames``.
+    """
+    data_dir, idx, label, ofc_path, thresholds, match_r = args
+    ocfg = ofc.load_config(ofc_path)
+    vol, _, rec, _ = _load(Path(data_dir), idx, label)
+    n_t = vol.shape[0]
+    score = ofc.contrast_score(vol, ocfg)
+    pk = ofc.find_peaks(score, min(thresholds), ocfg.peak_radius_px)
+    del score
+    out = []
+    for thr in thresholds:
+        keep = pk["value"] >= thr
+        sub = {k: v[keep] for k, v in pk.items()}
+        out.append({"idx": idx, "marks": _classify_marks(sub, rec, n_t, match_r), "n_frames": n_t})
+    return out
+
+
+def _auc(pos: np.ndarray, neg: np.ndarray) -> float | None:
+    """Area under the ROC curve: P(score of pos > score of neg), ties counted half.
+
+    Args:
+        pos: Scores of the positive class, ``(n1,)``; non-finite dropped.
+        neg: Scores of the negative class, ``(n0,)``; non-finite dropped.
+
+    Returns:
+        The area, or None when a class is empty.
+    """
+    from scipy.stats import rankdata
+
+    pos, neg = np.asarray(pos, float), np.asarray(neg, float)
+    pos, neg = pos[np.isfinite(pos)], neg[np.isfinite(neg)]
+    if pos.size == 0 or neg.size == 0:
+        return None
+    ranks = rankdata(np.concatenate([pos, neg]))
+    return float((ranks[:pos.size].sum() - pos.size * (pos.size + 1) / 2.0) / (pos.size * neg.size))
+
+
+def _loo_logistic_auc(x: np.ndarray, y: np.ndarray) -> float | None:
+    """AUC of a leave-one-out logistic regression on standardized features.
+
+    Args:
+        x: ``(n, k)`` features.
+        y: ``(n,)`` labels 0/1.
+
+    Returns:
+        The AUC of the held-out probabilities, or None with one class only.
+    """
+    from sklearn.linear_model import LogisticRegression
+
+    if len(set(y.tolist())) < 2:
+        return None
+    p = np.empty(y.size)
+    for i in range(y.size):
+        m = np.ones(y.size, dtype=bool)
+        m[i] = False
+        mu, sd = x[m].mean(axis=0), x[m].std(axis=0) + 1e-12
+        if len(set(y[m].tolist())) < 2:
+            return None
+        clf = LogisticRegression(C=1.0, max_iter=2000).fit((x[m] - mu) / sd, y[m])
+        p[i] = clf.predict_proba(((x[i] - mu) / sd)[None, :])[0, 1]
+    return _auc(p[y == 1], p[y == 0])
+
+
+def _dist(v: list) -> dict:
+    """Summarize a list as n, min, 5th, 50th, 95th percentile and max.
+
+    Args:
+        v: Values; None entries are dropped.
+
+    Returns:
+        ``{"n": 0}`` when nothing is left, else the six numbers.
+    """
+    a = np.asarray([x for x in v if x is not None], dtype=float)
+    if a.size == 0:
+        return {"n": 0}
+    q = np.percentile(a, [0, 5, 50, 95, 100])
+    return {"n": int(a.size), "min": float(q[0]), "p5": float(q[1]), "median": float(q[2]),
+            "p95": float(q[3]), "max": float(q[4])}
+
+
+def _quantiles(v: list) -> dict:
+    """Summarize a list at the percentiles ``SHIFT_QUANTILES``.
+
+    Args:
+        v: Values; None entries are dropped.
+
+    Returns:
+        ``n`` and ``p<q>`` for each percentile; ``{"n": 0}`` when empty.
+    """
+    a = np.asarray([x for x in v if x is not None], dtype=float)
+    if a.size == 0:
+        return {"n": 0}
+    q = np.percentile(a, SHIFT_QUANTILES)
+    return {"n": int(a.size), **{f"p{p}": float(x) for p, x in zip(SHIFT_QUANTILES, q)}}
+
+
+def _share(num: int, den: int) -> float | None:
+    """``num / den``, None when ``den`` is 0."""
+    return num / den if den else None
+
+
+def _summarize_median(scenes: list[dict], way: str) -> dict | None:
+    """A subset's numbers of one way of the median over time.
+
+    Only the scenes on which the way was run count: every scene for the
+    first two ways, the target-following scenes for ``exact`` and ``pointing``.
+
+    Args:
+        scenes: Pass-1 results of the subset's scenes.
+        way: One of ``ALL_WAYS``.
+
+    Returns:
+        The way's block, or None when no scene of the subset ran it.
+    """
+    sc = [s for s in scenes if way in s["median"]]
+    if not sc:
+        return None
+    ms = [s["median"][way] for s in sc]
+    absent = [s["median"][way] for s in sc if s["label"] == 0]
+    n_vis = sum(s["n_visible_target_frames"] for s in sc)
+    n_away = sum(m["n_away"] for m in ms)
+    n_away_a = sum(m["n_away_artifacts"] for m in ms)
+    n_cells_abs = sum(m["cells"] for m in absent)
+    err = [m["shift_error_vs_terrain_px_rms"] for m in ms]
+    n_over = int(sum(e > SHIFT_ERROR_PX for e in err))
+    parts = {}
+    for part in TARGET_PARTS:
+        n_p = sum(s[f"n_visible_target_frames_{part}"] for s in sc)
+        parts[part] = {
+            "visible_target_frames": n_p,
+            "visible_target_frames_with_valid_residual": sum(m[part]["scored"] for m in ms),
+            "visible_target_frames_over_5sigma_within_1px": sum(m[part]["detected_pos"] for m in ms),
+            "share_visible_target_frames_over_5sigma_within_1px": _share(
+                sum(m[part]["detected_pos"] for m in ms), n_p),
+            "share_visible_target_frames_abs_over_5sigma_within_1px": _share(
+                sum(m[part]["detected_abs"] for m in ms), n_p),
+        }
+    return {
+        "scenes": len(sc),
+        "residual_rms_away_from_truth_sigma": float(np.sqrt(sum(m["sumsq_away"] for m in ms) / n_away))
+        if n_away else None,
+        "residual_rms_away_from_truth_and_artifacts_sigma": float(np.sqrt(
+            sum(m["sumsq_away_artifacts"] for m in ms) / n_away_a)) if n_away_a else None,
+        "voxels_away_from_truth": n_away,
+        "absent_cells": n_cells_abs,
+        "share_absent_cells_with_voxel_over_5sigma": _share(sum(m["cells_flagged_pos"] for m in absent),
+                                                            n_cells_abs),
+        "share_absent_cells_with_abs_voxel_over_5sigma": _share(sum(m["cells_flagged_abs"] for m in absent),
+                                                                n_cells_abs),
+        "share_visible_target_frames_over_5sigma_within_1px": _share(
+            sum(m["target_frames_detected_pos"] for m in ms), n_vis),
+        "share_visible_target_frames_abs_over_5sigma_within_1px": _share(
+            sum(m["target_frames_detected_abs"] for m in ms), n_vis),
+        "visible_target_frames_with_valid_residual": sum(m["target_frames_scored"] for m in ms),
+        "target_frames_by_part": parts,
+        "valid_voxel_share": float(np.mean([m["valid_share"] for m in ms])),
+        "shift_error_vs_terrain_px_rms_per_scene": _dist(err),
+        "shift_error_vs_terrain_px_rms_quantiles": _quantiles(err),
+        "scenes_shift_error_over_1px": n_over,
+        "share_scenes_shift_error_over_1px": _share(n_over, len(err)),
+        "seconds_per_scene": _dist([m["seconds"] for m in ms]),
+    }
+
+
+def _summarize_pointing(scenes: list[dict]) -> dict:
+    """A subset's numbers of how the line of sight pointed (spec_0003 P4.1 step 6, "realized").
+
+    Args:
+        scenes: Pass-1 results of the subset's scenes.
+
+    Returns:
+        Scene counts by mode; over the subset's target-following scenes, the
+        ``follow_fallback`` count and the distributions of the line of
+        sight's travel and extent (per axis and the larger axis), of the
+        anchor's extent, and of the followed target's extent in the frame
+        (target-following present scenes); over the subset's present scenes, the
+        targets in the frame at the first and the last frame; over the
+        subset's scenes with cloud, how many have a layer that travels less
+        in the frame than the terrain does.
+    """
+    trk = [s for s in scenes if s["mode"] == "tracked"]
+    pt = [s["pointing"] for s in trk]
+    fol = [p["followed_image_extent_px"] for p in pt if p["followed_image_extent_px"] is not None]
+    pres = [s["pointing"] for s in scenes if s["label"] == 1 and s["pointing"]["targets_in_frame_first"] is not None]
+    first = sum(p["targets_in_frame_first"] for p in pres)
+    last = sum(p["targets_in_frame_last"] for p in pres)
+    cloudy = [s["pointing"] for s in scenes if s["n_layers"] > 0]
+    slower = sum(bool(p["layer_slower_than_terrain"]) for p in cloudy)
+    return {
+        "scenes_by_mode": {m: sum(s["mode"] == m for s in scenes) for m in MODE_NAMES},
+        "tracked_scenes": len(trk),
+        "follow_fallback_scenes": sum(p["follow_fallback"] for p in pt),
+        "los_travel_px": _dist([p["los_travel_px"] for p in pt]),
+        "los_extent_row_px": _dist([p["los_extent_px"][0] for p in pt]),
+        "los_extent_col_px": _dist([p["los_extent_px"][1] for p in pt]),
+        "los_extent_larger_axis_px": _dist([max(p["los_extent_px"]) for p in pt]),
+        "anchor_extent_larger_axis_px": _dist([max(p["anchor_extent_px"]) for p in pt]),
+        "followed_image_extent_row_px": _dist([e[0] for e in fol]),
+        "followed_image_extent_col_px": _dist([e[1] for e in fol]),
+        "followed_image_extent_larger_axis_px": _dist([max(e) for e in fol]),
+        "present_scenes_with_targets": len(pres),
+        "targets_in_frame_first_frame": _dist([p["targets_in_frame_first"] for p in pres]),
+        "targets_in_frame_last_frame": _dist([p["targets_in_frame_last"] for p in pres]),
+        "targets_in_frame_first_frame_total": first,
+        "targets_in_frame_last_frame_total": last,
+        "terrain_travel_in_frame_px": _dist([s["pointing"]["terrain_travel_in_frame_px"] for s in scenes]),
+        "scenes_with_cloud": len(cloudy),
+        "scenes_with_a_layer_travelling_less_than_terrain": slower,
+        "share_scenes_with_cloud_with_a_layer_travelling_less_than_terrain": _share(slower, len(cloudy)),
+    }
+
+
+def summarize(scenes: list[dict], marks: dict[int, dict], thr: float) -> dict:
+    """A subset's numbers for a list of pass-1 scenes with their pass-2 detections.
+
+    Args:
+        scenes: Pass-1 results of the subset's scenes.
+        marks: Scene index -> pass-2 result at the subset's threshold.
+        thr: The subset's one-frame threshold, sigma.
+
+    Returns:
+        The subset's block of the output JSON.
+    """
+    pres = [s for s in scenes if s["label"] == 1]
+    absent = [s for s in scenes if s["label"] == 0]
+    tgt = np.concatenate([np.asarray(s["target_scores"], float) for s in scenes]) if scenes else np.empty(0)
+    fol = np.concatenate([np.asarray(s["target_score_followed"], bool) for s in scenes]) if scenes \
+        else np.empty(0, bool)
+    n_tf = sum(s["n_target_frames"] for s in scenes)
+    n_vis = sum(s["n_visible_target_frames"] for s in scenes)
+    mk = {k: sum(marks[s["idx"]]["marks"][k] for s in scenes) for k in MARK_KINDS}
+    frames = sum(marks[s["idx"]]["n_frames"] for s in scenes)
+    y = np.array([s["label"] for s in scenes])
+    xs = np.array([[s["stats"][k] for k in STAT_NAMES] for s in scenes]) if scenes else np.empty((0, 5))
+    stat_auc = {k: _auc(xs[y == 1, j], xs[y == 0, j]) if scenes else None for j, k in enumerate(STAT_NAMES)}
+    real = [s["realized"] for s in scenes]
+    n_ep = [r["n_episodes"] for r in real]
+    peaks = [v for r in real for v in r["target_peak_sigma"]]
+    by_part = {}
+    for part, sel in zip(TARGET_PARTS, (fol, ~fol)):
+        by_part[part] = {"visible_target_frames": int(sel.sum()),
+                         "share_marked": float(np.mean(tgt[sel] >= thr)) if sel.any() else None}
+    return {
+        "scenes": len(scenes), "present_scenes": len(pres), "absent_scenes": len(absent),
+        "targets": sum(s["n_targets"] for s in scenes),
+        "target_frames": n_tf, "visible_target_frames": n_vis,
+        "share_target_frames_visible": (n_vis / n_tf) if n_tf else None,
+        "one_frame": {
+            "threshold_sigma": thr,
+            "share_visible_target_frames_marked": float(np.mean(tgt >= thr)) if tgt.size else None,
+            "visible_target_frames_marked_by_part": by_part,
+            "marks_per_frame_not_on_target": {
+                "hot_pixel": mk["hot_pixel"] / frames if frames else None,
+                "single_frame_hit": mk["single_frame_hit"] / frames if frames else None,
+                "neither": mk["neither"] / frames if frames else None,
+                "total": (mk["hot_pixel"] + mk["single_frame_hit"] + mk["neither"]) / frames if frames else None,
+            },
+            "marks_per_frame_on_target": mk["target"] / frames if frames else None,
+            "frames": frames,
+            "target_score": _dist(tgt.tolist()),
+        },
+        "median_over_time": {way: _summarize_median(scenes, way) for way in ALL_WAYS},
+        "motion": {
+            "drift_speed_px_per_frame": _dist([r["drift_speed_px_per_frame"] for r in real]),
+            "drift_over_scene_px": _dist([r["drift_over_scene_px"] for r in real]),
+            "steady_jitter_sigma_px": _dist([r["steady_jitter_sigma_px"] for r in real]),
+            "jitter_rms_outside_episodes_px": _dist([r["jitter_rms_outside_episodes_px"] for r in real]),
+            "episodes_per_scene": _dist(n_ep),
+            "scenes_by_episode_count": {str(k): n_ep.count(k) for k in sorted(set(n_ep))},
+            "episode_n_frames": _dist([v for r in real for v in r["episode_n_frames"]]),
+            "episode_jitter_sigma_px": _dist([v for r in real for v in r["episode_jitter_sigma_px"]]),
+            "jitter_rms_inside_episodes_px": _dist([r["jitter_rms_inside_episodes_px"] for r in real]),
+            "frames_in_episodes_per_scene": _dist([r["frames_in_episodes"] for r in real]),
+            "terrain_displacement_range_px": _dist([r["terrain_displacement_range_px"] for r in real]),
+        },
+        "pointing": _summarize_pointing(scenes),
+        "target_peaks": {
+            "peak_sigma": _dist(peaks),
+            "peak_over_terrain_std": _dist([v for r in real for v in r["target_peak_over_terrain_std"]]),
+            "multiple_drawn": _dist([v for r in real for v in r["target_peak_multiple_drawn"]]),
+            "targets_at_floor": sum(r["targets_at_floor"] for r in real),
+            "targets": len(peaks),
+            "terrain_std_rendered_sigma": _dist([r["terrain_std_rendered_sigma"] for r in real]),
+        },
+        "scene_statistics_auc": stat_auc,
+        "scene_statistics_auc_loo_logistic_all_five": _loo_logistic_auc(xs, y) if scenes else None,
+        "redraws": {k: sum(s["redraws"][k] for s in scenes) for k in ("span", "speed", "set")},
+        "sensor_artifacts": {
+            "hot_pixels_per_scene": _dist([r["n_hot_pixels"] for r in real]),
+            "hits_per_scene": _dist([r["n_hits"] for r in real]),
+        },
+        "realized": {
+            "psf_edge_ratio": _dist([r["psf_edge_ratio"] for r in real]),
+            "cloud_covered_share_under_5pct_light": _dist([v for r in real for v in r["cloud_covered_dark"]]),
+            "cloud_covered_share_over_half_light": _dist([v for r in real for v in r["cloud_covered_clear"]]),
+            "cloud_field_share_under_5pct_light_per_layer": _dist([v for r in real for v in r["cloud_field_dark"]]),
+            "frame32_share_under_5pct_light": _dist([r["frame32_transmittance_dark"] for r in real]),
+            "targets_per_occupied_chip": _dist([r["targets_per_occupied_chip"] for r in real
+                                                if "targets_per_occupied_chip" in r]),
+        },
+        "seconds_per_scene_one_frame_rule": _dist([s["seconds_one_frame"] for s in scenes]),
+        "seconds_per_scene_pass1": _dist([s["seconds_pass1"] for s in scenes]),
+    }
+
+
+def scene_counts(pass1: list[dict]) -> dict:
+    """Scenes by mode, label and cloud-layer count (spec_0003 D7's counts, realized).
+
+    Args:
+        pass1: Pass-1 results of every scene of the folder.
+
+    Returns:
+        ``by_mode_label_layers[mode][label][layers]`` (label ``"1"``
+        present, ``"0"`` absent), totals by mode, by label and by layer
+        count, and the ``follow_fallback`` count.
+    """
+    nested: dict = {m: {} for m in MODE_NAMES}
+    for s in pass1:
+        lab = nested[s["mode"]].setdefault(str(s["label"]), {})
+        lab[str(s["n_layers"])] = lab.get(str(s["n_layers"]), 0) + 1
+    for m in nested:
+        nested[m] = {lab: dict(sorted(v.items(), key=lambda kv: int(kv[0])))
+                     for lab, v in sorted(nested[m].items(), reverse=True)}
+    layers = sorted({s["n_layers"] for s in pass1})
+    return {
+        "scenes": len(pass1),
+        "by_mode_label_layers": nested,
+        "by_mode": {m: sum(s["mode"] == m for s in pass1) for m in MODE_NAMES},
+        "by_label": {lab: sum(s["label"] == int(lab) for s in pass1) for lab in ("1", "0")},
+        "by_layers": {str(n): sum(s["n_layers"] == n for s in pass1) for n in layers},
+        "follow_fallback_scenes": sum(s["pointing"]["follow_fallback"] for s in pass1),
+    }
+
+
+def cloudy_by_slowest_layer(pass1: list[dict], slow: float) -> dict:
+    """The median's subset numbers for scenes with cloud, split by their slowest layer's speed.
+
+    Args:
+        pass1: Pass-1 results of every scene of the folder.
+        slow: Speed against the terrain's drift, px/frame, under which a
+            scene's slowest layer counts as slow.
+
+    Returns:
+        For all scenes with cloud and for each layer count: under ``slow``
+        and at or above it, the scene, target-frame and visible
+        target-frame counts, the slowest layer's speed, and every way of
+        the median over time as ``_summarize_median`` gives them.
+    """
+    cloudy = [s for s in pass1 if s["n_layers"] > 0]
+    groups = {"all": cloudy}
+    for s in cloudy:
+        groups.setdefault(str(s["n_layers"]), []).append(s)
+    out: dict = {"slow_px_per_frame": slow}
+    for g, sc in sorted(groups.items()):
+        block = {}
+        for name, part in (("under", [s for s in sc if s["slowest_layer_vs_terrain_px_per_frame"] < slow]),
+                           ("at_least", [s for s in sc if s["slowest_layer_vs_terrain_px_per_frame"] >= slow])):
+            n_vis = sum(s["n_visible_target_frames"] for s in part)
+            n_tf = sum(s["n_target_frames"] for s in part)
+            block[name] = {
+                "scenes": len(part), "present_scenes": sum(s["label"] == 1 for s in part),
+                "absent_scenes": sum(s["label"] == 0 for s in part),
+                "scenes_by_mode": {m: sum(s["mode"] == m for s in part) for m in MODE_NAMES},
+                "target_frames": n_tf, "visible_target_frames": n_vis,
+                "share_target_frames_visible": (n_vis / n_tf) if n_tf else None,
+                "slowest_layer_vs_terrain_px_per_frame": _dist(
+                    [s["slowest_layer_vs_terrain_px_per_frame"] for s in part]),
+                "median_over_time": {way: _summarize_median(part, way) for way in ALL_WAYS}
+                if part else None,
+            }
+        out[g] = block
+    return out
+
+
+def _run_checkpointed(func: Callable[[tuple], list], jobs: list[tuple], keys: Callable[[tuple], list],
+                      done: dict, path: Path | None, workers: int, what: str) -> dict:
+    """Run ``func`` over ``jobs`` in a pool, appending each result to a JSONL file as it completes.
+
+    A job may give several results, one per key (pass 2 gives one per
+    threshold); a job runs when any of its keys is missing from ``done``.
+
+    Args:
+        func: The per-job function (picklable); returns a list of results in
+            the order of ``keys(job)``.
+        jobs: Its argument tuples.
+        keys: Maps a job's argument tuple to the keys its results are stored under.
+        done: Results already on disk, by key.
+        path: The JSONL file to append to, one line per key; None keeps
+            results in memory only.
+        workers: Pool size.
+        what: Name for the progress lines.
+
+    Returns:
+        Every result, by key, including ``done``.
+    """
+    todo = [j for j in jobs if any(k not in done for k in keys(j))]
+    out = dict(done)
+    logger.info("%s: %d jobs, %d already done, %d to run on %d workers", what, len(jobs),
+                len(jobs) - len(todo), len(todo), workers)
+    if not todo:
+        return out
+    fh = open(path, "a") if path is not None else None
+    t0 = last = time.perf_counter()
+    try:
+        with Pool(workers) as pool:
+            for n, (ks, rs) in enumerate(pool.imap_unordered(_keyed, [(func, keys(j), j) for j in todo]), 1):
+                for k, r in zip(ks, rs):
+                    out[k] = r
+                    if fh is not None:
+                        fh.write(json.dumps({"key": list(k) if isinstance(k, tuple) else k, "result": r}) + "\n")
+                if fh is not None:
+                    fh.flush()
+                now = time.perf_counter()
+                if now - last >= PROGRESS_SECONDS or n == len(todo):
+                    last = now
+                    logger.info("%s: %d/%d, wall %.0f s, eta %.0f s", what, n, len(todo), now - t0,
+                                (now - t0) / n * (len(todo) - n))
+    finally:
+        if fh is not None:
+            fh.close()
+    return out
+
+
+def _keyed(args: tuple) -> tuple:
+    """Run one job and return its keys with its results (for ``imap_unordered``).
+
+    Args:
+        args: ``(func, keys, job)``.
+
+    Returns:
+        ``(keys, func(job))``; the two lists have one length, checked here.
+    """
+    func, ks, job = args
+    rs = func(job)
+    if len(rs) != len(ks):
+        raise RuntimeError(f"job {job[1]} gave {len(rs)} results for {len(ks)} keys")
+    return ks, rs
+
+
+def _read_checkpoint(path: Path | None, as_key: Callable[[object], Hashable]) -> dict:
+    """Results of a JSONL checkpoint by key; empty when there is none.
+
+    A line cut short by an interruption is the last line written; it is
+    dropped and its job runs again.
+
+    Args:
+        path: The JSONL file, or None.
+        as_key: Maps a line's stored key back to the in-memory key.
+
+    Returns:
+        Key to result; a later line for a key replaces an earlier one.
+    """
+    if path is None or not path.exists():
+        return {}
+    out = {}
+    for line in path.read_text().splitlines():
+        try:
+            d = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        out[as_key(d["key"])] = d["result"]
+    return out
+
+
+def _group_ids(s: dict) -> list[tuple[str, str, str]]:
+    """The subsets a scene belongs to, as ``(block, sub-block, layers)`` ids.
+
+    Args:
+        s: A pass-1 result.
+
+    Returns:
+        ``("by_cloud_layers", "", n)``, ``("by_cloud_layers", "", "all")``,
+        ``("by_mode", mode, n)`` and ``("by_mode", mode, "all")``, ``n`` the
+        scene's layer count as a string.
+    """
+    n = str(s["n_layers"])
+    return [("by_cloud_layers", "", n), ("by_cloud_layers", "", "all"),
+            ("by_mode", s["mode"], n), ("by_mode", s["mode"], "all")]
+
+
+def _layer_order(k: str) -> tuple[int, int]:
+    """Sort key placing layer counts in numeric order and ``all`` last."""
+    return (1, 0) if k == "all" else (0, int(k))
+
+
+def main() -> None:
+    """Score a folder of layered scenes and write the JSON."""
+    p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    p.add_argument("--data-dir", required=True)
+    p.add_argument("--one-frame-config", required=True)
+    p.add_argument("--registration-config", required=True)
+    p.add_argument("--out", required=True)
+    p.add_argument("--workers", type=int, default=1,
+                   help="Worker processes; at most the CPUs in this process's affinity mask.")
+    p.add_argument("--match-radius-px", type=float, default=2.0,
+                   help="A detection this close to an object's position is on it, px (one PSF FWHM).")
+    p.add_argument("--truth-guard-px", type=int, default=2,
+                   help="Ground truth grown by this many px before the residual RMS is taken away from it.")
+    p.add_argument("--slow-cloud-px-per-frame", type=float, default=0.25,
+                   help="Split of scenes with cloud by their slowest layer's speed against the terrain, "
+                        "px/frame (spec_0002 P2.2 step 8; D6's 0.25).")
+    p.add_argument("--checkpoint-dir", default=None,
+                   help="Folder for pass1.jsonl and pass2.jsonl; a rerun resumes from them.")
+    a = p.parse_args()
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    n_cpu = len(os.sched_getaffinity(0))
+    if not 1 <= a.workers <= n_cpu:
+        raise SystemExit(f"--workers must be in [1, {n_cpu}] (the CPUs in this process's affinity mask)")
+    data_dir = Path(a.data_dir)
+    files = _scene_files(data_dir)
+    ck = Path(a.checkpoint_dir) if a.checkpoint_dir else None
+    if ck is not None:
+        ck.mkdir(parents=True, exist_ok=True)
+    t0 = time.perf_counter()
+    jobs1 = [(str(data_dir), i, lab, a.one_frame_config, a.registration_config, a.match_radius_px,
+              a.truth_guard_px) for i, lab in files]
+    done1 = _read_checkpoint(ck / "pass1.jsonl" if ck else None, int)
+    stale = [k for k, v in done1.items() if "mode" not in v]
+    if stale:
+        logger.info("pass 1: %d checkpointed scenes predate the mode and are scored again", len(stale))
+        for k in stale:
+            del done1[k]
+    res1 = _run_checkpointed(_pass1_job, jobs1, lambda j: [j[1]], done1,
+                             ck / "pass1.jsonl" if ck else None, a.workers, "pass 1")
+    pass1 = [res1[i] for i, _ in files]
+    wall1 = time.perf_counter() - t0
+
+    by_group: dict[tuple[str, str, str], list[dict]] = {}
+    for s in pass1:
+        for g in _group_ids(s):
+            by_group.setdefault(g, []).append(s)
+
+    def threshold(scenes: list[dict]) -> float | None:
+        """The subset's one-frame threshold: 90 percent of its visible target-frames score at or above it."""
+        v = np.concatenate([np.asarray(s["target_scores"], float) for s in scenes]) if scenes else np.empty(0)
+        v = v[np.isfinite(v)]
+        return float(np.quantile(v, 1.0 - MARK_SHARE)) if v.size else None
+
+    thresholds = {g: threshold(sc) for g, sc in by_group.items()}
+    scene_thr: dict[tuple[int, int], set[float]] = {}
+    for g, sc in by_group.items():
+        if thresholds[g] is None:
+            continue
+        for s in sc:
+            scene_thr.setdefault((s["idx"], s["label"]), set()).add(thresholds[g])
+    t1 = time.perf_counter()
+    jobs2 = [(str(data_dir), i, lab, a.one_frame_config, tuple(sorted(thr)), a.match_radius_px)
+             for (i, lab), thr in sorted(scene_thr.items())]
+    # Keyed by (index, threshold); a threshold read back from JSON is the same float, so a
+    # resumed run finds the detections it already counted.
+    marks_by_thr: dict[tuple[int, float], dict] = _run_checkpointed(
+        score_scene_pass2, jobs2, lambda j: [(j[1], t) for t in j[4]],
+        _read_checkpoint(ck / "pass2.jsonl" if ck else None, lambda k: (int(k[0]), float(k[1]))),
+        ck / "pass2.jsonl" if ck else None, a.workers, "pass 2")
+    wall2 = time.perf_counter() - t1
+
+    by_layers: dict[str, dict] = {}
+    by_mode: dict[str, dict[str, dict]] = {m: {} for m in MODE_NAMES}
+    for g in sorted(by_group, key=lambda g: (g[0], g[1], _layer_order(g[2]))):
+        thr = thresholds[g]
+        if thr is None:
+            continue
+        sc = by_group[g]
+        block = summarize(sc, {s["idx"]: marks_by_thr[(s["idx"], thr)] for s in sc}, thr)
+        if g[0] == "by_cloud_layers":
+            by_layers[g[2]] = block
+        else:
+            by_mode[g[1]][g[2]] = block
+    result = {
+        "data_dir": data_dir.name,
+        "one_frame_config": a.one_frame_config, "registration_config": a.registration_config,
+        "one_frame_config_values": json.loads(json.dumps(vars(ofc.load_config(a.one_frame_config)))),
+        "registration_config_values": json.loads(json.dumps(vars(rgm.load_config(a.registration_config)))),
+        "match_radius_px": a.match_radius_px, "truth_guard_px": a.truth_guard_px,
+        "median_ways": {"every_scene": list(MEDIAN_WAYS), "tracked_scenes_only": list(TRACKED_WAYS)},
+        "shift_error_over_px": SHIFT_ERROR_PX,
+        "scene_counts": scene_counts(pass1),
+        "by_cloud_layers": by_layers,
+        "by_mode": by_mode,
+        "cloudy_by_slowest_layer": cloudy_by_slowest_layer(pass1, a.slow_cloud_px_per_frame),
+        "per_scene": [{k: v for k, v in s.items() if k not in ("target_scores", "target_score_followed", "realized")}
+                      for s in pass1],
+        "workers": a.workers, "wall_seconds_pass1": wall1, "wall_seconds_pass2": wall2,
+        "peak_rss_mib_max_worker": max(s["peak_rss_mib"] for s in pass1),
+    }
+    Path(a.out).parent.mkdir(parents=True, exist_ok=True)
+    Path(a.out).write_text(json.dumps(result, indent=1, sort_keys=False))
+
+    def brief(v: dict) -> dict:
+        """Threshold and each way's residual RMS away from ground truth, for the log."""
+        mo = v["median_over_time"]
+        return {"thr": v["one_frame"]["threshold_sigma"],
+                **{f"rms_{w}": mo[w]["residual_rms_away_from_truth_sigma"] if mo[w] else None for w in ALL_WAYS}}
+
+    print(json.dumps({"by_cloud_layers": {g: brief(v) for g, v in by_layers.items()},
+                      "by_mode": {m: {g: brief(v) for g, v in d.items()} for m, d in by_mode.items()}}))
+
+
+if __name__ == "__main__":
+    main()

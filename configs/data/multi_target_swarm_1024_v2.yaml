@@ -1,14 +1,15 @@
 # multi_target_swarm_1024_v2 -- 1024x1024x64 GRF-clustered multi-target dataset.
 #
 # v2 supersedes the v1 multi_target_swarm_1024 config; see
-# documents/specs/multi_target_swarm_1024_v2_dataset_spec.md for full rationale.
+# Specs/multi_target_swarm_1024_v2_dataset_spec.md for full rationale.
 #
 # Structural changes vs v1:
 #   - target_sampler: grf_cluster (was chip_aware)
-#   - per-scene non-empty chip fraction: Beta(2,5) scaled to [1/10, 2/3]
+#   - per-scene fraction of non-empty sampler grid cells: Beta(2,5) scaled to [1/10, 2/3]
 #     (was uniform on [24/64, 40/64])
-#   - spatial clustering of non-empty chips via 2D GRF (was uniform-without-replacement)
-#   - per-chip target count derived from GRF field value (was uniform[1,10])
+#   - spatial clustering of non-empty sampler grid cells via 2D GRF
+#     (was uniform-without-replacement)
+#   - per-grid-cell target count derived from GRF field value (was uniform[1,10])
 #   - parity rule: idx % 4 == 3 -> absent (was idx % 2 != 0)
 #
 # Unchanged from v1: image_size, n_frames, n_circles, speeds, samedir,
@@ -31,11 +32,11 @@ n_circles: 1920000
 target_sampler: grf_cluster
 chip_size: 128
 
-# Per-scene non-empty-chip fraction p ~ Beta(alpha, beta) scaled to [p_lo, p_hi].
+# Per-scene fraction of non-empty sampler grid cells p ~ Beta(alpha, beta) scaled to [p_lo, p_hi].
 grf_fraction_range: [0.1, 0.6666666666666666]      # [1/10, 2/3]
 grf_fraction_beta: [2.0, 5.0]                       # Beta(2, 5) -- right-skewed toward sparse
 
-# GRF kernel length scales [l_y, l_x] in units of chips on the 8x8 chip grid.
+# GRF kernel length scales [l_y, l_x] in units of cells on the 8x8 sampler grid.
 # Production: isotropic 1.5. Anisotropic alternative (e.g., [1.0, 4.0] for
 # east-west urban corridors) is a one-line config change, no code change needed.
 grf_corr_length: [1.5, 1.5]

@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "large-scene-localizer"
 version = "0.2.0"
-description = "Gate -> classifier -> segmenter pipeline for detecting small movers in large spatiotemporal video volumes"
+description = "Stage 1 region-proposal model -> Stage 2 classifier -> Stage 3 segmenter pipeline for detecting small movers in large spatiotemporal video volumes"
 readme = "README.md"
 license = {file = "LICENSE"}
 requires-python = ">=3.10"
@@ -23,8 +23,8 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-# Compiled CUDA kernels for the gate's Mamba blocks (Linux + CUDA only).
-# Without them the gate uses the pure-PyTorch reference in
+# Compiled CUDA kernels for the Mamba blocks of the Stage 1 region-proposal model (Linux + CUDA only).
+# Without them Stage 1 uses the pure-PyTorch reference in
 # localizer.gate.mamba_ref (correct, slow). These are the Tier 1 versions;
 # they compile from source against the installed torch, so install them with
 # --no-build-isolation after torch (docs/environment.md, "Tier 1 from source").

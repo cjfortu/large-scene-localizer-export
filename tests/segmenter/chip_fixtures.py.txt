@@ -1,0 +1,72 @@
+"""Small hand-made chip sets laid out as ``layered_v2_128x128x64`` and its residual set, for the WS6 tests.
+
+A chip set here is a folder with ``data_all/vid{idx}_{label}.npy`` (``uint16``
+counts) and ``label_msk/vid{idx}_{label}_mask.npy`` (``uint8`` 0 or 255); a
+residual set holds ``data_a1``, ``data_a3`` (``float16`` sigma, 0 where not
+valid) and ``front_end/<stem>.npz`` with the members both readers use
+(``shape``, ``valid_<arm>`` bit-packed, ``frame_<arm>``). Volumes are
+``(T, H, W)`` and small, so the model and loader tests run on a CPU.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import numpy as np
+
+SHAPE = (16, 32, 32)
+"""``(T, H, W)`` of a test chip: the smallest size VolumetricUNet's four poolings and Swin window take."""
+
+
+def label_of(idx: int) -> int:
+    """The layered sets' label rule: absent when ``idx % 4 == 3`` (spec_0003)."""
+    return 0 if idx % 4 == 3 else 1
+
+
+def make_sets(root: Path, indices: list[int], seed: int = 0, shape: tuple[int, int, int] = SHAPE) -> tuple[Path, Path]:
+    """Write a chip set and its residual set of the given indices under ``root``.
+
+    Present chips get a 3 x 3 ground-truth square in each frame at a place that
+    moves one pixel a frame; the counts are a pedestal of 1000 plus noise of
+    16 counts and 400 counts on the ground truth; residuals are noise in sigma with
+    a valid mask that drops a band of 3 columns (A1) or 5 rows and the first
+    and last frame (A3).
+
+    Args:
+        root: Folder to write under.
+        indices: Chip indices to write.
+        seed: Seed of the ``numpy.random.Generator``.
+        shape: ``(T, H, W)``.
+
+    Returns:
+        ``(chip_root, residual_root)``.
+    """
+    rng = np.random.default_rng(seed)
+    chips, res = root / "chips", root / "res"
+    for d in (chips / "data_all", chips / "label_msk", res / "data_a1", res / "data_a3", res / "front_end"):
+        d.mkdir(parents=True, exist_ok=True)
+    n_t, h, w = shape
+    for idx in indices:
+        lab = label_of(idx)
+        stem = f"vid{idx}_{lab}"
+        mask = np.zeros(shape, dtype=np.uint8)
+        if lab:
+            for t in range(n_t):
+                r, c = 4 + (idx % 5), (2 + t) % (w - 3)
+                mask[t, r:r + 3, c:c + 3] = 255
+        counts = 1000.0 + 16.0 * rng.standard_normal(shape) + 400.0 * (mask > 0)
+        np.save(chips / "data_all" / f"{stem}.npy", np.clip(np.rint(counts), 0, 65535).astype(np.uint16))
+        np.save(chips / "label_msk" / f"{stem}_mask.npy", mask)
+        v1 = np.ones(shape, dtype=bool)
+        v1[:, :, :3] = False
+        v3 = np.ones(shape, dtype=bool)
+        v3[:, :5, :] = False
+        v3[[0, -1]] = False
+        rec = {"shape": np.asarray(shape, dtype=np.int64)}
+        for arm, v in (("a1", v1), ("a3", v3)):
+            r = np.where(v, rng.standard_normal(shape) + 5.0 * (mask > 0), 0.0).astype(np.float16)
+            np.save(res / f"data_{arm}" / f"{stem}.npy", r)
+            rec[f"valid_{arm}"] = np.packbits(v.ravel())
+            rec[f"frame_{arm}"] = np.asarray("sensor")
+        np.savez(res / "front_end" / f"{stem}.npz", **rec)
+    return chips, res

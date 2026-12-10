@@ -1,18 +1,18 @@
-"""Phase 2 (§5 item 6) tests for the proposal-centric gate-precision
-metrics ``precision_present`` and ``redundancy_present`` added to
-``DetectionEpochAccumulator``.
+"""Phase 2 (§5 item 6) tests for the proposal-centric precision metrics
+of the Stage 1 region-proposal model, ``precision_present`` and
+``redundancy_present``, added to ``DetectionEpochAccumulator``.
 
 These metrics are multi-target-safe (unlike ``precision@K``, whose
 slot-denominator cannot cancel for N>1): they count *proposals that
 contain a target* over *all present-scene proposals*, and *proposals per
-distinct target hit*.
+distinct target detected*.
 
 The accumulator's default patch (128x128) spans the whole 128-wide field,
 so every proposal trivially contains every target at 128² — which is why
 the metric only becomes informative at larger fields (512²/1024², the
 Phase 2 regime). The tests therefore use small patches so proposals are
-localized and a hand-built "2 of 3 proposals hit, 2 distinct targets
-covered" case is constructible.
+localized and a hand-built "2 of 3 proposals are true positives, 2
+distinct targets covered" case is constructible.
 """
 
 from __future__ import annotations
@@ -30,7 +30,7 @@ from localizer.gate.metrics import (  # noqa: E402
 )
 
 # 128² field at the 1/8 rung => 16x16 patch (Phase 2 §5 item 7). With a
-# full-field 128 patch the hit test passes trivially and tests nothing;
+# full-field 128 patch the true-positive test passes trivially and tests nothing;
 # 16x16 makes containment meaningful.
 _SHAPE = (1, 8, 128, 128)
 _PATCH = 16
@@ -86,10 +86,10 @@ def test_absent_scene_proposals_excluded():
                torch.zeros(_SHAPE))
 
     out = acc.summarize()
-    # Absent proposals counted only on the absent side.
+    # Proposals on the target-absent scene counted only in the target-absent totals.
     assert acc.n_absent == 1
     assert acc.proposals_absent_total == 3
-    # Present-side gate-precision unchanged by the absent scene.
+    # Present-side Stage 1 precision unchanged by the absent scene.
     assert acc.proposals_present_total == 3
     assert acc.proposals_hit_total == 2
     assert acc.distinct_targets_hit_total == 2
@@ -100,10 +100,10 @@ def test_absent_scene_proposals_excluded():
 def test_cluster_recall_two_clusters_one_hit():
     """Two GRF clusters (separated chip groups), one covered by a
     proposal and one not -> cluster_recall == 0.5. Uses chip_size 32 on
-    the 128 field (4x4 chip grid, matching the 128² dataset)."""
+    the 128 field (4x4 grid of sampler cells, matching the 128² dataset)."""
     acc = DetectionEpochAccumulator(ks=(1, 3, 5), patch_h=_PATCH, patch_w=_PATCH,
                                     cluster_chip_size=32)
-    # Cluster A around chip (0,0): target at (20,20); a proposal hits it.
+    # Cluster A around chip (0,0): target at (20,20), covered by a proposal.
     # Cluster B around chip (3,3): target at (110,110); NO proposal there.
     # (chips (0,0) and (3,3) are not 4-connected -> two clusters.)
     logits = _logits([(4, 20, 20)])  # one hotspot -> one proposal on cluster A

@@ -1,0 +1,545 @@
+"""The run-folder layout and the reads shared by the four run commands.
+
+The run tooling is four commands (``launch_run.py``, ``supervise_job.py``,
+``watch_run.py``, ``run_status.py``) that agree on one layout of a run
+folder. This module holds that layout, the tooling's settings, and the reads
+every command makes of a run folder, so that the launcher writes exactly what
+the watcher and the status command read. It imports nothing from
+``localizer`` and nothing outside the standard library and PyYAML, so the
+tooling runs in any env that can run the job.
+
+One run folder holds one job on one host and one GPU. The files are:
+
+==================  ==========================================================
+``job.pid``         The pid of the job's supervisor, the leader of the job's
+                    process group: ``kill -TERM -- -$(cat job.pid)`` stops the
+                    job and every process it started. Written first.
+``job_record.json`` What the run ran, written before the job starts.
+``pip_freeze.txt``  The env's ``pip freeze``, whose sha256 the record holds.
+``job.log``         The job's stdout and stderr, with the supervisor's lines.
+``job_exit.json``   Exit code, end time and the output check, at the end.
+``DONE``            Written after ``job_exit.json`` when the job exited 0 and
+                    every expected output exists.
+``FAILED``          Written after ``job_exit.json`` otherwise, with the reason.
+``ALERT``           Every ALERT line a watcher raised, appended.
+``watch.pid``       The pid of a watcher the launcher started (``--watch``).
+``watch.log``       That watcher's output.
+``launch_history/`` The files above of earlier launches into the same folder.
+==================  ==========================================================
+
+Nothing here opens a connection to another host. A pid is checked only on
+the host that the run record names; elsewhere the state is read from files.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import socket
+import time
+from dataclasses import dataclass, fields
+from datetime import datetime
+from pathlib import Path
+
+import yaml
+
+REPO = Path(__file__).resolve().parents[2]
+"""The repository root: ``scripts/run/runlib.py`` sits two levels below it."""
+
+DEFAULT_SETTINGS = REPO / "configs" / "run" / "run_tooling.yaml"
+"""The settings file every command loads unless given ``--settings``."""
+
+PID_FILE = "job.pid"
+RECORD_FILE = "job_record.json"
+FREEZE_FILE = "pip_freeze.txt"
+LOG_FILE = "job.log"
+EXIT_FILE = "job_exit.json"
+DONE_FILE = "DONE"
+FAILED_FILE = "FAILED"
+ALERT_FILE = "ALERT"
+WATCH_PID_FILE = "watch.pid"
+WATCH_LOG_FILE = "watch.log"
+HISTORY_DIR = "launch_history"
+
+LAUNCH_FILES = (PID_FILE, RECORD_FILE, FREEZE_FILE, LOG_FILE, EXIT_FILE, DONE_FILE, FAILED_FILE, ALERT_FILE,
+                WATCH_PID_FILE, WATCH_LOG_FILE)
+"""Every file a launch writes; a new launch moves an earlier launch's set into ``launch_history/<k>/``."""
+
+SUPERVISOR_SCRIPT = "supervise_job.py"
+LAUNCHER_SCRIPT = "launch_run.py"
+WATCHER_SCRIPT = "watch_run.py"
+
+RECORD_FORMAT = 1
+"""Version of the run record's layout; a reader refuses a record of another version."""
+
+NOT_A_CHECKOUT = "not a git checkout"
+"""The commit and status recorded when the job's working folder is not in a git working copy."""
+
+STATES = ("running", "done", "failed", "stale-pidfile", "unknown")
+"""The states of a run folder, as ``run_state`` names them."""
+
+
+@dataclass(frozen=True)
+class Settings:
+    """The run tooling's tunables, as ``configs/run/run_tooling.yaml`` holds them.
+
+    The file's comments say why each value is what it is. Every field is
+    required in the file, so a misspelt key fails loud.
+
+    Attributes:
+        poll_interval_s: Seconds between two watcher lines.
+        silence_limit_s: Seconds the job's log may go unwritten before ALERT.
+        wall_factor: The fail line, as a multiple of the stated wall.
+        bound_grace_h: Hours past the fail line the watcher keeps watching.
+        max_checks: Hard cap on the number of watcher checks.
+        sentinel_poll_s: Seconds between two looks at the exit file within one interval.
+        record_wait_s: Seconds the watcher waits for the run record to appear.
+        subprocess_timeout_s: Seconds any one git, pip or nvidia-smi call may take.
+        epoch_regex: Regular expression whose first group is a finished epoch's number.
+            The epoch is the trainer's epoch count (one pass over the training set under
+            ``train_order: shuffle``; an interval of 225 optimizer steps under
+            ``permutation_stream``).
+        log_tail_bytes: Bytes from the end of the log searched first for the last epoch.
+        status_max_depth: Folder levels below the runs root searched for run folders.
+        nvidia_smi: The nvidia-smi executable, a name on PATH or a path.
+    """
+
+    poll_interval_s: float
+    silence_limit_s: float
+    wall_factor: float
+    bound_grace_h: float
+    max_checks: int
+    sentinel_poll_s: float
+    record_wait_s: float
+    subprocess_timeout_s: float
+    epoch_regex: str
+    log_tail_bytes: int
+    status_max_depth: int
+    nvidia_smi: str
+
+
+def load_settings(path: str | Path | None = None) -> Settings:
+    """Load and check the run tooling's settings.
+
+    Exists so the four commands read one set of tunables and a bad value
+    stops them at once, naming the value, instead of producing a watcher that
+    never alerts or a status that matches nothing.
+
+    Args:
+        path: The YAML file; ``None`` means ``configs/run/run_tooling.yaml``.
+
+    Returns:
+        The settings.
+
+    Raises:
+        ValueError: A key missing or unknown, a number not positive, or an
+            epoch regex that does not compile or has no group.
+    """
+    p = Path(path) if path is not None else DEFAULT_SETTINGS
+    with open(p) as f:
+        raw = yaml.safe_load(f)
+    if not isinstance(raw, dict):
+        raise ValueError(f"settings file {p} holds {type(raw).__name__}, expected a mapping")
+    want = {f.name for f in fields(Settings)}
+    missing, unknown = sorted(want - raw.keys()), sorted(raw.keys() - want)
+    if missing or unknown:
+        raise ValueError(f"settings file {p}: missing keys {missing}, unknown keys {unknown}")
+    vals = dict(raw)
+    for k in ("max_checks", "log_tail_bytes", "status_max_depth"):
+        if not isinstance(vals[k], int) or isinstance(vals[k], bool) or vals[k] < 1:
+            raise ValueError(f"settings file {p}: {k} = {vals[k]!r}, expected an integer >= 1")
+    for k in ("poll_interval_s", "silence_limit_s", "wall_factor", "sentinel_poll_s", "record_wait_s",
+              "subprocess_timeout_s"):
+        if not isinstance(vals[k], (int, float)) or isinstance(vals[k], bool) or vals[k] <= 0:
+            raise ValueError(f"settings file {p}: {k} = {vals[k]!r}, expected a number > 0")
+        vals[k] = float(vals[k])
+    if not isinstance(vals["bound_grace_h"], (int, float)) or vals["bound_grace_h"] < 0:
+        raise ValueError(f"settings file {p}: bound_grace_h = {vals['bound_grace_h']!r}, expected a number >= 0")
+    vals["bound_grace_h"] = float(vals["bound_grace_h"])
+    check_epoch_regex(vals["epoch_regex"])
+    if not isinstance(vals["nvidia_smi"], str) or not vals["nvidia_smi"]:
+        raise ValueError(f"settings file {p}: nvidia_smi = {vals['nvidia_smi']!r}, expected a non-empty string")
+    return Settings(**vals)
+
+
+def check_epoch_regex(pattern: str) -> re.Pattern:
+    """Compile an epoch regex and check that it has a group for the epoch number.
+
+    Args:
+        pattern: The regular expression.
+
+    Returns:
+        The compiled pattern.
+
+    Raises:
+        ValueError: The pattern does not compile or has no capturing group.
+    """
+    try:
+        rx = re.compile(pattern)
+    except (re.error, TypeError) as e:
+        raise ValueError(f"epoch_regex {pattern!r} does not compile: {e}") from e
+    if rx.groups < 1:
+        raise ValueError(f"epoch_regex {pattern!r} has no capturing group for the trainer's epoch count")
+    return rx
+
+
+def host_name() -> str:
+    """The name of the host this process runs on, as the run record stores it."""
+    return socket.gethostname()
+
+
+def now_iso(t: float | None = None) -> str:
+    """A time as local ISO 8601 with its UTC offset, to the second.
+
+    Args:
+        t: Seconds since the epoch; ``None`` means now.
+
+    Returns:
+        For example ``2026-12-09T14:03:11-05:00``.
+    """
+    return datetime.fromtimestamp(time.time() if t is None else t).astimezone().isoformat(timespec="seconds")
+
+
+def fmt_hours(seconds: float | None) -> str:
+    """A duration as hours to three significant figures (``30h``, ``1.23h``, ``0.00139h``), or ``?``.
+
+    Three significant figures keep both a 30 h training wall and a smoke's
+    few seconds readable in one column.
+
+    Args:
+        seconds: The duration in seconds, or ``None``.
+
+    Returns:
+        The text.
+    """
+    return "?" if seconds is None else f"{seconds / 3600.0:.3g}h"
+
+
+def write_atomic(path: Path, text: str) -> None:
+    """Write a text file whole or not at all (a temporary file, then a rename).
+
+    Exists so that a reader on another host of a shared filesystem never sees
+    half a record or half an exit file.
+
+    Args:
+        path: The file to write.
+        text: Its content.
+    """
+    tmp = path.with_name(f".{path.name}.tmp{os.getpid()}")
+    tmp.write_text(text)
+    os.replace(tmp, path)
+
+
+def read_json(path: Path) -> dict | None:
+    """A JSON file's content, or ``None`` when the file does not exist.
+
+    Args:
+        path: The file.
+
+    Returns:
+        The parsed object, or ``None``.
+
+    Raises:
+        ValueError: The file exists but is not JSON (names the file).
+    """
+    try:
+        text = path.read_text()
+    except FileNotFoundError:
+        return None
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError as e:
+        raise ValueError(f"{path} is not valid JSON: {e}") from e
+
+
+def read_pid(path: Path) -> int | None:
+    """The pid a pidfile names, or ``None`` when it does not exist.
+
+    Args:
+        path: The pidfile.
+
+    Returns:
+        The pid.
+
+    Raises:
+        ValueError: The file holds anything but one positive integer.
+    """
+    try:
+        text = path.read_text().strip()
+    except FileNotFoundError:
+        return None
+    if not text.isdigit() or int(text) < 1:
+        raise ValueError(f"pidfile {path} holds {text!r}, expected one positive integer")
+    return int(text)
+
+
+def pid_state(pid: int, scripts: tuple[str, ...]) -> str:
+    """Whether a pid on this host is a live process of the run tooling.
+
+    A pidfile can outlive its process: a host reboots, the pid is reused,
+    and ``kill -0`` alone would call an unrelated process the job. On Linux
+    the process's command line is read from ``/proc`` and must name one of
+    ``scripts``; a zombie counts as dead, since it runs nothing. Call this
+    only for a pid of this host.
+
+    Args:
+        pid: The pid.
+        scripts: File names of the tooling's scripts, one of which the
+            process's command line must hold.
+
+    Returns:
+        ``"alive"`` (a live process of the tooling), ``"dead"`` (no such
+        process, or a zombie), or ``"foreign"`` (a live process that is not
+        the tooling's: the pid was reused).
+    """
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return "dead"
+    except PermissionError:
+        pass  # a live process of another account; /proc below says whose
+    proc = Path("/proc") / str(pid)
+    if not proc.is_dir():
+        # No /proc (not Linux): kill -0 succeeded, so the pid is live and its
+        # owner cannot be read; count it as the tooling's, which refuses a
+        # second start rather than risk two jobs on one run folder.
+        return "alive"
+    try:
+        # Field 3 of /proc/<pid>/stat, after the parenthesised command name, is the state.
+        state = proc.joinpath("stat").read_text().rsplit(")", 1)[1].split()[0]
+        if state in ("Z", "X"):
+            return "dead"
+        cmdline = proc.joinpath("cmdline").read_bytes().replace(b"\0", b" ").decode(errors="replace")
+    except (FileNotFoundError, ProcessLookupError):
+        return "dead"  # it ended between the kill -0 and the read
+    except OSError:
+        return "alive"  # unreadable (permissions): assume the tooling's, as above
+    return "alive" if any(s in cmdline for s in scripts) else "foreign"
+
+
+def last_epoch(log: Path, pattern: str, tail_bytes: int) -> int | None:
+    """The last finished epoch a job's log names.
+
+    Reads the last ``tail_bytes`` of the log first and the whole log only when
+    the tail holds no match, so a status over many runs on a shared
+    filesystem does not read every log whole.
+
+    Args:
+        log: The log file.
+        pattern: Regular expression whose first group is the epoch number
+            (``Settings.epoch_regex``).
+        tail_bytes: Bytes from the end searched first.
+
+    Returns:
+        The epoch number of the last matching line, or ``None`` when no line
+        matches or the log does not exist.
+    """
+    rx = check_epoch_regex(pattern)
+    try:
+        size = log.stat().st_size
+        with open(log, "rb") as f:
+            f.seek(max(0, size - tail_bytes))
+            found = rx.findall(f.read().decode(errors="replace"))
+            if not found and size > tail_bytes:
+                f.seek(0)
+                found = rx.findall(f.read().decode(errors="replace"))
+    except FileNotFoundError:
+        return None
+    if not found:
+        return None
+    last = found[-1]
+    return int(last[0] if isinstance(last, tuple) else last)
+
+
+def log_age_s(log: Path, now: float) -> float | None:
+    """Seconds since a log was last written (its modification time), or ``None`` without a log.
+
+    On a shared filesystem the modification time is set by the file server's
+    clock; the watcher runs on the job's host, where that clock and this one
+    agree to within the filesystem's tolerance.
+
+    Args:
+        log: The log file.
+        now: Seconds since the epoch.
+
+    Returns:
+        The age in seconds.
+    """
+    try:
+        return now - log.stat().st_mtime
+    except FileNotFoundError:
+        return None
+
+
+def expected_outputs(record: dict) -> list[Path]:
+    """The output files a run record names, as absolute paths."""
+    return [Path(p) for p in record["expected_outputs"]]
+
+
+def missing_outputs(record: dict) -> list[str]:
+    """The expected outputs of a run that do not exist now.
+
+    Args:
+        record: The run record.
+
+    Returns:
+        The missing paths, as strings; empty when every output exists.
+    """
+    return [str(p) for p in expected_outputs(record) if not p.exists()]
+
+
+def load_record(run_dir: Path) -> dict | None:
+    """A run folder's run record, checked for its format; ``None`` when it has none.
+
+    Args:
+        run_dir: The run folder.
+
+    Returns:
+        The record.
+
+    Raises:
+        ValueError: The record is of another format version.
+    """
+    rec = read_json(run_dir / RECORD_FILE)
+    if rec is not None and rec.get("record_format") != RECORD_FORMAT:
+        raise ValueError(f"{run_dir / RECORD_FILE}: record_format {rec.get('record_format')!r}, "
+                         f"this tooling reads {RECORD_FORMAT}")
+    return rec
+
+
+def gpu_label(record: dict) -> str:
+    """The GPU of a run as one short label: ``none``, or ``<index>:<name>``."""
+    g = record.get("gpu")
+    if not isinstance(g, dict):
+        return "none"
+    return f"{g.get('index', '?')}:{g.get('name', '?')}"
+
+
+@dataclass
+class RunView:
+    """What the files of one run folder say about its run at one moment.
+
+    Attributes:
+        run_dir: The run folder.
+        state: One of ``STATES``.
+        pid_check: ``"alive"``, ``"dead"``, ``"foreign"`` (pid reused),
+            ``"unchecked"`` (the run's host is another host), or ``"none"``
+            (no pidfile).
+        reason: Why the state is what it is, in a few words.
+        record: The run record, or ``None``.
+        exit: The exit file's content, or ``None``.
+        host: The host the record names, or ``"?"``.
+        gpu: The GPU label (``gpu_label``), or ``"?"``.
+        epoch: The last finished epoch in the log, or ``None``.
+        elapsed_s: Seconds from the record's start to the end (when ended) or
+            to now, or ``None`` without a record.
+        wall_stated_h: The stated wall in hours, or ``None``.
+        log_age_s: Seconds since the log was written, or ``None``.
+        alerts: Number of lines in the ALERT file.
+    """
+
+    run_dir: Path
+    state: str
+    pid_check: str
+    reason: str
+    record: dict | None
+    exit: dict | None
+    host: str
+    gpu: str
+    epoch: int | None
+    elapsed_s: float | None
+    wall_stated_h: float | None
+    log_age_s: float | None
+    alerts: int
+
+
+def run_state(run_dir: Path, settings: Settings, now: float | None = None) -> RunView:
+    """Read one run folder and say what state its run is in.
+
+    The order of the reads matters: the pid is checked before the exit file,
+    so a supervisor that writes the exit file and ends between the two reads
+    is seen as ended and not as a stale pidfile. A pid is checked only when
+    the run record names this host; a run of another host is read from its
+    files alone, and its pid check is ``"unchecked"``.
+
+    States:
+
+    - ``done``: the exit file says exit code 0 and every expected output existed.
+    - ``failed``: the exit file says anything else.
+    - ``running``: no exit file, and the pidfile names a live supervisor of
+      this host, or the run is of another host (``pid_check="unchecked"``).
+    - ``stale-pidfile``: no exit file, the run is of this host, and the
+      pidfile names no live supervisor (killed with SIGKILL, host rebooted).
+    - ``unknown``: no run record (a launch in progress or not a run folder),
+      or a record this tooling cannot read.
+
+    Args:
+        run_dir: The run folder.
+        settings: The tooling's settings (epoch regex, tail size).
+        now: Seconds since the epoch; ``None`` means now.
+
+    Returns:
+        The view.
+    """
+    now = time.time() if now is None else now
+    log = run_dir / LOG_FILE
+    try:
+        alerts = len((run_dir / ALERT_FILE).read_text().splitlines())
+    except FileNotFoundError:
+        alerts = 0
+    common = dict(run_dir=run_dir, epoch=last_epoch(log, settings.epoch_regex, settings.log_tail_bytes),
+                  log_age_s=log_age_s(log, now), alerts=alerts)
+    try:
+        rec = load_record(run_dir)
+        pid = read_pid(run_dir / PID_FILE)
+    except ValueError as e:
+        return RunView(state="unknown", pid_check="none", reason=str(e), record=None, exit=None, host="?",
+                       gpu="?", elapsed_s=None, wall_stated_h=None, **common)
+    if rec is None:
+        return RunView(state="unknown", pid_check="none" if pid is None else "unchecked",
+                       reason=f"no {RECORD_FILE}", record=None, exit=None, host="?", gpu="?", elapsed_s=None,
+                       wall_stated_h=None, **common)
+    host = str(rec.get("host", "?"))
+    if pid is None:
+        pid_check = "none"
+    elif host != host_name():
+        pid_check = "unchecked"
+    else:
+        pid_check = pid_state(pid, (SUPERVISOR_SCRIPT, LAUNCHER_SCRIPT))
+    try:
+        ex = read_json(run_dir / EXIT_FILE)
+    except ValueError as e:
+        ex, bad_exit = None, str(e)
+    else:
+        bad_exit = None
+    start = float(rec["start_epoch_s"])
+    if ex is not None:
+        end = float(ex["end_epoch_s"])
+        state = "done" if ex.get("outcome") == "DONE" else "failed"
+        reason = ex.get("reason", "")
+    else:
+        end = now
+        if bad_exit is not None:
+            state, reason = "unknown", bad_exit
+        elif pid_check == "alive":
+            state, reason = "running", f"pid {pid} alive"
+        elif pid_check == "unchecked":
+            state, reason = "running", f"no exit file; pid not checked from this host (run on {host})"
+        else:
+            state = "stale-pidfile"
+            reason = {"none": "no pidfile and no exit file", "dead": f"pid {pid} not running, no exit file",
+                      "foreign": f"pid {pid} is another program now, no exit file"}[pid_check]
+    return RunView(state=state, pid_check=pid_check, reason=reason, record=rec, exit=ex, host=host,
+                   gpu=gpu_label(rec), elapsed_s=end - start, wall_stated_h=float(rec["wall_stated_h"]), **common)
+
+
+def append_alert(run_dir: Path, line: str) -> None:
+    """Append one ALERT line to the run folder's ALERT file, so the status command can count it.
+
+    Args:
+        run_dir: The run folder.
+        line: The line, without a newline.
+    """
+    with open(run_dir / ALERT_FILE, "a") as f:
+        f.write(line + "\n")

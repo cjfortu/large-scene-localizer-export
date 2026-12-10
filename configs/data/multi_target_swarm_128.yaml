@@ -4,13 +4,13 @@
 # grid.
 #
 # Purpose: controlled-isolation diagnostic instrument paired with a
-# four-arm training spec (1 hybrid + 3 pure-Mamba) to attribute the
+# four-condition training spec (1 hybrid + 3 pure-Mamba) to attribute the
 # v0.6 -> v0.8 performance collapse to scene complexity, architecture,
 # or scale. Holds resolution, object geometry, motion regime, and
 # background density at v0.6-success values; changes only the target
 # distribution from single to GRF-clustered multi.
 #
-# Spec: documents/specs/multi_target_swarm_128_dataset_spec.md
+# Spec: Specs/multi_target_swarm_128_dataset_spec.md
 #
 # Inherited from slow_swarm.yaml (v0.6-success values):
 #   - image_size, shape, square_edge, n_circles, samedir, speeds
@@ -42,10 +42,10 @@ fps: 10
 # Multi-target sampler -- grf_cluster per spec §3.2.
 target_sampler: grf_cluster
 
-# 4x4 chip grid at 128^2 (32-pixel cells).
+# 4x4 sampler grid at 128^2 (32-pixel cells).
 chip_size: 32
 
-# Per-scene non-empty-chip fraction p ~ Beta(alpha, beta) scaled to [p_lo, p_hi].
+# Per-scene fraction of non-empty sampler grid cells p ~ Beta(alpha, beta) scaled to [p_lo, p_hi].
 grf_fraction_range: [0.10, 0.6666666666666666]
 grf_fraction_beta: [2.0, 5.0]
 
@@ -58,7 +58,7 @@ grf_corr_length: [0.75, 0.75]
 # plus Gaussian noise sigma_count, clipped and rounded. Range reduced from
 # v2's [1, 10] to keep per-pixel target density commensurate with v2 at
 # 1024^2 (see spec §3.2.3). Core-to-edge gradient is preserved automatically
-# by the linear mapping in _sample_grf_cluster_targets Stage D.
+# by the linear mapping in _sample_grf_cluster_targets step D.
 grf_count_range: [1, 3]
 grf_count_noise_sigma: 1.0
 

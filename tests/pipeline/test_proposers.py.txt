@@ -1,0 +1,217 @@
+"""Tests for the option that selects the region-proposal method in the two pipeline evaluations (brief_0002 section 6 item 4).
+
+They run on CPU with no checkpoint: the classifier is a stub and no Stage 1
+region-proposal model is built, which is itself the property under test for
+the registered-residual region-proposal method. Assertions are exact.
+"""
+
+from __future__ import annotations
+
+import numpy as np
+import pytest
+import torch
+
+from localizer.gate.registered_residual import (
+    RegisteredResidualConfig,
+    chip_flags,
+    registered_residual,
+)
+from localizer.pipeline import per_target_recall, system_eval
+from localizer.pipeline.proposers import (
+    DEFAULT_PROPOSER,
+    PROPOSER_CHOICES,
+    make_chip_proposer,
+    paired_chip_table,
+)
+
+CFG = RegisteredResidualConfig(max_shift_px=2, min_valid_frames=9, tie_margin=0.01)
+T_FRAMES = 12     # short scenes keep the 512 x 512 fixture small
+
+
+def _scene_512(seed: int, movers: list[tuple[int, int]]):
+    """A 512 x 512 binary scene drifting 1 px/frame right, with stationary-on-screen movers.
+
+    The background moves and the movers hold still in scene coordinates, so
+    each mover moves against the background at 1 px/frame. Movers are 2x2
+    blocks with top-left corners ``movers``.
+
+    Returns:
+        ``(volume, mask)``: float32 ``(T, 512, 512)`` in {0, 1}, as the dataset
+        loader returns them without the channel axis.
+    """
+    rng = np.random.default_rng(seed)
+    h = w = 512
+    canvas = rng.random((h + 1, w + T_FRAMES + 1)) < 0.2
+    lit = canvas[1:, 1:] | canvas[:-1, 1:] | canvas[1:, :-1] | canvas[:-1, :-1]
+    frames = np.stack([lit[:, T_FRAMES - t: T_FRAMES - t + w] for t in range(T_FRAMES)])
+    mask = np.zeros_like(frames)
+    for y, x in movers:
+        frames[:, y:y + 2, x:x + 2] = True
+        mask[:, y:y + 2, x:x + 2] = True
+    return frames.astype(np.float32), mask.astype(np.float32)
+
+
+class _StubClassifier:
+    """Classifier stand-in: positive on a crop with more than ``thr`` lit pixels in frame 0."""
+
+    def __init__(self, thr: int = -1) -> None:
+        self.thr = thr
+        self.calls = 0
+
+    def __call__(self, x: torch.Tensor) -> torch.Tensor:
+        self.calls += 1
+        return torch.tensor([[1.0 if float(x[0, 0, 0].sum()) > self.thr else 0.0]])
+
+
+def _dataset(scenes):
+    """List-backed stand-in for the low_res ``MoverDataset`` items the evaluations read."""
+    items = []
+    for i, (vol, mask, label) in enumerate(scenes):
+        items.append({"volume": vol[None], "mask_full": mask[None],
+                      "label": np.float32(label), "file_name": f"vid{i}_{label}.npy"})
+    return items
+
+
+class _Unbuildable:
+    """A Stage 1 model that fails the test if any evaluation calls it."""
+
+    def __call__(self, *a, **k):
+        raise AssertionError("the Stage 1 region-proposal model was called with the "
+                             "registered-residual region-proposal method")
+
+
+# ---------------------------------------------------------------------------
+# CLI and factory
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("mod", [system_eval, per_target_recall])
+def test_default_proposer_is_gate(mod):
+    """With no new option given both evaluations select Stage 1 as the region-proposal method and no rr config."""
+    args = mod.build_arg_parser().parse_args(["--out", "x.json"])
+    assert args.proposer == "gate" == DEFAULT_PROPOSER
+    assert args.rr_config is None and args.gate_ckpt is None
+    assert set(PROPOSER_CHOICES) == {"gate", "registered_residual"}
+
+
+@pytest.mark.parametrize("mod", [system_eval, per_target_recall])
+def test_unknown_proposer_is_refused_by_the_cli(mod):
+    """argparse refuses a region-proposal method outside the choices."""
+    with pytest.raises(SystemExit):
+        mod.build_arg_parser().parse_args(["--out", "x.json", "--proposer", "oracle"])
+
+
+@pytest.mark.parametrize("mod", [system_eval, per_target_recall])
+def test_rr_without_config_is_refused(mod, tmp_path):
+    """The rr region-proposal method needs its YAML; the main entry point stops before loading anything."""
+    with pytest.raises(SystemExit):
+        mod.main(["--out", str(tmp_path / "x.json"), "--proposer", "registered_residual"])
+
+
+def test_factory_raises_on_unknown_or_incomplete():
+    """An unknown name, or a known one without what it needs, raises and says so."""
+    with pytest.raises(ValueError, match="unknown proposer 'oracle'"):
+        make_chip_proposer("oracle", n_chip=4, chip_px=128)
+    with pytest.raises(ValueError, match="rr_config"):
+        make_chip_proposer("registered_residual", n_chip=4, chip_px=128)
+    with pytest.raises(ValueError, match="gate_flags"):
+        make_chip_proposer("gate", n_chip=4, chip_px=128)
+
+
+def test_gate_proposer_is_the_evaluations_own_path():
+    """For 'gate' the factory hands back the callable it was given, untouched."""
+    def fn(vol_t):
+        return np.zeros((4, 4), bool)
+    assert make_chip_proposer("gate", n_chip=4, chip_px=128, gate_flags=fn) is fn
+
+
+def test_rr_chip_flags_equal_the_methods():
+    """With registered_residual the chips predicted positive are the method's, on a 512 x 512 fixture."""
+    vol, _ = _scene_512(0, [(10, 10), (300, 400), (200, 130)])
+    propose = make_chip_proposer("registered_residual", n_chip=4, chip_px=128, rr_config=CFG)
+    flags = propose(torch.as_tensor(vol[None]))
+    expect = chip_flags(registered_residual(vol, CFG).residual, 128)
+    assert flags.dtype == np.bool_ and flags.shape == (4, 4)
+    assert np.array_equal(flags, expect)
+    assert flags.sum() == 3 and flags[0, 0] and flags[2, 3] and flags[1, 1]
+
+
+def test_rr_grid_mismatch_raises():
+    """A scene whose chip grid is not the evaluation's is refused with both shapes named."""
+    vol, _ = _scene_512(1, [])
+    propose = make_chip_proposer("registered_residual", n_chip=8, chip_px=128, rr_config=CFG)
+    with pytest.raises(ValueError, match=r"\(4, 4\).*\(8, 8\)"):
+        propose(torch.as_tensor(vol[None]))
+
+
+# ---------------------------------------------------------------------------
+# The evaluations with the rr region-proposal method and no Stage 1 model
+# ---------------------------------------------------------------------------
+
+def test_system_eval_with_rr_proposer_builds_no_gate():
+    """eval_gate runs end to end on the method's positive predictions; the Stage 1 model is never touched."""
+    present = _scene_512(2, [(20, 20), (260, 260)])
+    absent = _scene_512(3, [])
+    ds = _dataset([(*present, 1), (*absent, 0)])
+    propose = make_chip_proposer("registered_residual", n_chip=4, chip_px=128, rr_config=CFG)
+    stub = _StubClassifier()
+    recs: list[dict] = []
+    r = system_eval.eval_gate("registered_residual", _Unbuildable(), stub, ds, "cpu",
+                              propose=propose, chip_records=recs)
+    assert r["target_chips_total"] == 2 and r["target_chips_covered"] == 2
+    assert r["system_recall"] == 1.0
+    assert r["gate_proposals_per_scene_present"]["mean"] == 2.0
+    assert r["gate_proposals_per_scene_absent"]["mean"] == 0.0
+    assert r["gate_hardneg_chips_total"] == 0
+    assert stub.calls == 2                                   # one call per proposed chip
+    assert [rec["file_name"] for rec in recs] == ["vid0_1.npy", "vid1_0.npy"]
+    assert recs[0]["flags"] == recs[0]["occ"]
+    assert np.asarray(recs[1]["flags"]).sum() == 0
+
+
+def test_per_target_recall_with_rr_proposer_builds_no_gate():
+    """The per-group path takes the region-proposal method's positive predictions; groups and missed targets follow from them.
+
+    A group is a target here: a 3D connected component of the ground-truth mask.
+    """
+    vol, mask = _scene_512(4, [(20, 20), (260, 260)])
+    ds = _dataset([(vol, mask, 1)])
+    comps, n = per_target_recall.target_components(ds[0]["mask_full"])
+    assert n == 2
+    propose = make_chip_proposer("registered_residual", n_chip=4, chip_px=128, rr_config=CFG)
+    # A classifier that predicts negative on everything: both groups are proposed, so both
+    # are false negatives at the classifier, none a missing proposal.
+    r = per_target_recall.eval_arm("registered_residual", _Unbuildable(),
+                                   _StubClassifier(thr=10 ** 9), ds, [0], {0: comps}, "cpu",
+                                   propose=propose)
+    assert r["total_targets"] == 2 and r["caught"] == 0
+    assert r["stage2_reject"] == 2 and r["gate_miss"] == 0
+
+
+# ---------------------------------------------------------------------------
+# Paired chip table
+# ---------------------------------------------------------------------------
+
+def _chips(name, flags, occ, s2):
+    return {"file_name": name, "flags": flags, "occ": occ, "s2pos": s2}
+
+
+def test_paired_chip_table_counts():
+    """Both / A only / B only / neither on target and non-target chips, and verdict differences."""
+    occ = [[1, 1], [0, 0]]
+    a = [_chips("s0", [[1, 0], [1, 0]], occ, [[1, 0], [0, 0]])]
+    b = [_chips("s0", [[1, 1], [0, 0]], occ, [[0, 1], [0, 0]])]
+    t = paired_chip_table(a, b)
+    assert t["target_chips"] == {"both": 1, "a_only": 0, "b_only": 1, "neither": 0}
+    assert t["nontarget_chips"] == {"both": 0, "a_only": 1, "b_only": 0, "neither": 1}
+    assert t["both_proposed_total"] == 1
+    assert t["both_proposed_verdict_differs"] == 1
+
+
+def test_paired_chip_table_refuses_mismatched_runs():
+    """Different scene sets, or different occupancy for one scene, are refused."""
+    occ = [[1, 0], [0, 0]]
+    a = [_chips("s0", [[1, 0], [0, 0]], occ, [[1, 0], [0, 0]])]
+    with pytest.raises(ValueError, match="same scenes"):
+        paired_chip_table(a, [_chips("s1", [[1, 0], [0, 0]], occ, [[1, 0], [0, 0]])])
+    with pytest.raises(ValueError, match="occupancy"):
+        paired_chip_table(a, [_chips("s0", [[1, 0], [0, 0]], [[0, 0], [0, 0]], [[1, 0], [0, 0]])])

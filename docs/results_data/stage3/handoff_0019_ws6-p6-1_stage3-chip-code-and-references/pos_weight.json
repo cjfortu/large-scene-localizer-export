@@ -1,0 +1,40 @@
+{
+  "indices": [
+    600,
+    2399
+  ],
+  "chips_dir": "layered_v2_128x128x64",
+  "residuals_dir": "layered_v2_residual_128x128x64",
+  "every_voxel": {
+    "chips": 1800,
+    "truth": 2939262,
+    "total": 1887436800,
+    "not_truth": 1884497538,
+    "pos_weight": 641.1464979984771
+  },
+  "present_chips": {
+    "chips": 1350,
+    "truth": 2939262,
+    "total": 1415577600,
+    "not_truth": 1412638338,
+    "pos_weight": 480.6098734988579
+  },
+  "valid_voxels": {
+    "a1": {
+      "chips": 1800,
+      "truth": 2775544,
+      "total": 1750414599,
+      "not_truth": 1747639055,
+      "pos_weight": 629.6564042940771
+    },
+    "a3": {
+      "chips": 1800,
+      "truth": 2493659,
+      "total": 1571732562,
+      "not_truth": 1569238903,
+      "pos_weight": 629.291696659407
+    }
+  },
+  "used": "every_voxel",
+  "seconds": 9.532274345983751
+}

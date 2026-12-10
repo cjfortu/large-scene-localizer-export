@@ -1,0 +1,62 @@
+"""Tests of the pos_weight script (spec_0005 section 6: on hand-made masks it gives the ratio worked out by hand)."""
+
+from __future__ import annotations
+
+import importlib.util
+from pathlib import Path
+
+import numpy as np
+import pytest
+import yaml
+
+from tests.segmenter.chip_fixtures import make_sets
+
+REPO = Path(__file__).resolve().parents[2]
+
+
+def _load():
+    spec = importlib.util.spec_from_file_location("pos_weight_script", REPO / "scripts/segmenter/pos_weight.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_class_balance_by_hand():
+    """Two masks of 2 x 2 x 2: 3 ground-truth voxels of 16, absent chip included -> (16 - 3) / 3."""
+    pw = _load()
+    a = np.zeros((2, 2, 2), np.uint8)
+    a[0, 0, 0] = a[1, 1, 1] = a[0, 1, 0] = 255
+    b = np.zeros((2, 2, 2), np.uint8)
+    got = pw.class_balance([(a, None), (b, None)])
+    assert (got["truth"], got["total"], got["chips"]) == (3, 16, 2)
+    assert got["pos_weight"] == 13 / 3
+    # Over a valid mask that drops one ground-truth voxel and three others: 2 of 12.
+    v = np.ones((2, 2, 2), bool)
+    v[0, 0, 0] = False
+    v[1, 0, :] = False
+    v[1, 1, 0] = False
+    got_v = pw.class_balance([(a, v), (b, np.ones((2, 2, 2), bool))])
+    assert (got_v["truth"], got_v["total"]) == (2, 12)
+    assert got_v["pos_weight"] == 10 / 2
+    assert pw.sum_balances([pw.class_balance([(a, None)]), pw.class_balance([(b, None)])]) == got
+    assert pw.class_balance([(b, None)])["pos_weight"] is None
+
+
+def test_script_writes_configs(tmp_path):
+    """The script counts the training masks of a hand-made set and writes the value and its arithmetic."""
+    pw = _load()
+    chips, res = make_sets(tmp_path / "data", list(range(8)), shape=(2, 8, 8))
+    cfg = tmp_path / "c.yaml"
+    cfg.write_text("arm: raw\n# BEGIN pos_weight (x)\npos_weight: 1.0\n# END pos_weight\nseed: 0\n")
+    out = tmp_path / "pw.json"
+    pw.main(["--indices", "4-7", "--chips", str(chips), "--residuals", str(res), "--configs", str(cfg),
+             "--out", str(out)])
+    masks = [np.load(chips / "label_msk" / f"vid{i}_{0 if i % 4 == 3 else 1}_mask.npy") for i in range(4, 8)]
+    truth = sum(int((m > 0).sum()) for m in masks)
+    total = 4 * 2 * 8 * 8
+    d = yaml.safe_load(cfg.read_text())
+    assert d["pos_weight"] == (total - truth) / truth
+    assert d["seed"] == 0 and d["arm"] == "raw"
+    assert "# END pos_weight" in cfg.read_text() and cfg.read_text().count("pos_weight:") == 1
+    with pytest.raises(ValueError, match="exactly one"):
+        pw.write_block(tmp_path / "pw.json", ["x"])

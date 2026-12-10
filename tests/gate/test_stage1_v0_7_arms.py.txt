@@ -1,5 +1,5 @@
 """Shape + grad + head-fix bit-identity tests for the v0.7 Stage 1
-classes per ``documents/history/specs/stage1_v0_7_design.md`` §9 steps 5-6.
+classes per ``Specs/history/stage1_v0_7_design.md`` §9 steps 5-6.
 
 Tested:
 
@@ -49,7 +49,7 @@ from localizer.gate.blocks import (
 
 CUDA_REQUIRED = pytest.mark.skipif(
     not torch.cuda.is_available(),
-    reason="v0.7 arms use Mamba which requires CUDA",
+    reason="v0.7 variants use Mamba which requires CUDA",
 )
 
 RUN_1024 = pytest.mark.skipif(
@@ -98,14 +98,15 @@ def test_v07_low_res_target_shape_rejects_wrong_ndim():
 
 
 # ---------------------------------------------------------------------------
-# Arm 2 head-fix bit-identity (the §3.3 §11.3 validation rule).
+# Variant 2 (the record's "arm") head-fix bit-identity (the §3.3 §11.3
+# validation rule).
 # ---------------------------------------------------------------------------
 
 
 @CUDA_REQUIRED
 def test_arm2_head_fix_128_bit_identity():
-    """v0.7 Arm 2 at 128² with stem_stride=1 must produce bit-identical
-    output to v0.6 Arm 2 when loaded with the same weights.
+    """v0.7 Variant 2 at 128² with stem_stride=1 must produce bit-identical
+    output to v0.6 Variant 2 when loaded with the same weights.
 
     The two classes have identical encoders and identical head conv;
     the only difference is that v0.7's head ``interpolate`` size is
@@ -134,7 +135,7 @@ def test_arm2_head_fix_128_bit_identity():
 
 @CUDA_REQUIRED
 def test_arm2_stem_stride2_128_shape():
-    """v0.7 Arm 2 with stem_stride=2 at 128² produces ``(B, 1, 32, 32, 32)``
+    """v0.7 Variant 2 with stem_stride=2 at 128² produces ``(B, 1, 32, 32, 32)``
     output (same supervision shape as stem_stride=1)."""
     _finite_forward_backward(
         Stage1V07Arm2CnnMambaLowRes(nfeats=32, stem_stride=2),
@@ -146,7 +147,8 @@ def test_arm2_stem_stride2_128_shape():
 @CUDA_REQUIRED
 @RUN_1024
 def test_arm2_stem_stride1_1024_shape():
-    """v0.7 Arm 2 with stem_stride=1 at 1024² produces ``(B, 1, 32, 256, 256)``."""
+    """v0.7 Variant 2 with stem_stride=1 at 1024² produces
+    ``(B, 1, 32, 256, 256)``."""
     _finite_forward_backward(
         Stage1V07Arm2CnnMambaLowRes(nfeats=32, stem_stride=1),
         input_shape=(1, 1, 64, 1024, 1024),
@@ -157,7 +159,8 @@ def test_arm2_stem_stride1_1024_shape():
 @CUDA_REQUIRED
 @RUN_1024
 def test_arm2_stem_stride2_1024_shape():
-    """v0.7 Arm 2 with stem_stride=2 at 1024² produces ``(B, 1, 32, 256, 256)``."""
+    """v0.7 Variant 2 with stem_stride=2 at 1024² produces
+    ``(B, 1, 32, 256, 256)``."""
     _finite_forward_backward(
         Stage1V07Arm2CnnMambaLowRes(nfeats=32, stem_stride=2),
         input_shape=(1, 1, 64, 1024, 1024),
@@ -166,13 +169,13 @@ def test_arm2_stem_stride2_1024_shape():
 
 
 # ---------------------------------------------------------------------------
-# Arm 4 fusion-variant + dt_init_std plumbing.
+# Variant 4 fusion-variant + dt_init_std plumbing.
 # ---------------------------------------------------------------------------
 
 
 @CUDA_REQUIRED
 def test_arm4_sum_fusion_128_shape():
-    """v0.7 Arm 4 with fusion="sum" produces ``(B, 1, 32, 32, 32)``."""
+    """v0.7 Variant 4 with fusion="sum" produces ``(B, 1, 32, 32, 32)``."""
     _finite_forward_backward(
         Stage1V07Arm4PureMambaLowRes(fusion="sum"),
         input_shape=(1, 1, 64, 128, 128),
@@ -182,7 +185,7 @@ def test_arm4_sum_fusion_128_shape():
 
 @CUDA_REQUIRED
 def test_arm4_concat_fusion_128_shape():
-    """v0.7 Arm 4 with fusion="concat_proj" produces the same shape AND
+    """v0.7 Variant 4 with fusion="concat_proj" produces the same shape AND
     the fusion ``nn.Linear`` exists and receives gradient."""
     model = Stage1V07Arm4PureMambaLowRes(fusion="concat_proj").cuda()
     x = torch.randn(1, 1, 64, 128, 128, device="cuda")
@@ -257,7 +260,7 @@ def test_arm4_dt_init_std_propagation():
         f"got tight={tight_absmax:.6g} default={default_absmax:.6g}"
     )
     # And the absolute value should be near the per-block target.
-    # For Arm 4's first block (embed_dim=64, dt_rank=4),
+    # For Variant 4's first block (embed_dim=64, dt_rank=4),
     # dt_init_std=0.001 => weights bounded by 0.001. Check at least the
     # smallest block satisfies this.
     smallest_block_weight = None
@@ -281,7 +284,7 @@ def test_arm4_dt_init_std_propagation():
 
 @CUDA_REQUIRED
 def test_factory_arm2_default():
-    """``build_segmenter_v0_7(arm=2)`` returns Arm 2 with stem_stride=1."""
+    """``build_segmenter_v0_7(arm=2)`` returns Variant 2 with stem_stride=1."""
     m = build_segmenter_v0_7(arm=2)
     assert isinstance(m, Stage1V07Arm2CnnMambaLowRes)
     assert m.stem_stride == 1

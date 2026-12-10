@@ -1,0 +1,370 @@
+"""Tests for the one-registration baseline (spec_0002 D13, section 6 "The rules").
+
+The textured scenes are built here, not by the dataset generator: a periodic
+random field with a power-law spectrum, band-limited below 0.4 cycles/px, is
+displaced per frame by an exact Fourier phase ramp (constant velocity plus
+Gaussian jitter of sigma 0.3 px), blurred by the PSF (Gaussian of FWHM 2 px
+times the square-pixel aperture, applied as its transfer function), and cut to
+a frame smaller than the field so the frames are not periodic. Read noise of
+sigma 16 counts is added and the result rounded to uint16. Every numerical
+assertion states its tolerance and where it comes from.
+"""
+
+from __future__ import annotations
+
+import functools
+import math
+from pathlib import Path
+
+import numpy as np
+import pytest
+from scipy import special
+
+from localizer.gate.registered_median import (
+    RegisteredMedianConfig,
+    RegisteredMedianResult,
+    estimate_shifts,
+    load_config,
+    registered_median,
+)
+
+_REPO = Path(__file__).resolve().parents[2]
+_CONFIG_YAML = _REPO / "configs" / "gate" / "registered_median.yaml"
+CFG = load_config(_CONFIG_YAML)
+SIGMA = 16.0                          # read noise, counts
+FWHM_TO_SIGMA = 1.0 / (2.0 * math.sqrt(2.0 * math.log(2.0)))
+
+# Test scene: 32 frames of 128 x 128 cut from a 256 x 256 periodic field.
+# The drift of (1.5, -1.1) px/frame puts the end frames 24 px and 18 px from
+# the middle one, the same fraction of the frame (0.19) as 100 px at 512 px.
+N_FRAMES, SIZE, FIELD = 32, 128, 256
+VELOCITY = (1.5, -1.1)                # px/frame, (row, col)
+JITTER = 0.3                          # px, sigma per axis per frame
+CONTRAST = 160.0                      # counts, standard deviation of the texture
+MEAN = 3200.0                         # counts, terrain mean (200 sigma)
+
+
+def _cfg(**over: object) -> dict:
+    """The shipped config as a mapping, with some fields replaced."""
+    base = {"read_noise_counts": 16.0, "reference_frame": "middle", "taper_fraction": 0.25,
+            "upsample_factor": 100, "spline_order": 3, "min_valid_frames": 16,
+            "edge_margin_px": 4}
+    base.update(over)
+    return base
+
+
+@functools.lru_cache(maxsize=None)
+def _scene(seed: int = 0, velocity: tuple[float, float] = VELOCITY,
+           jitter: float = JITTER) -> tuple[np.ndarray, np.ndarray]:
+    """Noise-free textured frames and their true shifts.
+
+    Args:
+        seed: Seed of the field and the jitter.
+        velocity: Drift, px/frame, ``(row, col)``.
+        jitter: Per-frame pointing jitter, px, sigma per axis.
+
+    Returns:
+        ``(frames, shifts)``: float64 ``(T, H, W)`` counts, and float64
+        ``(T, 2)`` true ``(d_row, d_col)`` with the middle frame at 0, so that
+        ``frame_t(y, x) = frame_ref(y - d_row, x - d_col)`` on the field.
+    """
+    rng = np.random.default_rng(seed)
+    fy = np.fft.fftfreq(FIELD)[:, None]
+    fx = np.fft.fftfreq(FIELD)[None, :]
+    f = np.hypot(fy, fx)
+    # Amplitude ~ f^-1 (power ~ f^-2), zero at DC and above 0.4 cycles/px so
+    # no content reaches the Nyquist bin, where a phase ramp breaks symmetry.
+    amp = np.where((f > 0) & (f <= 0.4), 1.0 / np.maximum(f, 1.0 / FIELD), 0.0)
+    base = np.fft.fft2(rng.standard_normal((FIELD, FIELD))) * amp
+    sig = 2.0 * FWHM_TO_SIGMA
+    otf = np.exp(-2.0 * np.pi ** 2 * sig ** 2 * (fy ** 2 + fx ** 2)) * np.sinc(fy) * np.sinc(fx)
+    t = np.arange(N_FRAMES) - N_FRAMES // 2
+    d = np.asarray(velocity)[None, :] * t[:, None] + rng.normal(0.0, jitter, (N_FRAMES, 2))
+    d -= d[N_FRAMES // 2]
+    ramp = np.exp(-2j * np.pi * (fy[None] * d[:, 0, None, None] + fx[None] * d[:, 1, None, None]))
+    frames = np.fft.ifft2(base[None] * otf[None] * ramp, axes=(1, 2)).real
+    o = (FIELD - SIZE) // 2
+    frames = frames[:, o:o + SIZE, o:o + SIZE]
+    frames = MEAN + frames * (CONTRAST / frames.std())
+    return frames, d
+
+
+def _noisy(frames: np.ndarray, seed: int) -> np.ndarray:
+    """Add read noise of sigma 16 counts and round to uint16 counts."""
+    rng = np.random.default_rng(1000 + seed)
+    return np.clip(np.round(frames + rng.normal(0.0, SIGMA, frames.shape)), 0, 65535
+                   ).astype(np.uint16)
+
+
+def _gradient_bound(frames: np.ndarray) -> float:
+    """Gradient (Cramer-Rao type) bound on one shift's standard error, px.
+
+    For two images of the same texture, each with white noise of sigma, the
+    variance of a least-squares translation estimate along one axis is
+    ``2 sigma^2 / sum(dI/dx^2)``. The larger of the two axes' values is
+    returned. The taper's down-weighting of the frame edges makes the bound
+    reachable only to within about ``1 / sqrt(0.71)``.
+    """
+    gy, gx = np.gradient(frames[N_FRAMES // 2])
+    return math.sqrt(2.0 * SIGMA ** 2 / min(float(np.sum(gy * gy)), float(np.sum(gx * gx))))
+
+
+@functools.lru_cache(maxsize=None)
+def _result(seed: int = 0) -> RegisteredMedianResult:
+    """Baseline output on the noisy test scene of ``seed``."""
+    frames, _ = _scene(seed)
+    return registered_median(_noisy(frames, seed), CFG)
+
+
+# ---------------------------------------------------------------------------
+# Config
+# ---------------------------------------------------------------------------
+
+def test_shipped_config_values() -> None:
+    """The shipped YAML loads and matches the values the tests assume."""
+    assert CFG == RegisteredMedianConfig(**_cfg())
+    assert CFG.reference_index(64) == 32 and CFG.reference_index(7) == 3
+
+
+@pytest.mark.parametrize("over, needle", [
+    ({"read_noise_counts": 0.0}, "read_noise_counts"),
+    ({"reference_frame": "first"}, "reference_frame"),
+    ({"reference_frame": -1}, "reference_frame"),
+    ({"taper_fraction": 0.0}, "taper_fraction"),
+    ({"taper_fraction": 1.5}, "taper_fraction"),
+    ({"upsample_factor": 0}, "upsample_factor"),
+    ({"upsample_factor": 10.0}, "upsample_factor"),
+    ({"spline_order": 0}, "spline_order"),
+    ({"spline_order": 6}, "spline_order"),
+    ({"min_valid_frames": 0}, "min_valid_frames"),
+    ({"edge_margin_px": -1}, "edge_margin_px"),
+])
+def test_config_bad_value_raises_naming_it(over: dict, needle: str) -> None:
+    """A value outside its meaning raises and names the field."""
+    with pytest.raises(ValueError, match=needle):
+        RegisteredMedianConfig.from_mapping(_cfg(**over))
+
+
+def test_config_missing_and_unknown_keys_raise(tmp_path: Path) -> None:
+    """A missing or unknown key raises from the YAML loader and names the key."""
+    missing = _cfg()
+    del missing["spline_order"]
+    with pytest.raises(ValueError, match=r"missing \['spline_order'\]"):
+        RegisteredMedianConfig.from_mapping(missing)
+    path = tmp_path / "bad.yaml"
+    path.write_text("\n".join(f"{k}: {v}" for k, v in _cfg(window="hann").items()))
+    with pytest.raises(ValueError, match=r"unknown \['window'\]"):
+        load_config(path)
+
+
+def test_run_time_checks_raise() -> None:
+    """Values that only fail against a given volume raise when it arrives."""
+    vol = np.full((4, 16, 16), 100.0)
+    with pytest.raises(ValueError, match="reference_frame=4"):
+        estimate_shifts(vol, RegisteredMedianConfig(**_cfg(reference_frame=4)))
+    with pytest.raises(ValueError, match="min_valid_frames=16 exceeds"):
+        registered_median(vol, CFG)
+    small = RegisteredMedianConfig(**_cfg(min_valid_frames=2))
+    with pytest.raises(ValueError, match="shifts must be finite with shape"):
+        registered_median(vol, small, shifts=np.zeros((3, 2)))
+    with pytest.raises(ValueError, match="3D"):
+        estimate_shifts(vol[0], CFG)
+    bad = vol.copy()
+    bad[1, 2, 3] = np.inf
+    with pytest.raises(ValueError, match="non-finite"):
+        registered_median(bad, small)
+
+
+# ---------------------------------------------------------------------------
+# Shifts
+# ---------------------------------------------------------------------------
+
+def test_shifts_noise_free_scene() -> None:
+    """Without noise the shifts are recovered to 0.01 px.
+
+    The field is exactly band-limited and exactly translated, so what is left
+    is the method's own error: the taper and the sub-pixel strip of content
+    the two crops do not share. It measured 0.0027 to 0.0049 px (max over
+    the 32 frames and two axes) across 12 seeds of this scene; 0.01 px is 2x
+    the largest.
+    """
+    frames, d = _scene(0)
+    err = estimate_shifts(frames, CFG) - d
+    assert np.abs(err).max() < 0.01, np.abs(err).max()
+
+
+def test_shifts_noisy_scene_within_gradient_bound() -> None:
+    """With read noise the shift errors stay within a multiple of the gradient bound.
+
+    The gradient bound of this scene is about 0.004 px per shift. Phase
+    correlation trades efficiency for freedom from the taper's bias: over 12
+    seeds the RMS error was 2.0 to 3.3x the bound and the largest of 64 errors
+    4.5 to 7.1x. The tolerances, 5x for the RMS and 10x (about 0.04 px) for the
+    maximum, leave 1.5x and 1.4x over those.
+    """
+    frames, d = _scene(0)
+    shifts = estimate_shifts(_noisy(frames, 0), CFG)
+    err = shifts - d
+    bound = _gradient_bound(frames)
+    assert bound < 0.006, bound            # the scene is as textured as intended
+    assert math.sqrt(np.mean(err ** 2)) < 5.0 * bound
+    assert np.abs(err).max() < 10.0 * bound
+    assert shifts.dtype == np.float64 and shifts.shape == (N_FRAMES, 2)
+    np.testing.assert_array_equal(shifts[N_FRAMES // 2], [0.0, 0.0])
+
+
+def test_shifts_with_another_reference_frame() -> None:
+    """Frame 0 as reference: shifts are relative to it and its row is exactly 0.
+
+    Tolerance as in the noise-free test (0.01 px). Frame 0 sits 24 px and
+    18 px from the far end, so this also covers the largest displacement.
+    """
+    frames, d = _scene(0)
+    cfg = RegisteredMedianConfig(**_cfg(reference_frame=0))
+    shifts = estimate_shifts(frames, cfg)
+    np.testing.assert_array_equal(shifts[0], [0.0, 0.0])
+    assert np.abs(shifts - (d - d[0])).max() < 0.01
+
+
+# ---------------------------------------------------------------------------
+# Background and residual
+# ---------------------------------------------------------------------------
+
+def test_integer_shifts_noise_free_residual_is_zero() -> None:
+    """Integer shifts and no noise: the background is the scene and the residual 0.
+
+    Every resampling lands on pixel centres, where a B-spline interpolant
+    returns its samples, and the median of equal values is that value. This
+    checks the canvas geometry and the sign convention end to end. Tolerance
+    1e-3 counts: the spline prefilter's float64 rounding on values of about
+    3.6e3 counts is about 1e-12, and the float32 residual holds 3.6e3 to 2.4e-4.
+    """
+    frames, _ = _scene(1, velocity=(2.0, -1.0), jitter=0.0)
+    d = np.array([[2.0 * (t - N_FRAMES // 2), -1.0 * (t - N_FRAMES // 2)]
+                  for t in range(N_FRAMES)])
+    res = registered_median(frames, CFG, shifts=d)
+    assert res.valid.any()
+    assert np.abs(res.residual[res.valid]).max() < 1e-3
+    np.testing.assert_array_equal(res.shifts, d)
+
+
+def test_residual_zero_mean_and_noise_rms() -> None:
+    """Cloud-free scene, no point sources: residual mean about 0, RMS about the noise.
+
+    Mean: the residual noise is the frame's own (variance sigma^2 per voxel)
+    plus the background's, which is shared by every frame that sees a canvas
+    pixel, so the mean's standard error is
+    ``sigma * sqrt(1 / N_valid + (pi / 2) / (n * N_canvas))`` with ``n`` the
+    sightings per canvas pixel, about 0.042 counts here. Tolerance: 5 of them.
+
+    RMS: a residual voxel is ``e_t - m`` with ``e_t`` its read noise and ``m``
+    the median of the ``n`` frames' resampled noise. If ``e_t`` were not one
+    of the median's inputs, ``var = sigma^2 (1 + (pi / 2) / n)``, the upper
+    bound. Since it is, the median moves with it (influence ``sigma^2 / n``
+    per frame), giving ``var = sigma^2 (1 + (pi / 2) k / n - 2 c / n)`` with
+    ``k, c`` in ``(0, 1]`` set by the spline's smoothing; ``k = 0, c = 1``
+    gives the lower bound ``sigma^2 (1 - 2 / n)``. Both bounds are averaged
+    over the valid voxels' own ``n``; the quantization's 1/12 count^2 is added
+    to the upper one. Margin 1 percent on each side: the texture's own
+    interpolation error measured 0.9 counts RMS on the noise-free scene
+    (0.16 percent of the RMS), and the RMS estimate's standard error over
+    3.4e5 voxels is under 0.2 percent. Measured: 15.87 to 15.92 counts on
+    five seeds, inside the bounds of about [15.44, 16.43].
+    """
+    res = _result(0)
+    r = res.residual[res.valid].astype(np.float64)
+    t, y, x = np.nonzero(res.valid)
+    cy = np.rint(y - res.shifts[t, 0] - res.canvas_origin[0]).astype(np.int64)
+    cx = np.rint(x - res.shifts[t, 1] - res.canvas_origin[1]).astype(np.int64)
+    n = res.background_count[cy, cx].astype(np.float64)
+    assert n.min() >= CFG.min_valid_frames
+    n_canvas = int(np.isfinite(res.background).sum())
+    se_mean = SIGMA * math.sqrt(1.0 / r.size + float(np.mean(np.pi / 2.0 / n)) / n_canvas)
+    assert abs(r.mean()) < 5.0 * se_mean, (r.mean(), se_mean)
+    rms = math.sqrt(float(np.mean(r * r)))
+    lower = SIGMA * math.sqrt(float(np.mean(1.0 - 2.0 / n))) * 0.99
+    upper = SIGMA * math.sqrt(float(np.mean(1.0 + np.pi / 2.0 / n)) + 1.0 / 12.0 / SIGMA ** 2) \
+        * 1.01
+    assert lower < rms < upper, (lower, rms, upper)
+    # The suggested 16 sqrt(1 + 1.2533^2 / T) at T = 32 is 16.39: the
+    # independent-frame value for a pixel seen by every frame, inside the band.
+    assert lower < SIGMA * math.sqrt(1.0 + 1.2533 ** 2 / N_FRAMES) < upper
+
+
+def test_bright_moving_point_leaves_residual_above_5_sigma() -> None:
+    """A point of 10 sigma peak, moving against the terrain, stays in the residual.
+
+    The point sits on integer pixels, ``(30 + t, 40 + 2 t)`` in frame ``t``,
+    so its centre pixel carries 10 sigma = 160 counts. Against the terrain
+    it moves (-0.5, 3.1) px/frame, so a canvas pixel sees it in about one of
+    its 19 to 32 sightings and the median ignores it; the residual at the
+    point is then 160 counts +/- the residual noise of about 16. The
+    threshold, 5 sigma = 80 counts, sits 5 noise sigma below the expected
+    value. The point is valid in at least half the frames (measured: 31 of
+    32, with a smallest residual of 129 counts).
+    """
+    frames, _ = _scene(0)
+    frames = frames.copy()
+    half = 4
+    r = np.arange(-half, half + 1, dtype=np.float64)
+    scale = 2.0 * FWHM_TO_SIGMA * math.sqrt(2.0)
+    g1 = 0.5 * (special.erf((r + 0.5) / scale) - special.erf((r - 0.5) / scale))
+    psf = np.outer(g1, g1)
+    psf /= psf.sum()
+    peak = 10.0 * SIGMA
+    for t in range(N_FRAMES):
+        py, px = 30 + t, 40 + 2 * t
+        frames[t, py - half:py + half + 1, px - half:px + half + 1] += \
+            peak / psf[half, half] * psf
+    res = registered_median(_noisy(frames, 0), CFG)
+    t = np.arange(N_FRAMES)
+    py, px = 30 + t, 40 + 2 * t
+    seen = res.valid[t, py, px]
+    assert seen.sum() >= N_FRAMES // 2, seen.sum()
+    assert (res.residual[t, py, px][seen] > 5.0 * SIGMA).all(), res.residual[t, py, px][seen]
+
+
+def test_shapes_dtypes_and_nan_where_invalid() -> None:
+    """Output shapes and dtypes; the residual is NaN exactly where invalid."""
+    res = _result(0)
+    assert res.residual.shape == (N_FRAMES, SIZE, SIZE) and res.residual.dtype == np.float32
+    assert res.valid.shape == (N_FRAMES, SIZE, SIZE) and res.valid.dtype == bool
+    assert res.shifts.shape == (N_FRAMES, 2) and res.shifts.dtype == np.float64
+    assert res.background.ndim == 2 and res.background.dtype == np.float64
+    assert res.background_count.shape == res.background.shape
+    assert res.background_count.dtype == np.int64
+    assert res.reference_index == N_FRAMES // 2
+    np.testing.assert_array_equal(np.isnan(res.residual), ~res.valid)
+    np.testing.assert_array_equal(np.isnan(res.background),
+                                  res.background_count < CFG.min_valid_frames)
+    assert res.background_count.max() <= N_FRAMES
+    # The canvas holds every frame: frame t spans [-d_t, (H - 1) - d_t].
+    lo = np.asarray(res.canvas_origin, dtype=np.float64)
+    hi = lo + np.asarray(res.background.shape) - 1
+    assert (lo <= (-res.shifts).min(axis=0)).all()
+    assert (hi >= (SIZE - 1 - res.shifts).max(axis=0)).all()
+    assert 0.5 < res.valid.mean() < 1.0
+
+
+def test_valid_is_false_outside_the_overlap() -> None:
+    """No voxel is valid where fewer than ``min_valid_frames`` frames overlap.
+
+    With the true shifts passed in, a voxel's reference position is
+    ``(y, x) - d_t``, and the frames that contain it are counted directly
+    from the frame footprints, with no edge margin (so the count is an upper
+    bound on the baseline's own). Exact boolean check. The frames' leading edges
+    are seen by few frames, so the check is not vacuous.
+    """
+    frames, d = _scene(0)
+    res = registered_median(_noisy(frames, 0), CFG, shifts=d)
+    t, y, x = np.nonzero(np.ones((N_FRAMES, SIZE, SIZE), dtype=bool))
+    ry = y - d[t, 0]
+    rx = x - d[t, 1]
+    # Count frames s whose footprint [-d_s, H - 1 - d_s] holds (ry, rx).
+    count = np.zeros(t.size, dtype=np.int64)
+    for s in range(N_FRAMES):
+        count += ((ry + d[s, 0] >= 0) & (ry + d[s, 0] <= SIZE - 1)
+                  & (rx + d[s, 1] >= 0) & (rx + d[s, 1] <= SIZE - 1))
+    sparse = (count < CFG.min_valid_frames).reshape(N_FRAMES, SIZE, SIZE)
+    assert sparse.sum() > 0.1 * sparse.size
+    assert not res.valid[sparse].any()

@@ -1,0 +1,898 @@
+"""Registering frames to the terrain when cloud crosses them: the motion with the least travel.
+
+A scene here is a nearly still terrain seen through zero or more layers of
+semi-transparent cloud that move at their own velocities. A single shift per
+frame measured from the whole frame follows whatever dominates the frame's
+correlation, and under cloud that is often the cloud (``registered_median``
+locks onto it by 8.5 px median error on two-layer scenes). The terrain is one
+rigid thing and the cloud is not, so this module measures the shift of many
+small tiles of the frame separately. Tiles that show the same rigid layer
+agree with each other, so a frame's tile estimates fall into clusters, one
+for each consistent motion the frame shows: the terrain, and each cloud
+layer that covers enough of it.
+
+Which cluster is the terrain is decided by a fact of the sensor (brief_0013
+section 15.2): the sensor's own motion is removed before the frames arrive,
+so of the consistent motions a scene holds, the terrain's is the one with
+the least travel over the scene. A cloud layer travels; the terrain stays
+nearly where it is. The rule is applied to whole tracks, not frame by frame:
+what is left of the sensor's motion (jitter) moves every layer of a frame
+together, so in a frame of strong jitter a cloud can sit nearer the
+terrain's usual place than the terrain does. Per frame the clusters with at
+least a minimum number of tiles are the candidate motions
+(``frame_modes``); one candidate per frame is chosen so that the chosen
+track's summed squared step from frame to frame, the travel of the track,
+is least (``least_travel_path``, dynamic programming over the frames). No
+number for how far the terrain or a cloud moves is used.
+
+Two steps:
+
+All shifts are measured on the frames passed through a 3 x 3 median per
+frame (``spike_filtered``): a hot pixel is fixed on the sensor and would
+otherwise be a pattern of no travel at all, and the shifts then come out the
+same whether or not the frames were cleaned first.
+
+1. Seed. The first template is the median over time of the frames as they
+   come, with no shift: the image of the hypothesis that nothing travels.
+   The terrain, which travels least, is the sharpest pattern in it, and a
+   cloud that moves is smeared. Each coarse tile of each frame is compared
+   with the same tile of the template by coherence-weighted phase
+   correlation (the whitening of ``registered_median._weighted_cross_power``),
+   integer peak plus a parabola on each axis, and a frame's first shift is
+   the least-travel consensus of its tiles. The frames are registered by it
+   and the same is done again, by the same rule, against their median over
+   time, which now holds the terrain at its full sharpness.
+2. Refinement, ``n_iterations`` times: register every frame by the current
+   shifts, take the median over time as a template of the still terrain (a
+   cloud that moves across a pixel in fewer than half of the frames leaves
+   it), and measure each fine tile's remaining shift against the template by
+   one Lucas-Kanade step (the least-squares solution of the linearized
+   brightness difference). Each tile's estimate is weighted by the inverse of
+   its worst-axis variance, the smallest eigenvalue of its gradient matrix
+   over its residual power, so a tile that cloud makes disagree with the
+   template counts for little. The frame's shift moves by the cluster of
+   most tile weight (``robust_consensus``). The least-travel rule has
+   already chosen the layer at the seed; against a template of that layer a
+   tile under semi-transparent cloud votes for the terrain it shows through
+   the cloud, while each frame's own least-travel choice among fine tiles
+   can be taken by a small cluster that does not follow a frame's jitter.
+
+Why the seed is not measured against the reference frame: near the
+reference frame in time a cloud is where it is in the reference frame, so
+under a bright cloud every tile correlates with the cloud and the terrain
+shows in no tile at all (on two-layer validation scenes, in up to 45 of 64
+frames). Against the zero-shift median a cloud that moves is smeared in
+every frame alike.
+
+Consensus within a cluster: among the remaining tile estimates, the one with
+the most tiles within ``radius`` of it is the seed of a cluster; the
+cluster's weighted mean is taken, and the members are re-selected around it,
+twice.
+
+The method is told only sensor facts (the read noise, through the coherence
+weight and the residual floor; that the sensor's motion is removed, through
+the least-travel rule) and makes no assumption on the size of the motion or
+on its smoothness in time.
+
+Shift convention, as ``registered_median``: ``shifts[t] = (d_row, d_col)``
+with ``frame_t(y, x) ~= ref(y - d_row, x - d_col)``. Registered, frame ``t``
+on the frame grid in reference coordinates is ``aligned_t(c) = frame_t(c + d_t)``,
+so a point at frame position ``p`` sits at ``p - d_t`` registered.
+
+Arrays follow the dataset's axis order ``(T, H, W)``: frames x rows x
+columns, counts. Pixel centres sit at integer coordinates.
+
+NumPy, SciPy and PyYAML; from the package only ``registered_median``'s
+median helper and taper. Frames are resampled one at a time
+(``scipy.ndimage.map_coordinates`` is 2D), a loop of ``T`` whole-frame calls.
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass, fields
+from pathlib import Path
+
+import numpy as np
+import yaml
+from scipy import fft as sp_fft
+from scipy import ndimage
+
+from localizer.gate.registered_median import _median_ignoring_nan, taper_window
+
+
+# ---------------------------------------------------------------------------
+# Configuration
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class TerrainAlignmentConfig:
+    """Values of the terrain alignment, loaded from YAML.
+
+    Every field is required (``configs/gate/terrain_alignment.yaml`` carries
+    the reasons). A bad value raises at construction, naming the field.
+
+    Attributes:
+        read_noise_counts: Read noise, counts (1 sigma), > 0. Sets the
+            coherence weight's noise floor and the residual floor of a fine
+            tile's weight.
+        reference_frame: ``"middle"`` (``T // 2``) or a frame index >= 0.
+        coarse_tile_px: Side of a seed tile, px, int >= 8.
+        fine_tile_px: Side of a refinement tile, px, int >= 4.
+        taper_fraction: Tukey parameter of the seed tiles' taper, in (0, 1].
+        coarse_inlier_radius_px: Consensus radius of the seed, px, > 0.
+        fine_inlier_radius_px: Consensus radius of the refinement, px, > 0.
+        coarse_min_mode_tiles: A cluster of seed tiles is a candidate motion
+            only with at least this many tiles, int >= 1.
+        n_iterations: Refinement passes, int >= 0.
+        min_template_frames: A template pixel needs at least this many
+            registered frames, int >= 1.
+        spline_order: B-spline order of the resampling, int in [1, 5].
+        edge_margin_px: A registered value is valid only where its sample point
+            is at least this far inside the frame, px, int >= 0.
+        spike_filter_px: Side of the per-frame median filter applied to the
+            frames the shifts are measured on, px, odd int >= 1 (1: none).
+    """
+
+    read_noise_counts: float
+    reference_frame: str | int
+    coarse_tile_px: int
+    fine_tile_px: int
+    taper_fraction: float
+    coarse_inlier_radius_px: float
+    fine_inlier_radius_px: float
+    coarse_min_mode_tiles: int
+    n_iterations: int
+    min_template_frames: int
+    spline_order: int
+    edge_margin_px: int
+    spike_filter_px: int
+
+    def __post_init__(self) -> None:
+        """Validate every field so a bad config fails at load, not mid-run."""
+        for name in ("read_noise_counts", "coarse_inlier_radius_px", "fine_inlier_radius_px"):
+            value = getattr(self, name)
+            if not _is_real(value) or not math.isfinite(value) or value <= 0:
+                raise ValueError(f"{name} must be a finite number > 0; got {value!r}")
+        if not (self.reference_frame == "middle"
+                or (_is_int(self.reference_frame) and self.reference_frame >= 0)):
+            raise ValueError(f"reference_frame must be 'middle' or an int >= 0; "
+                             f"got {self.reference_frame!r}")
+        if not _is_int(self.coarse_tile_px) or self.coarse_tile_px < 8:
+            raise ValueError(f"coarse_tile_px must be an int >= 8 (px); got {self.coarse_tile_px!r}")
+        if not _is_int(self.fine_tile_px) or self.fine_tile_px < 4:
+            raise ValueError(f"fine_tile_px must be an int >= 4 (px); got {self.fine_tile_px!r}")
+        if not _is_real(self.taper_fraction) or not 0.0 < self.taper_fraction <= 1.0:
+            raise ValueError(f"taper_fraction must be in (0, 1]; got {self.taper_fraction!r}")
+        if not _is_int(self.coarse_min_mode_tiles) or self.coarse_min_mode_tiles < 1:
+            raise ValueError(f"coarse_min_mode_tiles must be an int >= 1 (tiles); "
+                             f"got {self.coarse_min_mode_tiles!r}")
+        if not _is_int(self.n_iterations) or self.n_iterations < 0:
+            raise ValueError(f"n_iterations must be an int >= 0; got {self.n_iterations!r}")
+        if not _is_int(self.min_template_frames) or self.min_template_frames < 1:
+            raise ValueError(f"min_template_frames must be an int >= 1 (frames); "
+                             f"got {self.min_template_frames!r}")
+        if not _is_int(self.spline_order) or not 1 <= self.spline_order <= 5:
+            raise ValueError(f"spline_order must be an int in [1, 5]; got {self.spline_order!r}")
+        if not _is_int(self.edge_margin_px) or self.edge_margin_px < 0:
+            raise ValueError(f"edge_margin_px must be an int >= 0 (px); got {self.edge_margin_px!r}")
+        if not _is_int(self.spike_filter_px) or self.spike_filter_px < 1 or self.spike_filter_px % 2 == 0:
+            raise ValueError(f"spike_filter_px must be an odd int >= 1 (px); got {self.spike_filter_px!r}")
+
+    @classmethod
+    def from_mapping(cls, mapping: dict) -> "TerrainAlignmentConfig":
+        """Build a config from a mapping that holds exactly the dataclass's keys.
+
+        Args:
+            mapping: One entry per field; a missing or unknown key raises.
+
+        Returns:
+            The validated config.
+        """
+        if not isinstance(mapping, dict):
+            raise ValueError(f"terrain-alignment config must be a mapping; got {type(mapping).__name__}")
+        names = {f.name for f in fields(cls)}
+        given = set(mapping)
+        if given != names:
+            raise ValueError(f"terrain-alignment config keys must be exactly {sorted(names)}; "
+                             f"missing {sorted(names - given)}, unknown {sorted(given - names, key=str)}")
+        return cls(**{f.name: mapping[f.name] for f in fields(cls)})
+
+    def reference_index(self, n_frames: int) -> int:
+        """Index of the reference frame in a volume of ``n_frames`` frames."""
+        if self.reference_frame == "middle":
+            return n_frames // 2
+        if self.reference_frame >= n_frames:
+            raise ValueError(f"reference_frame={self.reference_frame} is outside a volume of "
+                             f"{n_frames} frames")
+        return int(self.reference_frame)
+
+
+def load_config(path: str | Path) -> TerrainAlignmentConfig:
+    """Load a terrain-alignment config from a YAML file.
+
+    Args:
+        path: YAML file whose top level holds exactly the fields of
+            ``TerrainAlignmentConfig``.
+
+    Returns:
+        The validated config.
+    """
+    with open(path) as f:
+        doc = yaml.safe_load(f)
+    if not isinstance(doc, dict):
+        raise ValueError(f"{path}: top level must be a mapping; got {type(doc).__name__}")
+    return TerrainAlignmentConfig.from_mapping(doc)
+
+
+def _is_real(value: object) -> bool:
+    """True for an int or float that is not a bool."""
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _is_int(value: object) -> bool:
+    """True for an int that is not a bool."""
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _as_volume(volume: np.ndarray) -> np.ndarray:
+    """Check a frame volume ``(T, H, W)`` of finite real counts and return it as float64."""
+    v = np.asarray(volume)
+    if v.ndim != 3:
+        raise ValueError(f"volume must be 3D (T, H, W); got shape {v.shape}")
+    if v.dtype == bool or not (np.issubdtype(v.dtype, np.integer) or np.issubdtype(v.dtype, np.floating)):
+        raise ValueError(f"volume must hold real numbers (counts); got dtype {v.dtype}")
+    if v.shape[0] < 1 or v.shape[1] < 2 or v.shape[2] < 2:
+        raise ValueError(f"volume needs T >= 1 and H, W >= 2; got shape {v.shape}")
+    v = v.astype(np.float64, copy=False)
+    if not np.isfinite(v).all():
+        raise ValueError("volume holds non-finite values; counts must be finite")
+    return v
+
+
+# ---------------------------------------------------------------------------
+# Resampling
+# ---------------------------------------------------------------------------
+
+def spike_filtered(volume: np.ndarray, size_px: int) -> np.ndarray:
+    """Each frame through a ``size_px x size_px`` median filter, for measuring shifts only.
+
+    A hot pixel is fixed on the sensor, so on frames that still carry hot
+    pixels they are a pattern that does not move at all, and the least-travel
+    rule would keep it over the terrain. A pixel sharper than the PSF is not
+    light (brief_0013 section 3), and a 3 x 3 median takes out any one-pixel
+    spike, whatever its amplitude, while it keeps a texture as broad as the
+    PSF. The same filter on every frame does not move a texture, so the
+    shifts measured on the filtered frames are the frames' own; and the
+    filter makes them the same on frames whether or not their spikes were
+    cleaned first (brief_0013 section 15.3, step 2).
+
+    Args:
+        volume: Frames ``(T, H, W)``, counts, float64.
+        size_px: Filter side, px, odd int >= 1; 1 returns the frames.
+
+    Returns:
+        float64 ``(T, H, W)``, counts (mirror boundary at the frame's edge).
+    """
+    if size_px <= 1:
+        return volume
+    return ndimage.median_filter(volume, size=(1, size_px, size_px), mode="mirror")
+
+
+def spline_coefficients(volume: np.ndarray, spline_order: int) -> np.ndarray:
+    """B-spline prefilter of every frame, computed once and reused by ``line_up``.
+
+    The prefilter is most of the cost of a cubic resampling; the refinement
+    resamples the same frames several times at different shifts.
+
+    Args:
+        volume: Frames ``(T, H, W)``, counts, finite.
+        spline_order: B-spline order, int in [1, 5]. Order 1 needs no
+            prefilter and returns the frames as float64.
+
+    Returns:
+        Coefficients, float64 ``(T, H, W)`` (mirror boundary, per frame).
+    """
+    v = _as_volume(volume)
+    if spline_order <= 1:
+        return v.copy()
+    # Per frame: a 3D prefilter would also run along time and mix the frames.
+    return np.stack([ndimage.spline_filter(f, order=spline_order, mode="mirror") for f in v])
+
+
+def line_up(volume: np.ndarray, shifts: np.ndarray, spline_order: int, edge_margin_px: int,
+            coefficients: np.ndarray | None = None) -> tuple[np.ndarray, np.ndarray]:
+    """Resample every frame onto the frame grid in reference coordinates.
+
+    ``aligned_t(c) = frame_t(c + d_t)`` for every pixel ``c`` of the frame
+    grid, by B-spline interpolation with a mirror boundary. A value is valid
+    only where its sample point ``c + d_t`` lies at least ``edge_margin_px``
+    inside the frame, where the mirror extension does not reach it.
+
+    Args:
+        volume: Frames ``(T, H, W)``, counts.
+        shifts: ``(T, 2)`` displacements ``(d_row, d_col)``, px, finite.
+        spline_order: B-spline order, int in [1, 5].
+        edge_margin_px: Validity margin, px, int >= 0.
+        coefficients: Output of ``spline_coefficients`` for these frames and
+            this order; default None computes them.
+
+    Returns:
+        ``(aligned, valid)``: float32 ``(T, H, W)`` counts, NaN where not
+        valid, and bool ``(T, H, W)``.
+    """
+    v = _as_volume(volume)
+    n_t, h, w = v.shape
+    d = np.asarray(shifts, dtype=np.float64)
+    if d.shape != (n_t, 2) or not np.isfinite(d).all():
+        raise ValueError(f"shifts must be finite with shape ({n_t}, 2); got shape {d.shape}")
+    coeffs = spline_coefficients(v, spline_order) if coefficients is None else coefficients
+    if coeffs.shape != v.shape:
+        raise ValueError(f"coefficients shape {coeffs.shape} differs from the volume's {v.shape}")
+    gy = np.arange(h, dtype=np.float64)
+    gx = np.arange(w, dtype=np.float64)
+    aligned = np.full((n_t, h, w), np.nan, dtype=np.float32)
+    valid = np.zeros((n_t, h, w), dtype=bool)
+    for t in range(n_t):
+        sy = gy + d[t, 0]
+        sx = gx + d[t, 1]
+        ok_y = (sy >= edge_margin_px) & (sy <= h - 1 - edge_margin_px)
+        ok_x = (sx >= edge_margin_px) & (sx <= w - 1 - edge_margin_px)
+        if not ok_y.any() or not ok_x.any():
+            continue
+        coords = np.stack(np.meshgrid(sy, sx, indexing="ij"))
+        vals = ndimage.map_coordinates(coeffs[t], coords, order=spline_order, mode="mirror",
+                                       prefilter=False)
+        ok = ok_y[:, None] & ok_x[None, :]
+        aligned[t] = np.where(ok, vals, np.nan)
+        valid[t] = ok
+    return aligned, valid
+
+
+# ---------------------------------------------------------------------------
+# Tiles and consensus
+# ---------------------------------------------------------------------------
+
+def tile_grid(h: int, w: int, tile_px: int) -> tuple[int, int, int, int]:
+    """Non-overlapping tile grid centred in the frame.
+
+    Args:
+        h: Frame rows, px.
+        w: Frame columns, px.
+        tile_px: Tile side, px.
+
+    Returns:
+        ``(ny, nx, y0, x0)``: tiles per column and per row, and the frame
+        row and column where the grid starts (the leftover pixels are split
+        between the two edges).
+    """
+    ny, nx = h // tile_px, w // tile_px
+    if ny < 1 or nx < 1:
+        raise ValueError(f"a {h} x {w} frame holds no tile of {tile_px} px")
+    return ny, nx, (h - ny * tile_px) // 2, (w - nx * tile_px) // 2
+
+
+def robust_consensus(estimates: np.ndarray, weights: np.ndarray,
+                     radius_px: float) -> tuple[np.ndarray, np.ndarray]:
+    """Per frame, the weighted mean of the largest cluster of tile estimates.
+
+    For frame ``t`` and each tile ``k`` the support of ``k`` is the weight of
+    the tiles whose estimates lie within ``radius_px`` of it. The tile of
+    largest support seeds the cluster; the cluster's members are the tiles
+    within ``radius_px`` of the seed, its centre their weighted mean, and the
+    members are taken again around that centre, twice. A frame with no
+    positive weight gets NaN.
+
+    Why a cluster and not a median: tiles under a cloud that moves coherently
+    agree with each other, so their answers are not outliers scattered around
+    the terrain's; the vote must be for the densest weight, not the middle.
+
+    Args:
+        estimates: ``(T, K, 2)`` per-tile shifts, px; NaN where a tile has
+            none.
+        weights: ``(T, K)`` non-negative tile weights; 0 where a tile has
+            none.
+        radius_px: Cluster radius, px, > 0.
+
+    Returns:
+        ``(centre, members)``: float64 ``(T, 2)`` px, and bool ``(T, K)``.
+    """
+    est = np.asarray(estimates, dtype=np.float64)
+    wts = np.asarray(weights, dtype=np.float64)
+    if est.ndim != 3 or est.shape[2] != 2 or wts.shape != est.shape[:2]:
+        raise ValueError(f"estimates must be (T, K, 2) and weights (T, K); got {est.shape}, {wts.shape}")
+    ok = np.isfinite(est).all(axis=2) & np.isfinite(wts) & (wts > 0)
+    w = np.where(ok, wts, 0.0)
+    e = np.where(ok[:, :, None], est, 0.0)
+    r2 = radius_px * radius_px
+    d2 = np.sum((e[:, :, None, :] - e[:, None, :, :]) ** 2, axis=3)          # (T, K, K)
+    support = np.einsum("tkj,tj->tk", (d2 <= r2).astype(np.float64), w)
+    support[~ok] = -1.0
+    seed = np.argmax(support, axis=1)
+    centre = e[np.arange(e.shape[0]), seed]                                    # (T, 2)
+    members = np.zeros(ok.shape, dtype=bool)
+    for _ in range(3):
+        members = ok & (np.sum((e - centre[:, None, :]) ** 2, axis=2) <= r2)
+        mw = np.where(members, w, 0.0)
+        tot = mw.sum(axis=1)
+        new = np.einsum("tk,tkc->tc", mw, e) / np.maximum(tot, np.finfo(np.float64).tiny)[:, None]
+        centre = np.where((tot > 0)[:, None], new, centre)
+    centre[~ok.any(axis=1)] = np.nan
+    members &= ok
+    return centre, members
+
+
+def frame_modes(estimates: np.ndarray, weights: np.ndarray, radius_px: float,
+                min_tiles: int) -> tuple[np.ndarray, np.ndarray]:
+    """Per frame, every cluster of tile estimates that holds at least ``min_tiles`` tiles.
+
+    Each cluster is one consistent motion the frame shows. Clusters are taken
+    one at a time from the tiles not yet assigned: the remaining tile with
+    the most remaining tiles within ``radius_px`` of it seeds the cluster;
+    its members are the remaining tiles within ``radius_px`` of the seed, its
+    centre their weighted mean, and the members are taken again around the
+    centre, twice. The members leave the pool whether or not the cluster is
+    kept. A frame is finished when its largest remaining cluster holds fewer
+    than ``min_tiles`` tiles, or fewer than that remain.
+
+    Why counted by tiles: a motion is a candidate because several tiles of
+    the frame agree on it, whatever their weights; a cloud that covers half
+    the frame and a terrain seen through its gaps are both motions. The
+    weights only place the cluster's centre.
+
+    Args:
+        estimates: ``(T, K, 2)`` per-tile shifts, px; NaN where a tile has
+            none.
+        weights: ``(T, K)`` non-negative tile weights; 0 where a tile has
+            none.
+        radius_px: Cluster radius, px, > 0.
+        min_tiles: Fewest tiles of a kept cluster, int >= 1.
+
+    Returns:
+        ``(centres, members)``: float64 ``(T, M, 2)`` px with NaN in the
+        slots of a frame beyond its clusters, in the order taken (most tiles
+        first, nearly); and bool ``(T, M, K)``, each kept cluster's tiles.
+        ``M`` is the largest number of clusters any frame holds, at least 1.
+    """
+    est = np.asarray(estimates, dtype=np.float64)
+    wts = np.asarray(weights, dtype=np.float64)
+    if est.ndim != 3 or est.shape[2] != 2 or wts.shape != est.shape[:2]:
+        raise ValueError(f"estimates must be (T, K, 2) and weights (T, K); got {est.shape}, {wts.shape}")
+    if not _is_real(radius_px) or not radius_px > 0:
+        raise ValueError(f"radius_px must be > 0; got {radius_px!r}")
+    if not _is_int(min_tiles) or min_tiles < 1:
+        raise ValueError(f"min_tiles must be an int >= 1; got {min_tiles!r}")
+    n_t, n_k, _ = est.shape
+    ok = np.isfinite(est).all(axis=2) & np.isfinite(wts) & (wts > 0)
+    w = np.where(ok, wts, 0.0)
+    e = np.where(ok[:, :, None], est, 0.0)
+    r2 = radius_px * radius_px
+    near = np.sum((e[:, :, None, :] - e[:, None, :, :]) ** 2, axis=3) <= r2       # (T, K, K)
+    ti = np.arange(n_t)
+    centres: list[np.ndarray] = []
+    members: list[np.ndarray] = []
+    remaining = ok.copy()
+    active = remaining.sum(axis=1) >= min_tiles
+    # Each pass removes at least one tile from every active frame, so K passes bound it.
+    for _ in range(n_k):
+        if not active.any():
+            break
+        count = np.einsum("tkj,tj->tk", near.astype(np.int32), remaining.astype(np.int32))
+        count[~remaining] = -1
+        seed = np.argmax(count, axis=1)
+        centre = e[ti, seed]
+        mem = np.zeros_like(remaining)
+        for _ in range(3):
+            mem = remaining & (np.sum((e - centre[:, None, :]) ** 2, axis=2) <= r2)
+            mw = np.where(mem, w, 0.0)
+            tot = mw.sum(axis=1)
+            new = np.einsum("tk,tkc->tc", mw, e) / np.maximum(tot, np.finfo(np.float64).tiny)[:, None]
+            centre = np.where((tot > 0)[:, None], new, centre)
+        n_mem = mem.sum(axis=1)
+        keep = active & (n_mem >= min_tiles)
+        centres.append(np.where(keep[:, None], centre, np.nan))
+        members.append(mem & keep[:, None])
+        # The seed is always a member of its own first selection; removing at
+        # least it guarantees progress even when the re-selection drifts off it.
+        mem[ti, seed] |= active
+        remaining &= ~(mem & active[:, None])
+        active &= keep & (remaining.sum(axis=1) >= min_tiles)
+    if not centres:
+        return np.full((n_t, 1, 2), np.nan), np.zeros((n_t, 1, n_k), dtype=bool)
+    c = np.stack(centres, axis=1)
+    m = np.stack(members, axis=1)
+    used = np.isfinite(c).all(axis=2).any(axis=0)
+    used[0] = True
+    return c[:, used], m[:, used]
+
+
+def least_travel_path(centres: np.ndarray) -> np.ndarray:
+    """One candidate per frame, chosen so the track's summed squared step over the scene is least.
+
+    The travel of a track is ``sum |p_t - p_s|^2 / (t - s)`` over each pair of
+    consecutive frames ``s < t`` that hold a candidate: the squared step per
+    frame, so a frame without a candidate neither breaks the track nor
+    favours a jump across it. Dynamic programming over the frames finds the
+    track of least travel exactly. The sensor's motion is removed before the
+    frames arrive, so the terrain's track is the one that travels least
+    (brief_0013 section 15.2); a cloud layer's track adds its own travel to
+    the jitter that every layer of a frame shares.
+
+    Why squared steps: a track that keeps to one rigid layer pays the
+    jitter's steps and that layer's own motion; a track that hops to another
+    layer pays the whole distance between the layers at that frame and again
+    to hop back, which a squared cost makes dear.
+
+    Args:
+        centres: ``(T, M, 2)`` candidate shifts, px; NaN in empty slots.
+
+    Returns:
+        int64 ``(T,)``: the chosen slot of each frame, -1 for a frame with no
+        candidate (all -1 when no frame has one).
+    """
+    c = np.asarray(centres, dtype=np.float64)
+    if c.ndim != 3 or c.shape[2] != 2:
+        raise ValueError(f"centres must be (T, M, 2); got {c.shape}")
+    n_t = c.shape[0]
+    valid = np.isfinite(c).all(axis=2)                                         # (T, M)
+    frames = np.nonzero(valid.any(axis=1))[0]
+    choice = np.full(n_t, -1, dtype=np.int64)
+    if frames.size == 0:
+        return choice
+    cost = np.where(valid[frames[0]], 0.0, np.inf)
+    back: dict[int, np.ndarray] = {}
+    for s, t in zip(frames[:-1], frames[1:]):
+        step = np.sum((c[t][:, None, :] - c[s][None, :, :]) ** 2, axis=2) / float(t - s)  # (M_t, M_s)
+        step = np.where(valid[t][:, None] & valid[s][None, :], step, np.inf)
+        total = cost[None, :] + step
+        back[int(t)] = np.argmin(total, axis=1)
+        cost = np.where(valid[t], total[np.arange(total.shape[0]), back[int(t)]], np.inf)
+    j = int(np.argmin(cost))
+    choice[frames[-1]] = j
+    for s, t in zip(frames[-2::-1], frames[:0:-1]):
+        j = int(back[int(t)][j])
+        choice[s] = j
+    return choice
+
+
+def least_travel_consensus(estimates: np.ndarray, weights: np.ndarray, radius_px: float,
+                           min_tiles: int) -> tuple[np.ndarray, np.ndarray]:
+    """Per frame, the cluster of tile estimates that lies on the scene's track of least travel.
+
+    ``frame_modes`` finds each frame's candidate motions and
+    ``least_travel_path`` picks one per frame. A frame with no candidate gets
+    NaN.
+
+    Args:
+        estimates: ``(T, K, 2)`` per-tile shifts, px, all in one frame of
+            reference (absolute, not per-frame increments); NaN where a tile
+            has none.
+        weights: ``(T, K)`` non-negative tile weights.
+        radius_px: Cluster radius, px, > 0.
+        min_tiles: Fewest tiles of a candidate, int >= 1.
+
+    Returns:
+        ``(centre, members)``: float64 ``(T, 2)`` px, NaN for a frame without
+        a candidate, and bool ``(T, K)`` the chosen cluster's tiles.
+    """
+    centres, members = frame_modes(estimates, weights, radius_px, min_tiles)
+    pick = least_travel_path(centres)
+    n_t = centres.shape[0]
+    has = pick >= 0
+    j = np.where(has, pick, 0)
+    centre = np.where(has[:, None], centres[np.arange(n_t), j], np.nan)
+    chosen = members[np.arange(n_t), j] & has[:, None]
+    return centre, chosen
+
+
+def _fill_in_time(d: np.ndarray) -> np.ndarray:
+    """Frames of a ``(T, 2)`` track that are NaN take the value interpolated linearly in time from the others.
+
+    Before the first and after the last defined frame the nearest defined
+    value holds. A track with no defined frame becomes zeros, the shift of
+    the hypothesis that nothing travels.
+    """
+    out = np.array(d, dtype=np.float64)
+    ok = np.isfinite(out).all(axis=1)
+    if not ok.any():
+        return np.zeros_like(out)
+    t = np.arange(out.shape[0])
+    for c in range(2):
+        out[:, c] = np.interp(t, t[ok], out[ok, c])
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Step 1: seed shifts by tile phase correlation
+# ---------------------------------------------------------------------------
+
+def _tile_phase_peaks(tiles: np.ndarray, ref_tile: np.ndarray, taper_fraction: float,
+                      read_noise: float) -> tuple[np.ndarray, np.ndarray]:
+    """Shift of each frame's tile against the reference tile, and how sharp the peak is.
+
+    Coherence-weighted phase correlation as in
+    ``registered_median._weighted_cross_power``: tapered, mean-removed tiles;
+    each frequency's phase weighted by ``(snr / (1 + snr))^2`` with the
+    signal-to-noise ratio measured over the frames. The integer peak is
+    refined by a parabola through it and its neighbours on each axis. The
+    quality is the peak's height over the height a perfect match would give,
+    ``sum(gamma2) / (h w)``, so 1 for identical tiles and about 0 for
+    unrelated ones.
+
+    Args:
+        tiles: ``(T, h, w)`` one tile position in every frame, counts.
+        ref_tile: ``(h, w)`` the same tile of the reference frame, counts.
+        taper_fraction: Tukey parameter.
+        read_noise: Read noise, counts.
+
+    Returns:
+        ``(shift, quality)``: float64 ``(T, 2)`` px and float64 ``(T,)``.
+    """
+    n_t, h, w = tiles.shape
+    win = taper_window(h, w, taper_fraction)
+    wsum = win.sum()
+
+    def spectrum(images: np.ndarray) -> np.ndarray:
+        """DFT of mean-removed, tapered images."""
+        mean = np.tensordot(images, win, axes=([1, 2], [0, 1])) / wsum
+        return sp_fft.fft2((images - mean[:, None, None]) * win, axes=(1, 2))
+
+    spec = spectrum(tiles)
+    ref = spectrum(ref_tile[None])
+    noise_floor = read_noise ** 2 * float(np.sum(win * win))
+    snr = np.maximum(np.mean(np.abs(spec) ** 2, axis=0) / noise_floor - 1.0, 0.0)
+    gamma2 = (snr / (1.0 + snr)) ** 2
+    cross = spec * np.conj(ref)
+    cross *= gamma2[None] / np.maximum(np.abs(cross), np.finfo(np.float64).tiny)
+    corr = sp_fft.ifft2(cross, axes=(1, 2)).real                               # (T, h, w)
+    flat = np.argmax(corr.reshape(n_t, -1), axis=1)
+    py, px = np.unravel_index(flat, (h, w))
+    ti = np.arange(n_t)
+    c0 = corr[ti, py, px]
+
+    def vertex(minus: np.ndarray, plus: np.ndarray) -> np.ndarray:
+        """Parabola vertex offset in [-0.5, 0.5] from three samples around the peak."""
+        den = minus - 2.0 * c0 + plus
+        with np.errstate(divide="ignore", invalid="ignore"):
+            off = np.where(den < 0, 0.5 * (minus - plus) / den, 0.0)
+        return np.clip(off, -0.5, 0.5)
+
+    oy = vertex(corr[ti, (py - 1) % h, px], corr[ti, (py + 1) % h, px])
+    ox = vertex(corr[ti, py, (px - 1) % w], corr[ti, py, (px + 1) % w])
+    sy = np.where(py > h // 2, py - h, py) + oy
+    sx = np.where(px > w // 2, px - w, px) + ox
+    perfect = float(gamma2.sum()) / (h * w)
+    quality = c0 / perfect if perfect > 0 else np.zeros(n_t)
+    return np.stack([sy, sx], axis=1), quality
+
+
+def seed_shifts(volume: np.ndarray, config: TerrainAlignmentConfig,
+                template: np.ndarray | None = None,
+                least_travel: bool = True) -> tuple[np.ndarray, np.ndarray]:
+    """Step 1: each frame's shift as the least-travel consensus of its coarse tiles against an image.
+
+    Against the reference frame, tiles near the reference in time that show
+    a cloud see the same cloud in the reference, and under a bright cloud
+    the terrain shows in no tile. Against a template in which moving cloud
+    is smeared or taken out (the median over time of the frames as they
+    come, or registered by a first seed), the terrain correlates in every
+    frame. Of the motions each frame's tiles show, the one on the scene's
+    track of least travel is kept (``least_travel_consensus``).
+
+    Args:
+        volume: Frames ``(T, H, W)``, counts.
+        config: Alignment config.
+        template: ``(H, W)`` image to measure against, counts, NaN where
+            undefined (filled with the nearest defined value); default None
+            uses the reference frame, whose own shift is then set to
+            exactly 0.
+        least_travel: True (default) keeps each frame's motion on the
+            scene's track of least travel (``least_travel_consensus``);
+            False keeps the cluster of most tile weight
+            (``robust_consensus``), for a template that already holds only
+            the terrain, against which a tile under semi-transparent cloud
+            votes for the terrain it shows through the cloud.
+
+    Returns:
+        ``(shifts, members)``: float64 ``(T, 2)`` px in the template's
+        coordinates (a frame with no candidate motion takes the value
+        interpolated in time from the others) and bool ``(T, K)`` the tiles
+        in each frame's chosen cluster.
+    """
+    v = _as_volume(volume)
+    n_t, h, w = v.shape
+    ref = config.reference_index(n_t)
+    if template is None:
+        target = v[ref]
+    else:
+        target = np.asarray(template, dtype=np.float64)
+        if target.shape != (h, w):
+            raise ValueError(f"template shape {target.shape} differs from the frame's {(h, w)}")
+        undefined = ~np.isfinite(target)
+        if undefined.all():
+            raise ValueError("template is undefined everywhere")
+        if undefined.any():
+            near = ndimage.distance_transform_edt(undefined, return_distances=False, return_indices=True)
+            target = target[near[0], near[1]]
+    tp = config.coarse_tile_px
+    ny, nx, y0, x0 = tile_grid(h, w, tp)
+    est = np.empty((n_t, ny * nx, 2))
+    qual = np.empty((n_t, ny * nx))
+    for k in range(ny * nx):
+        r0 = y0 + (k // nx) * tp
+        c0 = x0 + (k % nx) * tp
+        tiles = v[:, r0:r0 + tp, c0:c0 + tp]
+        est[:, k], qual[:, k] = _tile_phase_peaks(tiles, target[r0:r0 + tp, c0:c0 + tp],
+                                                  config.taper_fraction, config.read_noise_counts)
+    if least_travel:
+        centre, members = least_travel_consensus(est, np.maximum(qual, 0.0), config.coarse_inlier_radius_px,
+                                                 config.coarse_min_mode_tiles)
+    else:
+        centre, members = robust_consensus(est, np.maximum(qual, 0.0), config.coarse_inlier_radius_px)
+    centre = _fill_in_time(centre)
+    if template is None:
+        centre[ref] = 0.0
+    return centre, members
+
+
+# ---------------------------------------------------------------------------
+# Step 2: refinement against a median template
+# ---------------------------------------------------------------------------
+
+def _tile_sums(a: np.ndarray, ny: int, nx: int, y0: int, x0: int, tp: int) -> np.ndarray:
+    """Sum of ``a`` ``(T, H, W)`` over each tile, ``(T, ny * nx)``."""
+    n_t = a.shape[0]
+    cut = a[:, y0:y0 + ny * tp, x0:x0 + nx * tp]
+    return cut.reshape(n_t, ny, tp, nx, tp).sum(axis=(2, 4)).reshape(n_t, ny * nx)
+
+
+def lucas_kanade_tiles(aligned: np.ndarray, valid: np.ndarray, template: np.ndarray,
+                       template_valid: np.ndarray, tile_px: int,
+                       read_noise: float) -> tuple[np.ndarray, np.ndarray]:
+    """Remaining shift of each fine tile of each registered frame against the template.
+
+    With the frame registered by its current shift, ``aligned_t(c) ~= T(c - delta)``
+    for the remaining displacement ``delta``, so to first order
+    ``aligned_t - T = -delta . grad T``. Over a tile the least-squares
+    solution is ``delta = -G^-1 b`` with ``G = sum grad T grad T^T`` and
+    ``b = sum grad T (aligned_t - T)``, over voxels where the frame, the
+    template and its gradient are defined. The tile's weight is
+    ``lambda_min(G) / s^2``, with ``s^2`` the tile's mean squared residual
+    after the correction floored at the read noise variance: the inverse of
+    the estimate's variance along its worst axis.
+
+    Args:
+        aligned: ``(T, H, W)`` registered frames, counts, NaN where not valid.
+        valid: bool ``(T, H, W)``.
+        template: ``(H, W)`` the median template, counts, NaN where undefined.
+        template_valid: bool ``(H, W)``, where the template and its
+            central-difference gradient are defined.
+        tile_px: Tile side, px.
+        read_noise: Read noise, counts.
+
+    Returns:
+        ``(delta, weight)``: float64 ``(T, K, 2)`` px (NaN for a tile with a
+        singular gradient matrix) and float64 ``(T, K)``.
+    """
+    n_t, h, w = aligned.shape
+    ny, nx, y0, x0 = tile_grid(h, w, tile_px)
+    tmpl = np.where(template_valid, template, 0.0)
+    gy, gx = np.gradient(tmpl)
+    m = (valid & template_valid[None]).astype(np.float64)
+    diff = np.where(m > 0, aligned.astype(np.float64) - tmpl[None], 0.0)
+    gyy = _tile_sums(m * (gy * gy)[None], ny, nx, y0, x0, tile_px)
+    gxx = _tile_sums(m * (gx * gx)[None], ny, nx, y0, x0, tile_px)
+    gxy = _tile_sums(m * (gx * gy)[None], ny, nx, y0, x0, tile_px)
+    by = _tile_sums(diff * gy[None], ny, nx, y0, x0, tile_px)
+    bx = _tile_sums(diff * gx[None], ny, nx, y0, x0, tile_px)
+    n = _tile_sums(m, ny, nx, y0, x0, tile_px)
+    ss = _tile_sums(diff * diff, ny, nx, y0, x0, tile_px)
+    det = gyy * gxx - gxy * gxy
+    tiny = np.finfo(np.float64).tiny
+    good = (det > tiny) & (n > 0)
+    inv = 1.0 / np.where(good, det, 1.0)
+    dy = -(gxx * by - gxy * bx) * inv
+    dx = -(-gxy * by + gyy * bx) * inv
+    # Residual power after the correction: |diff + delta . g|^2 summed, by expansion.
+    resid = ss + 2.0 * (dy * by + dx * bx) + dy * dy * gyy + 2.0 * dy * dx * gxy + dx * dx * gxx
+    s2 = np.maximum(resid / np.maximum(n, 1.0), read_noise ** 2)
+    tr = gyy + gxx
+    lam_min = 0.5 * (tr - np.sqrt(np.maximum((gyy - gxx) ** 2 + 4.0 * gxy * gxy, 0.0)))
+    weight = np.where(good, np.maximum(lam_min, 0.0) / s2, 0.0)
+    delta = np.stack([np.where(good, dy, np.nan), np.where(good, dx, np.nan)], axis=2)
+    return delta, weight
+
+
+@dataclass(frozen=True)
+class AlignmentResult:
+    """Output of ``estimate_terrain_shifts``.
+
+    Attributes:
+        shifts: float64 ``(T, 2)`` ``(d_row, d_col)`` px, the frame's
+            displacement relative to the reference frame's coordinates.
+        seed_shifts: float64 ``(T, 2)`` px, step 1's second pass, in the
+            same coordinates as ``shifts``.
+        seed_members: bool ``(T, K1)``, coarse tiles in each frame's cluster
+            in that seed.
+        fine_members: bool ``(T, K2)``, fine tiles in each frame's cluster
+            in the last refinement pass (all False with no pass).
+        updates_px: float64 ``(n_iterations,)``, the largest change of any
+            frame's shift in each refinement pass, px.
+    """
+
+    shifts: np.ndarray
+    seed_shifts: np.ndarray
+    seed_members: np.ndarray
+    fine_members: np.ndarray
+    updates_px: np.ndarray
+
+
+def median_template(aligned: np.ndarray, min_frames: int) -> np.ndarray:
+    """Median over time of registered frames, NaN where fewer than ``min_frames`` saw a pixel.
+
+    Args:
+        aligned: ``(T, H, W)`` counts, NaN where not valid.
+        min_frames: Frames needed, int >= 1.
+
+    Returns:
+        float64 ``(H, W)`` counts.
+    """
+    med, count = _median_ignoring_nan(aligned)
+    med[count < min_frames] = np.nan
+    return med
+
+
+def estimate_terrain_shifts(volume: np.ndarray, config: TerrainAlignmentConfig) -> AlignmentResult:
+    """One sub-pixel shift per frame that follows the terrain under cloud.
+
+    The shifts are measured on ``spike_filtered`` frames. Step 1
+    (``seed_shifts`` by least travel against the median of the frames as
+    they come, then against the median of the frames registered by that first
+    seed), then ``config.n_iterations`` refinement passes (module
+    docstring). Each pass registers the frames at the current shifts, forms
+    the median template, measures every fine tile's remaining shift by
+    ``lucas_kanade_tiles`` and adds the cluster of most tile weight. At the
+    end the shifts are expressed relative to the reference frame, whose
+    shift is 0.
+
+    Args:
+        volume: Frames ``(T, H, W)``, counts, any real dtype.
+        config: Alignment config.
+
+    Returns:
+        The shifts and the diagnostics of ``AlignmentResult``.
+    """
+    v = _as_volume(volume)
+    n_t, h, w = v.shape
+    if config.min_template_frames > n_t:
+        raise ValueError(f"min_template_frames={config.min_template_frames} exceeds the volume's "
+                         f"{n_t} frames")
+    ref = config.reference_index(n_t)
+    v = spike_filtered(v, config.spike_filter_px)
+    coeffs = spline_coefficients(v, config.spline_order)
+    # The template of "nothing travels": the frames' own median, no shift.
+    first, _ = seed_shifts(v, config, median_template(v, config.min_template_frames))
+    aligned, _ = line_up(v, first, config.spline_order, config.edge_margin_px, coeffs)
+    seed, seed_members = seed_shifts(v, config, median_template(aligned, config.min_template_frames))
+    del aligned
+    d = seed.copy()
+    ny, nx, _, _ = tile_grid(h, w, config.fine_tile_px)
+    fine_members = np.zeros((n_t, ny * nx), dtype=bool)
+    updates = np.zeros(config.n_iterations)
+    for it in range(config.n_iterations):
+        aligned, valid = line_up(v, d, config.spline_order, config.edge_margin_px, coeffs)
+        tmpl = median_template(aligned, config.min_template_frames)
+        defined = np.isfinite(tmpl)
+        # The central difference at a pixel reads its four edge neighbours.
+        grad_ok = ndimage.binary_erosion(defined, structure=np.array([[0, 1, 0], [1, 1, 1], [0, 1, 0]],
+                                                                    dtype=bool), border_value=0)
+        delta, weight = lucas_kanade_tiles(aligned, valid, tmpl, grad_ok, config.fine_tile_px,
+                                           config.read_noise_counts)
+        del aligned, valid
+        step, fine_members = robust_consensus(delta, weight, config.fine_inlier_radius_px)
+        step = np.nan_to_num(step, nan=0.0)
+        d = d + step
+        updates[it] = float(np.max(np.abs(step)))
+    origin = d[ref].copy()
+    return AlignmentResult(shifts=d - origin, seed_shifts=seed - origin, seed_members=seed_members,
+                           fine_members=fine_members, updates_px=updates)

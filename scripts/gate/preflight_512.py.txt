@@ -1,27 +1,27 @@
-"""Day-0 preflight for the 512 gate-precision ladder (§5 of the spec).
+"""Day-0 preflight for the 512 precision ladder of the Stage 1 region-proposal model (§5 of the spec).
 
-Runs the three cheap, load-bearing checks for ONE arm config and writes a
+Runs the three cheap, load-bearing checks for ONE run's config and writes a
 JSON summary, then prints a PASS/HALT verdict against the §5.3 wall envelope
-and the §5.1 overfit-soundness bar. Intended to be run once per arm on its
+and the §5.1 overfit-soundness bar. Intended to be run once for each run on its
 assigned training node (CUDA + the Mamba kernel are required).
 
 Checks (§5):
-  5.1 Single-scene overfit soundness gate -- build the exact arm model +
+  5.1 Single-scene overfit soundness gate -- build the run's exact model +
       criterion (same code path the trainer uses, including the cell_focal
       bias-init for L3), pick the most target-rich PRESENT scene, and overfit
       it for <= --overfit_steps steps. Pass iff 8x8 per-cell recall reaches
       >= --overfit_recall_bar (default 0.99). This is the autonomous
       correctness check: buggy step-0 code fails to overfit and halts before
       any multi-day run.
-  5.2 Per-arm VRAM -- reset_peak_memory_stats -> max_memory_allocated around a
+  5.2 Per-run VRAM -- reset_peak_memory_stats -> max_memory_allocated around a
       real full-512 forward+backward.
   5.3 Per-batch wall + 50-epoch projection -- time --timed_batches real train
       batches (after --warmup_batches), project 50 epochs at the real train
       batch count. The §5.3 envelope is ~3-4x the stride-2 baseline
-      (~36 h -> up to ~145 h/arm); a projection above ~145 h/arm is a §7.1
+      (~36 h -> up to ~145 h/run); a projection above ~145 h/run is a §7.1
       premise-challenge HALT.
 
-Usage (on the GPU host that will run the arm; dataset resolved under $LSL_DATA_ROOT):
+Usage (on the GPU host that will train the run; dataset resolved under $LSL_DATA_ROOT):
   python scripts/gate/preflight_512.py \
       --config configs/gate/ladder_L3.yaml --out preflight_L3.json
 """
@@ -66,7 +66,7 @@ def cell_grids(voxel_bool: np.ndarray) -> np.ndarray:
 
 @torch.no_grad()
 def measure_cell_recall(model, vol, truth_vox, device):
-    """8x8 cell recall + non-target cells flagged for one scene (k=1)."""
+    """8x8 cell recall + non-target cells predicted positive for one scene (k=1)."""
     x = vol.unsqueeze(0).to(device)
     logits = model(x).float()
     pred_vox = (torch.sigmoid(logits) > THRESHOLD)[0, 0].cpu().numpy()
@@ -80,7 +80,7 @@ def measure_cell_recall(model, vol, truth_vox, device):
 
 
 def build_model_and_criterion(cfg: dict, train_loader, device):
-    """Build the arm's model + criterion exactly as the trainer does."""
+    """Build the run's model + criterion exactly as the trainer does."""
     model = build_segmenter_v0_7(
         arm=int(cfg["arm"]), nfeats=int(cfg.get("nfeats", 32)),
         fusion=cfg.get("fusion", "sum"), stem_stride=int(cfg["stem_stride"]),
@@ -130,7 +130,7 @@ def main() -> int:
     ap.add_argument("--overfit_steps", type=int, default=150)
     ap.add_argument("--overfit_recall_bar", type=float, default=0.99)
     ap.add_argument("--overfit_precision_bar", type=int, default=5,
-                    help="max non-target cells flagged at the high-recall point "
+                    help="max non-target cells predicted positive at the high-recall point "
                          "(guards against the predict-everywhere cold-start that "
                          "trivially satisfies recall alone)")
     ap.add_argument("--warmup_batches", type=int, default=2)

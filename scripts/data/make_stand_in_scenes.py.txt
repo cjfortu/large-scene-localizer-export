@@ -1,0 +1,315 @@
+"""Make the stand-in scene set of brief_0019 section 4.3: a few layered scenes with fast straight targets.
+
+The stand-in stands for a provided scene set on the way from scenes on disk
+to a trained and scored Stage 3 model (``scripts/data/walk_stand_in.py``).
+It differs from the layered v2 sets in the three ways the provided sets are
+known to: its folder holds only the four kinds of file a scene set holds
+(``data_all/``, ``label_msk/``, ``pointing/``, ``scene_meta/``) and no
+``dataset_metadata.json``; every target moves in a straight line at a
+constant speed above the 2.0 px/frame cap of the v2 sets; and some scenes
+follow a target while the rest do not. Without a set like it, nothing shows
+that the front end, the cutters, the trainer and the scorer take scenes that
+are not the v2 sets.
+
+The scenes are the layered generator's (``localizer.synth.layered``), run on
+``configs/data/stand_in_512x512x64.yaml`` or on that config with one variant
+of ``configs/data/stand_in_variants.yaml`` applied (another scene size or
+frame count). The resolved config is written into the run folder and the
+generator is run on it, so the scenes depend on the config and the index
+alone and a rebuild from the same files gives the same bytes. After
+generation every scene's record is read back and the set is refused (exit
+1) unless it holds only the four kinds of file, every target step is faster
+than ``speed_floor_px_per_frame`` and straight, and both modes are present.
+``<run dir>/stand_in_summary.json`` holds what was read.
+
+Usage:
+    python scripts/data/make_stand_in_scenes.py --config configs/data/stand_in_512x512x64.yaml \\
+        --variants configs/data/stand_in_variants.yaml \\
+        --out-dir <scratch>/stand_in_512x512x64 --run-dir <scratch>/make_512x512x64 --workers 8
+    python scripts/data/make_stand_in_scenes.py --config configs/data/stand_in_512x512x64.yaml \\
+        --variants configs/data/stand_in_variants.yaml --variant 384x384x64 \\
+        --out-dir <scratch>/stand_in_384x384x64 --run-dir <scratch>/make_384x384x64 --workers 8
+"""
+
+from __future__ import annotations
+
+import os
+
+for _var in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
+    os.environ.setdefault(_var, "1")
+
+import argparse  # noqa: E402
+import copy  # noqa: E402
+import json  # noqa: E402
+import sys  # noqa: E402
+from pathlib import Path  # noqa: E402
+
+import numpy as np  # noqa: E402
+import yaml  # noqa: E402
+
+from localizer.synth import layered as L  # noqa: E402
+from localizer.synth.layered_config import LayeredConfig, config_from_dict  # noqa: E402
+
+SCENE_FOLDERS: tuple[str, ...] = ("data_all", "label_msk", "pointing", "scene_meta")
+"""The four kinds of file a scene set holds, one folder each; nothing else may sit in the set's folder."""
+
+VARIANT_KEYS: tuple[str, ...] = ("dataset", "image_size", "n_frames", "field_period_px")
+"""The keys a variant of ``stand_in_variants.yaml`` may set, and must set."""
+
+STRAIGHT_TOLERANCE_DEG = 1e-6
+"""Largest heading change between two steps of a straight track, degrees: the
+generator's straight path has one heading, so any change is float rounding."""
+
+
+def load_variants(path: str | Path) -> dict:
+    """Read ``stand_in_variants.yaml``: the speed floor and the variants by name.
+
+    Args:
+        path: The YAML file.
+
+    Returns:
+        ``{"speed_floor_px_per_frame": float, "variants": {name: {key: value}}}``.
+
+    Raises:
+        ValueError: on a missing key, a variant with a key outside or missing
+            from ``VARIANT_KEYS``, or a floor that is not a positive number.
+    """
+    with open(path) as fh:
+        d = yaml.safe_load(fh)
+    if not isinstance(d, dict) or set(d) != {"speed_floor_px_per_frame", "variants"}:
+        raise ValueError(f"{path}: expected exactly the keys speed_floor_px_per_frame and variants; got "
+                         f"{sorted(d) if isinstance(d, dict) else type(d).__name__}")
+    floor = d["speed_floor_px_per_frame"]
+    if isinstance(floor, bool) or not isinstance(floor, (int, float)) or not floor > 0:
+        raise ValueError(f"{path}: speed_floor_px_per_frame must be a number > 0; got {floor!r}")
+    for name, v in d["variants"].items():
+        if not isinstance(v, dict) or set(v) != set(VARIANT_KEYS):
+            raise ValueError(f"{path}: variant {name!r} must set exactly {list(VARIANT_KEYS)}; got "
+                             f"{sorted(v) if isinstance(v, dict) else v!r}")
+    return d
+
+
+def resolve_config_dict(base_path: str | Path, variants_path: str | Path | None = None,
+                        variant: str | None = None) -> dict:
+    """The generator config of the stand-in as a mapping: the base, with one variant applied if named.
+
+    Args:
+        base_path: ``configs/data/stand_in_512x512x64.yaml`` or another
+            layered config.
+        variants_path: ``configs/data/stand_in_variants.yaml``; needed when
+            ``variant`` is given.
+        variant: A name under the file's ``variants``; None for the base.
+
+    Returns:
+        The mapping, validated by ``config_from_dict`` before it is returned.
+
+    Raises:
+        ValueError: on a variant without a variants file, or a name it does
+            not hold; ``ConfigError`` on a config the generator refuses.
+    """
+    with open(base_path) as fh:
+        d = yaml.safe_load(fh)
+    if variant is not None:
+        if variants_path is None:
+            raise ValueError(f"variant {variant!r} needs the variants file")
+        table = load_variants(variants_path)["variants"]
+        if variant not in table:
+            raise ValueError(f"no variant {variant!r} in {variants_path}; it holds {sorted(table)}")
+        v = table[variant]
+        d = copy.deepcopy(d)
+        d["dataset"] = v["dataset"]
+        d["image_size"] = list(v["image_size"])
+        d["n_frames"] = v["n_frames"]
+        d["render"]["field_period_px"] = v["field_period_px"]
+    config_from_dict(d)
+    return d
+
+
+def tracked_draws(cfg: LayeredConfig, indices: list[int]) -> np.ndarray:
+    """Which scenes the generator makes target-following, read from each scene's tracking draw alone.
+
+    The generator draws the mode as the first number of the scene's
+    ``tracking`` stream (``layered.build_scene``), so the modes of a seed
+    can be read before any scene is rendered; the maker's check of the
+    records confirms them after.
+
+    Args:
+        cfg: The generator config.
+        indices: Scene indices.
+
+    Returns:
+        bool ``(len(indices),)``, True where the scene is target-following.
+    """
+    p = cfg.tracking.tracked_probability
+    return np.array([bool(L.scene_streams(cfg.dataset_seed, i)["tracking"].random() < p) for i in indices],
+                    dtype=bool)
+
+
+def scene_set_entries(folder: str | Path) -> dict:
+    """What a scene set's folder holds, against the four kinds of file.
+
+    Args:
+        folder: The scene set folder.
+
+    Returns:
+        ``{"extra": [names at the top level outside SCENE_FOLDERS],
+        "missing": [folders of SCENE_FOLDERS absent], "stems": sorted scene
+        stems vid{idx}_{label} from scene_meta, "incomplete": [stems lacking
+        one of the four files]}``.
+    """
+    folder = Path(folder)
+    top = sorted(p.name for p in folder.iterdir())
+    stems = sorted(p.stem for p in (folder / "scene_meta").glob("vid*.npz")) if (folder / "scene_meta").is_dir() \
+        else []
+    incomplete = [s for s in stems if not all((folder / f).exists() for f in (
+        f"data_all/{s}.npy", f"label_msk/{s}_mask.npy", f"pointing/{s}.npy", f"scene_meta/{s}.npz"))]
+    return {"extra": [n for n in top if n not in SCENE_FOLDERS],
+            "missing": [n for n in SCENE_FOLDERS if n not in top], "stems": stems, "incomplete": incomplete}
+
+
+def track_steps(record: dict) -> tuple[np.ndarray, np.ndarray]:
+    """Each target's ground speed per step and its heading change from its first step.
+
+    Args:
+        record: A scene record (``layered.load_scene_record``) with
+            ``target_pos_terrain`` ``(N, T, 2)`` ground positions, px,
+            ``(row, col)``.
+
+    Returns:
+        ``(speed, turn)``: float64 ``(N, T - 1)`` px/frame, and float64
+        ``(N, T - 1)`` degrees, the absolute heading change of each step
+        from the target's first step, wrapped into ``[0, 180]``.
+    """
+    pos = np.asarray(record["target_pos_terrain"], dtype=np.float64)
+    if pos.ndim != 3 or pos.shape[2] != 2:
+        raise ValueError(f"target_pos_terrain must be (N, T, 2); got {pos.shape}")
+    step = np.diff(pos, axis=1)
+    speed = np.linalg.norm(step, axis=2)
+    heading = np.degrees(np.arctan2(step[..., 0], step[..., 1]))
+    turn = np.abs((heading - heading[:, :1] + 180.0) % 360.0 - 180.0)
+    return speed, turn
+
+
+def summarize_set(folder: str | Path, speed_floor: float) -> dict:
+    """Read every scene record of a stand-in set and check the three ways it must differ from the v2 sets.
+
+    Args:
+        folder: The scene set folder.
+        speed_floor: Every target step must be faster than this, px/frame.
+
+    Returns:
+        ``{"ok": bool, "problems": [str], "entries": scene_set_entries,
+        "scenes": [per scene idx, label, mode, followed_target, n_targets,
+        speed min / max px/frame, largest turn deg, los extent px, T, H, W],
+        "counts": {"scenes", "followed", "not_followed", "present",
+        "absent"}, "speed_px_per_frame": {"min", "max"}}``.
+    """
+    folder = Path(folder)
+    ent = scene_set_entries(folder)
+    problems = [f"extra entry {n!r} in the set's folder" for n in ent["extra"]]
+    problems += [f"missing folder {n!r}" for n in ent["missing"]]
+    problems += [f"scene {s} lacks one of its four files" for s in ent["incomplete"]]
+    scenes, lo, hi = [], np.inf, -np.inf
+    for stem in ent["stems"]:
+        rec = L.load_scene_record(folder / "scene_meta" / f"{stem}.npz")
+        vol = np.load(folder / "data_all" / f"{stem}.npy", mmap_mode="r")
+        pnt = np.load(folder / "pointing" / f"{stem}.npy")
+        speed, turn = track_steps(rec)
+        row = {"stem": stem, "idx": int(rec["idx"]), "label": int(rec["label"]), "mode": str(rec["mode"]),
+               "followed_target": int(rec["followed_target"]), "n_targets": int(speed.shape[0]),
+               "shape_thw": list(vol.shape),
+               "los_extent_px": [float(x) for x in np.ptp(pnt, axis=0)]}
+        if speed.size:
+            row.update({"speed_min": float(speed.min()), "speed_max": float(speed.max()),
+                        "turn_max_deg": float(turn.max())})
+            lo, hi = min(lo, float(speed.min())), max(hi, float(speed.max()))
+            if speed.min() <= speed_floor:
+                problems.append(f"scene {stem}: a target step of {speed.min():.3f} px/frame is not above "
+                                f"{speed_floor}")
+            if turn.max() > STRAIGHT_TOLERANCE_DEG:
+                problems.append(f"scene {stem}: a target turns by {turn.max():.3g} deg; tracks must be straight")
+        scenes.append(row)
+    n_f = sum(r["mode"] == "tracked" for r in scenes)
+    if not scenes:
+        problems.append("no scene record")
+    elif n_f == 0 or n_f == len(scenes):
+        problems.append(f"{n_f} of {len(scenes)} scenes follow a target; both modes are needed")
+    if not np.isfinite(lo):
+        problems.append("no target in any scene")
+    counts = {"scenes": len(scenes), "followed": n_f, "not_followed": len(scenes) - n_f,
+              "present": sum(r["label"] == 1 for r in scenes), "absent": sum(r["label"] == 0 for r in scenes)}
+    return {"ok": not problems, "problems": problems, "entries": ent, "counts": counts,
+            "speed_px_per_frame": {"min": lo if np.isfinite(lo) else None, "max": hi if np.isfinite(hi) else None},
+            "speed_floor_px_per_frame": speed_floor, "scenes": scenes}
+
+
+def make_scenes(cfg_dict: dict, out_dir: str | Path, run_dir: str | Path, workers: int, speed_floor: float) -> dict:
+    """Generate the stand-in into ``out_dir`` from a resolved config mapping, then read it back and check it.
+
+    The mapping is written to ``<run_dir>/stand_in_config.yaml`` and the
+    generator (``layered.main``) is run on that file, scenes 0 to
+    ``n_scenes - 1``, with its run record and scene log in ``run_dir``.
+
+    Args:
+        cfg_dict: A layered config as a mapping (``resolve_config_dict``).
+        out_dir: The scene set folder; must not exist or be empty.
+        run_dir: Folder for the resolved config, the generator's record and
+            log, and ``stand_in_summary.json``; must not lie inside ``out_dir``.
+        workers: Generator worker processes, at most the CPUs of the
+            affinity mask.
+        speed_floor: As ``summarize_set``.
+
+    Returns:
+        The summary of ``summarize_set``, also written as
+        ``<run_dir>/stand_in_summary.json``.
+
+    Raises:
+        ValueError: when ``out_dir`` holds anything or ``run_dir`` is inside it.
+    """
+    out_dir, run_dir = Path(out_dir).resolve(), Path(run_dir).resolve()
+    if out_dir.exists() and any(out_dir.iterdir()):
+        raise ValueError(f"{out_dir} is not empty; a stand-in is made into an empty folder")
+    if out_dir == run_dir or out_dir in run_dir.parents:
+        raise ValueError(f"run dir {run_dir} lies inside the scene set {out_dir}; it would add files to the set")
+    cfg = config_from_dict(cfg_dict)
+    run_dir.mkdir(parents=True, exist_ok=True)
+    cfg_path = run_dir / "stand_in_config.yaml"
+    cfg_path.write_text(yaml.safe_dump(cfg_dict, sort_keys=False))
+    L.main(["--config", str(cfg_path), "--data-root", str(out_dir.parent), "--name", out_dir.name,
+            "--workers", str(workers), "--run-dir", str(run_dir)])
+    summary = summarize_set(out_dir, speed_floor)
+    summary["dataset"] = cfg.dataset
+    summary["dataset_seed"] = cfg.dataset_seed
+    summary["config"] = str(cfg_path.name)
+    (run_dir / "stand_in_summary.json").write_text(json.dumps(summary, indent=1))
+    return summary
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Make one stand-in set; exit 1 when its check fails."""
+    p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    p.add_argument("--config", required=True, help="Base config, e.g. configs/data/stand_in_512x512x64.yaml.")
+    p.add_argument("--variants", default=None,
+                   help="configs/data/stand_in_variants.yaml: the variants and the speed floor.")
+    p.add_argument("--variant", default=None, help="A variant's name, e.g. 384x384x64; default the base config.")
+    p.add_argument("--speed-floor", type=float, default=None,
+                   help="Target steps must be faster than this, px/frame; default the variants file's, "
+                        "which --variants must then name.")
+    p.add_argument("--out-dir", required=True, type=Path, help="The scene set folder (empty or new).")
+    p.add_argument("--run-dir", required=True, type=Path, help="Folder for the config, logs and summary.")
+    p.add_argument("--workers", type=int, default=1, help="Worker processes; at most the CPUs of the affinity mask.")
+    a = p.parse_args(argv)
+    floor = a.speed_floor
+    if floor is None:
+        if a.variants is None:
+            raise SystemExit("--speed-floor or --variants is needed for the speed floor")
+        floor = float(load_variants(a.variants)["speed_floor_px_per_frame"])
+    d = resolve_config_dict(a.config, a.variants, a.variant)
+    s = make_scenes(d, a.out_dir, a.run_dir, a.workers, floor)
+    print(json.dumps({"ok": s["ok"], "problems": s["problems"], "counts": s["counts"],
+                      "speed_px_per_frame": s["speed_px_per_frame"]}))
+    return 0 if s["ok"] else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

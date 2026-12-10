@@ -1,4 +1,4 @@
-"""Build ``dataset_metadata.json`` for a multi-target swarm dataset.
+"""Build ``dataset_metadata.json`` for a multi-target swarm or a layered-scene dataset.
 
 One builder for every ``grf_cluster`` multi-target swarm dataset (128^2,
 512^2 v2, 1024^2 v2). Geometry (image size, frame count, chip size) and
@@ -13,12 +13,28 @@ Checks performed before writing:
   grf_absent_modulo - 1 -> absent``),
 * shape / dtype / size spot-checks on randomly chosen scenes,
 * optional spot-hash checks (``--spot_hash relpath=sha256prefix``),
-* realized target-count (N), non-empty-chip count (k) and chip-mask
-  contiguity statistics on a sample of present scenes,
+* realized target-count (N), non-empty sampler-grid-cell count (k) and
+  grid-cell-mask contiguity statistics on a sample of present scenes,
 * optional distribution envelope assertions (``--envelope``) for datasets
   whose spec defines one.
 
-Seeds: the generator seeds each worker batch with
+With ``--layered`` it builds the record of a layered-scene dataset
+(``localizer.synth.layered``, spec_0002 and spec_0003) instead: the same
+completeness, parity, shape and spot-hash checks over the four files of each
+scene (volume, mask, record, pointing path), every file's size, the counts by
+label, by cloud-layer count, and by pointing mode, label and layer count
+read from the scene records (spec_0003 D7), the number of scenes that used
+the follow fallback, the full sha256 list of the set checked against the
+files on disk and recorded by its own sha256, and the per-scene seed rule.
+
+With ``--layered_chips`` it builds the record of a chip set cut by
+``localizer.synth.layered_chips`` (spec_0003 D8): the four files of each
+chip, the label of each chip taken from its source scene, the sha256 list,
+the counts by label, mode and layer count and by the cell rule's branch, the
+share of present chips of target-following scenes that hold the followed
+target, and the distribution of ground-truth voxels per present chip.
+
+Seeds (swarm): the generator seeds each worker batch with
 ``np.random.default_rng(start_idx)`` of that batch, so the seed list is
 ``range(0, total_scenes, batch_size)`` and is recorded in the output.
 
@@ -30,6 +46,20 @@ Usage::
         --dataset_name multi_target_swarm_512x512x64 --dataset_version v2 \\
         --config_commit 60cc2bd --generator_commit 60cc2bd \\
         --spot_hash data_all/vid0_1.npy=df49f98a56ff4b73
+
+    python scripts/data/build_metadata.py --layered \\
+        --config configs/data/layered_512_v2.yaml \\
+        --data_root <data root>/layered_v2_512x512x64 --dataset_name layered_v2_512x512x64 \\
+        --config_commit <commit> --generator_commit <commit> \\
+        --sha256_list <run>/SHA256SUMS_layered_v2_512x512x64 \\
+        --spot_hash data_all/vid0_1.npy=<sha256 prefix>
+
+    python scripts/data/build_metadata.py --layered_chips \\
+        --config configs/data/layered_128_v2.yaml \\
+        --data_root <data root>/layered_v2_128x128x64 --source_root <data root>/layered_v2_512x512x64 \\
+        --dataset_name layered_v2_128x128x64 --config_commit <commit> --generator_commit <commit> \\
+        --sha256_list <run>/SHA256SUMS_layered_v2_128x128x64 \\
+        --spot_hash data_all/vid0_1.npy=<sha256 prefix>
 """
 
 from __future__ import annotations
@@ -96,16 +126,16 @@ def _realized_n_targets(mask: np.ndarray) -> int:
 
 
 def _realized_k_and_contiguity(mask: np.ndarray, chip_size: int) -> tuple[int, int]:
-    """Return non-empty-chip count and chip-mask component count on frame 0.
+    """Return non-empty sampler-grid-cell count and grid-cell-mask component count on frame 0.
 
     Args:
         mask: Label mask, shape ``(T, H, W)``, uint8.
-        chip_size: Chip edge length in pixels.
+        chip_size: Sampler grid cell edge length in pixels.
 
     Returns:
-        ``(k_realized, n_chip_components)``: the number of chips holding at
-        least one mask pixel on frame 0, and the 4-connected component
-        count of the boolean chip mask.
+        ``(k_realized, n_chip_components)``: the number of sampler grid cells
+        holding at least one mask pixel on frame 0, and the 4-connected
+        component count of the boolean grid-cell mask.
     """
     from scipy.ndimage import label as ndi_label
 
@@ -136,6 +166,305 @@ def _summary(arr: np.ndarray, method_note: str) -> dict[str, Any]:
             "method_note": method_note}
 
 
+def _read_sha256_list(path: Path) -> dict[str, str]:
+    """A ``sha256sum`` list as relative path -> hex digest.
+
+    Args:
+        path: Lines of ``<64 hex>  <relative path>``, as ``sha256sum`` writes them.
+
+    Returns:
+        The mapping; a duplicated path or a malformed line raises.
+    """
+    out: dict[str, str] = {}
+    for n, line in enumerate(path.read_text().splitlines(), 1):
+        digest, sep, rel = line.partition("  ")
+        if not sep or len(digest) != 64:
+            raise ValueError(f"{path}:{n}: not a sha256sum line: {line!r}")
+        rel = rel[2:] if rel.startswith("./") else rel
+        if rel in out:
+            raise ValueError(f"{path}:{n}: {rel} listed twice")
+        out[rel] = digest
+    return out
+
+
+#: The four files of a layered scene or chip, folder -> file name pattern
+#: (spec_0002 D1 and spec_0003 D7, D8).
+LAYERED_FOLDERS = {"data_all": "vid{i}_{lab}.npy", "label_msk": "vid{i}_{lab}_mask.npy",
+                   "scene_meta": "vid{i}_{lab}.npz", "pointing": "vid{i}_{lab}.npy"}
+
+
+def _check_layered_files(root: Path, labels: list[int], sha256_list: Path,
+                         spot_hash: list[str]) -> dict[str, Any]:
+    """Check a layered scene or chip folder's files against its index range and its sha256 list.
+
+    A set whose files are incomplete, carry a wrong label, differ in size
+    where the layout fixes one, or are not exactly the files its sha256 list
+    names would be recorded as if it were whole; each check raises instead,
+    naming the offending files.
+
+    Args:
+        root: The set folder.
+        labels: ``labels[i]`` is index ``i``'s label, 1 present and 0 absent.
+        sha256_list: ``sha256sum`` lines with paths relative to ``root``.
+        spot_hash: ``relpath=sha256prefix`` items, each asserted against the
+            file and against the list.
+
+    Returns:
+        ``expected`` (set of relative paths), ``sizes`` (folder -> sorted
+        distinct sizes in bytes), ``total_bytes``, ``sums`` (relative path
+        -> digest) and ``spot_hashes`` (relative path -> full digest).
+    """
+    n = len(labels)
+    on_disk = {str(f.relative_to(root)) for d in LAYERED_FOLDERS for f in (root / d).glob("*") if f.is_file()}
+    expected = {f"{d}/" + pat.format(i=i, lab=labels[i]) for d, pat in LAYERED_FOLDERS.items() for i in range(n)}
+    missing, extra = sorted(expected - on_disk), sorted(on_disk - expected)
+    assert not missing, f"{len(missing)} files missing, first {missing[:3]}"
+    assert not extra, f"{len(extra)} files not of the dataset, first {extra[:3]}"
+    present = sum(labels)
+    print(f"files complete: {n} x {len(LAYERED_FOLDERS)}; parity verified: {present} present + {n - present} absent")
+
+    sizes = {d: sorted({(root / d / pat.format(i=i, lab=labels[i])).stat().st_size for i in range(n)})
+             for d, pat in LAYERED_FOLDERS.items()}
+    # Volumes, masks and pointing paths have fixed shapes and dtypes, so one size each.
+    for d in ("data_all", "label_msk", "pointing"):
+        assert len(sizes[d]) == 1, f"{d} files differ in size: {sizes[d][:5]}"
+    total_bytes = sum((root / rel).stat().st_size for rel in expected)
+
+    sums = _read_sha256_list(sha256_list)
+    assert set(sums) == expected, (f"sha256 list does not match the files: "
+                                   f"{sorted(set(sums) ^ expected)[:3]}")
+    print(f"sha256 list holds exactly the {len(sums)} files")
+
+    spot_hashes = {}
+    for item in spot_hash:
+        rel, want = item.split("=", 1)
+        got = _sha256(root / rel)
+        assert got.startswith(want) and got == sums[rel], f"spot hash mismatch {rel}: {got[:16]}"
+        spot_hashes[rel] = got
+    return {"expected": expected, "sizes": sizes, "total_bytes": total_bytes, "sums": sums,
+            "spot_hashes": spot_hashes}
+
+
+def _nested_count(counts: dict[str, Any], keys: list[str]) -> None:
+    """Add one to ``counts[k0][k1]...`` and to each level's ``total``, creating levels as needed.
+
+    Args:
+        counts: The nested mapping, changed in place.
+        keys: The path of keys, outermost first.
+    """
+    level = counts
+    for k in keys[:-1]:
+        level = level.setdefault(k, {})
+        level["total"] = level.get("total", 0) + 1
+    level[keys[-1]] = level.get(keys[-1], 0) + 1
+
+
+def layered_metadata(args: argparse.Namespace) -> dict[str, Any]:
+    """Verify a layered-scene dataset folder and return its ``dataset_metadata.json`` content.
+
+    Checks, each raising with the offending file named: every index of the
+    config has its volume, mask, scene record and pointing path under the
+    file names and label rule of spec_0002 D1 and spec_0003 D7; volumes,
+    masks and pointing paths each have one size; the sha256 list holds
+    exactly the files on disk; the spot hashes match; spot-checked volumes
+    are ``uint16`` and masks ``uint8`` of shape ``(T, H, W)``, and pointing
+    paths ``float64`` ``(T, 2)``. The counts come from each scene record's
+    ``n_layers``, ``mode`` and ``follow_fallback``.
+
+    Args:
+        args: The parsed command line (``--layered`` given).
+
+    Returns:
+        The metadata mapping.
+    """
+    from localizer.synth.layered import scene_label
+    from localizer.synth.layered_config import config_to_dict, load_config
+
+    cfg = load_config(args.config)
+    n, (h, w), n_t = cfg.n_scenes, cfg.image_size, cfg.n_frames
+    root = args.data_root
+    labels = [scene_label(cfg, i) for i in range(n)]
+    files = _check_layered_files(root, labels, args.sha256_list, args.spot_hash)
+    present = sum(labels)
+
+    rng = random.Random(0)
+    for i in sorted(rng.sample(range(n), min(args.spot_check_n, n))):
+        lab = labels[i]
+        vol = np.load(root / "data_all" / f"vid{i}_{lab}.npy", mmap_mode="r")
+        msk = np.load(root / "label_msk" / f"vid{i}_{lab}_mask.npy", mmap_mode="r")
+        pnt = np.load(root / "pointing" / f"vid{i}_{lab}.npy")
+        assert vol.shape == (n_t, h, w) and vol.dtype == np.uint16, f"vid{i}: volume {vol.shape} {vol.dtype}"
+        assert msk.shape == (n_t, h, w) and msk.dtype == np.uint8, f"vid{i}: mask {msk.shape} {msk.dtype}"
+        assert pnt.shape == (n_t, 2) and pnt.dtype == np.float64, f"vid{i}: pointing {pnt.shape} {pnt.dtype}"
+        # A present scene holds at least one ground-truth voxel (spec D7) and an absent one none.
+        assert bool(np.asarray(msk).any()) == bool(lab), f"vid{i}_{lab}: truth present is {bool(msk.any())}"
+
+    by_layers: dict[str, dict[str, int]] = {}
+    by_mode: dict[str, Any] = {}
+    n_fallback = 0
+    for i in range(n):
+        lab = labels[i]
+        with np.load(root / "scene_meta" / f"vid{i}_{lab}.npz") as z:
+            n_l = str(int(z["n_layers"]))
+            mode = str(z["mode"])
+            n_fallback += int(bool(z["follow_fallback"]))
+        row = by_layers.setdefault(n_l, {"present": 0, "absent": 0, "total": 0})
+        row["present" if lab else "absent"] += 1
+        row["total"] += 1
+        _nested_count(by_mode, [mode, "present" if lab else "absent", n_l])
+    print(f"counts by cloud-layer count: {dict(sorted(by_layers.items()))}")
+    print(f"counts by mode: { {m: v['total'] for m, v in sorted(by_mode.items())} }; follow fallback {n_fallback}")
+    sizes, total_bytes, sums, spot_hashes = (files["sizes"], files["total_bytes"], files["sums"],
+                                             files["spot_hashes"])
+    expected = files["expected"]
+
+    return {
+        "dataset_name": args.dataset_name,
+        "dataset_version": args.dataset_version,
+        "spec_doc": args.spec,
+        "spec_commit": args.spec_commit,
+        "yaml_config": str(args.config),
+        "yaml_sha256": _sha256(args.config),
+        "config_commit": args.config_commit,
+        "generator": "localizer.synth.layered (scripts/data/generate_layered.py)",
+        "generator_commit": args.generator_commit,
+        "yaml_config_resolved": config_to_dict(cfg),
+        "total_scenes": n,
+        "present_absent_split": {"present_count": present, "absent_count": n - present,
+                                 "parity_rule": f"idx % {cfg.absent_modulo} == {cfg.absent_modulo - 1} -> absent"},
+        "counts_by_cloud_layers": dict(sorted(by_layers.items())),
+        "counts_by_mode_label_layers": by_mode,
+        "follow_fallback_scenes": n_fallback,
+        "seed_scheme": {"rule": "numpy.random.SeedSequence([dataset_seed, idx]) per scene, spawned into the "
+                                "terrain, cloud, targets, sensor_artifacts and sensor streams (spec_0002 D10) "
+                                "and a sixth, tracking, stream (spec_0003 D2, D4); a scene does not depend on "
+                                "the batch or the worker count",
+                        "dataset_seed": cfg.dataset_seed},
+        "layout": {"volume": "data_all/vid{idx}_{label}.npy, uint16 counts (T, H, W)",
+                   "mask": "label_msk/vid{idx}_{label}_mask.npy, uint8 0/255 (T, H, W)",
+                   "scene_record": "scene_meta/vid{idx}_{label}.npz (localizer.synth.layered docstring)",
+                   "pointing": "pointing/vid{idx}_{label}.npy, float64 (T, 2) px (row, col), the line of "
+                               "sight's displacement since frame 0; zero for a ground-stabilized scene",
+                   "shape": [n_t, h, w]},
+        "file_bytes": {"volume": sizes["data_all"][0], "mask": sizes["label_msk"][0],
+                       "pointing": sizes["pointing"][0],
+                       "scene_record_min_max": [sizes["scene_meta"][0], sizes["scene_meta"][-1]],
+                       "total": total_bytes, "files": len(expected)},
+        "sha256_list": {"file": args.sha256_list.name, "sha256": _sha256(args.sha256_list),
+                        "lines": len(sums)},
+        "spot_hashes_sha256": spot_hashes,
+        "wall_seconds_total": args.wall_seconds,
+        "wall_seconds_note": args.wall_seconds_note,
+        "train_val_split": {"scheme": "none stored (spec D9); make_dataloaders with a seed, as the swarm sets"},
+        "notes": args.notes,
+        "builder": "scripts/data/build_metadata.py --layered",
+        "generated_at": dt.datetime.now(dt.timezone.utc).isoformat(),
+    }
+
+
+#: Ground-truth voxels in a chip below which it holds less than one voxel a frame
+#: on average, over 64 frames (spec_0003 P4.1 step 6).
+CHIP_TRUTH_VOXELS_ONE_A_FRAME = 64
+
+
+def layered_chips_metadata(args: argparse.Namespace) -> dict[str, Any]:
+    """Verify a layered chip set folder and return its ``dataset_metadata.json`` content.
+
+    Each chip ``idx`` is cut from scene ``idx`` of ``--source_root`` (spec_0003
+    D8), so its label is read from the source scene's file name. Checks, each
+    raising with the offending file named: every index of the source has its
+    chip's four files; volumes, masks and pointing paths each have one size;
+    the sha256 list holds exactly the files on disk; the spot hashes match;
+    every chip record names the config's chip seed, the source dataset and
+    its own scene; a present chip holds ground truth and an absent one none.
+
+    Args:
+        args: The parsed command line (``--layered_chips`` given).
+
+    Returns:
+        The metadata mapping.
+    """
+    from localizer.synth.layered_chips import load_chip_config, source_label
+    from localizer.synth.layered_config import config_to_dict
+
+    cfg = load_chip_config(args.config)
+    root, source = args.data_root, args.source_root
+    n = len(list((source / "scene_meta").glob("vid*.npz")))
+    assert n > 0, f"no scene records under {source / 'scene_meta'}"
+    labels = [source_label(source, i) for i in range(n)]
+    files = _check_layered_files(root, labels, args.sha256_list, args.spot_hash)
+    present = sum(labels)
+
+    counts: dict[str, Any] = {}
+    branches: dict[str, int] = {}
+    truth_present: list[int] = []
+    tracked_present = tracked_present_followed = 0
+    for i in range(n):
+        lab = labels[i]
+        with np.load(root / "scene_meta" / f"vid{i}_{lab}.npz") as z:
+            assert int(z["chip_seed"]) == cfg.chip_seed, f"chip {i}: chip_seed {int(z['chip_seed'])}"
+            assert str(z["source_dataset"]) == cfg.source_dataset, f"chip {i}: source {z['source_dataset']}"
+            assert str(z["source_stem"]) == f"vid{i}_{lab}", f"chip {i}: stem {z['source_stem']}"
+            mode, n_l, branch = str(z["mode"]), str(int(z["n_layers"])), str(z["cell_branch"])
+            n_truth, holds = int(z["n_truth_voxels"]), bool(z["holds_followed"])
+        # D8: a present chip holds a ground-truth voxel; an absent chip comes from an absent scene.
+        assert (n_truth > 0) == bool(lab), f"chip {i}: label {lab} with {n_truth} truth voxels"
+        _nested_count(counts, ["present" if lab else "absent", mode, n_l])
+        branches[branch] = branches.get(branch, 0) + 1
+        if lab:
+            truth_present.append(n_truth)
+            if mode == "tracked":
+                tracked_present += 1
+                tracked_present_followed += int(holds)
+    tv = np.asarray(truth_present, dtype=np.int64)
+    print(f"chips by label/mode/layers: {counts}; branches {branches}")
+    sizes = files["sizes"]
+    return {
+        "dataset_name": args.dataset_name,
+        "dataset_version": args.dataset_version,
+        "spec_doc": args.spec,
+        "spec_commit": args.spec_commit,
+        "yaml_config": str(args.config),
+        "yaml_sha256": _sha256(args.config),
+        "config_commit": args.config_commit,
+        "generator": "localizer.synth.layered_chips (scripts/data/cut_layered_chips.py)",
+        "generator_commit": args.generator_commit,
+        "yaml_config_resolved": config_to_dict(cfg),
+        "source_dataset": cfg.source_dataset,
+        "source_folder": str(source),
+        "total_chips": n,
+        "present_absent_split": {"present_count": present, "absent_count": n - present,
+                                 "rule": "a chip's label is its source scene's (spec_0003 D8)"},
+        "counts_by_label_mode_layers": counts,
+        "counts_by_cell_branch": dict(sorted(branches.items())),
+        "tracked_present_chips": tracked_present,
+        "tracked_present_chips_holding_followed": tracked_present_followed,
+        "truth_voxels_per_present_chip": {
+            "min": int(tv.min()), "p10": float(np.percentile(tv, 10)), "median": float(np.median(tv)),
+            "max": int(tv.max()),
+            "under_one_a_frame": int((tv < CHIP_TRUTH_VOXELS_ONE_A_FRAME).sum()),
+            "under_one_a_frame_threshold_voxels": CHIP_TRUTH_VOXELS_ONE_A_FRAME},
+        "seed_scheme": {"rule": "cell drawn from numpy.random.SeedSequence([chip_seed, idx]) (spec_0003 D8)",
+                        "chip_seed": cfg.chip_seed},
+        "layout": {"volume": "data_all/vid{idx}_{label}.npy, uint16 counts (T, 128, 128), a crop of the scene",
+                   "mask": "label_msk/vid{idx}_{label}_mask.npy, uint8 0/255, the same crop of the mask",
+                   "chip_record": "scene_meta/vid{idx}_{label}.npz (localizer.synth.layered_chips.chip_record)",
+                   "pointing": "pointing/vid{idx}_{label}.npy, a copy of the scene's"},
+        "file_bytes": {"volume": sizes["data_all"][0], "mask": sizes["label_msk"][0],
+                       "pointing": sizes["pointing"][0],
+                       "chip_record_min_max": [sizes["scene_meta"][0], sizes["scene_meta"][-1]],
+                       "total": files["total_bytes"], "files": len(files["expected"])},
+        "sha256_list": {"file": args.sha256_list.name, "sha256": _sha256(args.sha256_list),
+                        "lines": len(files["sums"])},
+        "spot_hashes_sha256": files["spot_hashes"],
+        "wall_seconds_total": args.wall_seconds,
+        "wall_seconds_note": args.wall_seconds_note,
+        "notes": args.notes,
+        "builder": "scripts/data/build_metadata.py --layered_chips",
+        "generated_at": dt.datetime.now(dt.timezone.utc).isoformat(),
+    }
+
+
 def main() -> None:
     """Parse arguments, verify the dataset and write ``dataset_metadata.json``."""
     p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
@@ -161,7 +490,29 @@ def main() -> None:
     p.add_argument("--spot_check_n", type=int, default=20)
     p.add_argument("--out", type=Path, default=None,
                    help="output path (default <data_root>/dataset_metadata.json)")
+    p.add_argument("--layered", action="store_true",
+                   help="a layered-scene dataset (localizer.synth.layered, spec_0002)")
+    p.add_argument("--layered_chips", action="store_true",
+                   help="a layered chip set (localizer.synth.layered_chips, spec_0003 D8); --config is the "
+                        "chip config")
+    p.add_argument("--source_root", type=Path, default=None,
+                   help="layered_chips: the scene set folder the chips were cut from")
+    p.add_argument("--sha256_list", type=Path, default=None,
+                   help="layered: the set's sha256sum list, paths relative to --data_root")
     args = p.parse_args()
+
+    if args.layered or args.layered_chips:
+        if args.layered and args.layered_chips:
+            p.error("--layered and --layered_chips exclude each other")
+        if args.sha256_list is None:
+            p.error("--layered and --layered_chips need --sha256_list")
+        if args.layered_chips and args.source_root is None:
+            p.error("--layered_chips needs --source_root")
+        metadata = layered_chips_metadata(args) if args.layered_chips else layered_metadata(args)
+        out = args.out or (args.data_root / "dataset_metadata.json")
+        out.write_text(json.dumps(metadata, indent=2) + "\n")
+        print(f"wrote {out}")
+        return
 
     cfg = yaml.safe_load(args.config.read_text())
     n_frames = int(cfg["n_frames"])

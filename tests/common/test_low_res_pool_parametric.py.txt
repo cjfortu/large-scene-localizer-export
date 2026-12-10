@@ -120,7 +120,7 @@ def test_mask_2x2_target_preserved_under_both_pools(tiny_dataset):
     m_244 = ds_2_4_4[0]["mask"]
     m_122 = ds_1_2_2[0]["mask"]
     # Both pooled masks should have at least one positive cell from the
-    # 2x2 raw target. (Hard binary > 0 in both regimes.)
+    # 2x2 raw target. (Hard (binary) labels > 0 in both regimes.)
     assert (m_244 > 0).sum() >= 1
     assert (m_122 > 0).sum() >= 1
 

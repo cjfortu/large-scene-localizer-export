@@ -1,6 +1,6 @@
-"""Shape, param-count, and gradient sanity tests for v0.5 Arms 2-4.
+"""Shape, param-count, and gradient sanity tests for v0.5 Variants 2-4 (the record's "arms").
 
-Per ``documents/history/specs/stage1_v0_5_design.md`` §9 step 1 (shape on
+Per ``Specs/history/stage1_v0_5_design.md`` §9 step 1 (shape on
 synthetic ``(1, 1, 64, 128, 128)`` input) and step 3 (shape and
 param-count tests for the three non-baseline variants). Pure CPU,
 small-batch where possible.
@@ -26,7 +26,7 @@ NON_BASELINE_VARIANTS = ("wide_t_kernel", "delayed_t_pool", "dilated_t")
 
 @pytest.mark.parametrize("temporal_variant", NON_BASELINE_VARIANTS)
 def test_factory_returns_temporal_variant_class(temporal_variant: str) -> None:
-    """Non-baseline arms instantiate ``TemporalVariantSegmenter3D``."""
+    """Non-baseline variants instantiate ``TemporalVariantSegmenter3D``."""
     m = build_segmenter_v0_5(temporal_variant=temporal_variant, nfeats=32)
     assert type(m) is TemporalVariantSegmenter3D
     assert m.temporal_variant == temporal_variant
@@ -188,7 +188,7 @@ def test_delayed_t_pool_first_pool_is_spatial_only() -> None:
 
 
 def test_non_baseline_bottleneck_is_identity() -> None:
-    """Per §2.5, the bottleneck is held at Variant D (identity) for Arms 2-4."""
+    """Per §2.5, the bottleneck is held at Variant D (identity) for Variants 2-4."""
     for tv in NON_BASELINE_VARIANTS:
         m = build_segmenter_v0_5(temporal_variant=tv, nfeats=32)
         assert isinstance(m.bottleneck, torch.nn.Identity), (
@@ -205,13 +205,13 @@ def test_invalid_temporal_variant_raises() -> None:
 
 
 def test_temporal_variant_segmenter_rejects_baseline() -> None:
-    """``TemporalVariantSegmenter3D`` rejects the baseline arm by design."""
+    """``TemporalVariantSegmenter3D`` rejects the baseline variant by design."""
     with pytest.raises(ValueError, match="baseline"):
         TemporalVariantSegmenter3D(temporal_variant="baseline", nfeats=32)
 
 
 def test_baseline_factory_param_count_matches_v0_variant_d() -> None:
-    """Baseline arm has the same param count as v0 Variant D (~11.4 M)."""
+    """Baseline variant has the same param count as v0 Variant D (~11.4 M)."""
     a = PureConvSegmenter3D(bottleneck_variant="D", nfeats=32)
     b = build_segmenter_v0_5(temporal_variant="baseline", nfeats=32)
     assert sum(p.numel() for p in a.parameters()) \

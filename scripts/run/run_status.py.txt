@@ -1,0 +1,144 @@
+"""One line a run for every run folder under a runs root: host, GPU, state, last epoch, wall.
+
+A run folder is a folder holding ``job_record.json`` or ``job.pid`` (the
+files ``launch_run.py`` writes). The command reads files only, so on a
+shared filesystem it shows the runs of every workstation from any one of
+them. It checks a run's pid only when the run record names this host; a run
+of another host is reported from its files, with ``pid=unchecked``.
+
+Columns:
+
+- ``run``: the folder, relative to the runs root;
+- ``host``, ``gpu``: from the run record (``<index>:<name>`` or ``none``);
+- ``state``: ``running``, ``done``, ``failed``, ``stale-pidfile`` (no exit
+  file and the pid is not a live job on this host), or ``unknown`` (no
+  readable run record);
+- ``pid``: ``alive``, ``dead``, ``foreign`` (the pid is another program now),
+  ``unchecked`` (run of another host), or ``none`` (no pidfile);
+- ``epoch``: the last finished epoch in ``job.log``, by the settings'
+  ``epoch_regex`` (the trainer's ``[epoch N] wall train=`` line), ``-`` when
+  none. The epoch is the trainer's epoch count (one pass over the training
+  set under ``train_order: shuffle``; an interval of 225 optimizer steps under
+  ``permutation_stream``);
+- ``wall``: hours taken (to the end, or to now) against hours stated, and
+  their ratio;
+- ``log_age``: seconds since ``job.log`` was written;
+- ``alerts``: ALERT lines a watcher raised.
+
+Usage:
+    python scripts/run/run_status.py --runs-root <runs_root>
+    python scripts/run/run_status.py              # the runs root from LSL_RUNS_ROOT
+
+Exit codes: 0 listed (even when no run is found); 2 no runs root or bad settings.
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import sys
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import runlib  # noqa: E402  (the path insertion above makes the sibling module importable)
+
+COLUMNS = ("run", "host", "gpu", "state", "pid", "epoch", "wall", "log_age", "alerts")
+
+
+def find_runs(root: Path, max_depth: int) -> list[Path]:
+    """The run folders under ``root``, sorted, searched at most ``max_depth`` levels down.
+
+    A run folder's own subfolders (checkpoints, per-chip output) are not
+    searched, so a status over a large runs root lists folders, not files.
+
+    Args:
+        root: The runs root.
+        max_depth: Folder levels below ``root`` searched; ``root`` itself is level 0.
+
+    Returns:
+        The run folders.
+    """
+    runs = []
+    base = len(root.parts)
+    for d, subdirs, files in os.walk(root):
+        if runlib.RECORD_FILE in files or runlib.PID_FILE in files:
+            runs.append(Path(d))
+            subdirs[:] = []
+        elif len(Path(d).parts) - base >= max_depth:
+            subdirs[:] = []
+        else:
+            subdirs.sort()
+    return sorted(runs)
+
+
+def row(view: runlib.RunView, root: Path) -> tuple[str, ...]:
+    """One run's columns as text (see the module docstring).
+
+    Args:
+        view: The run's state.
+        root: The runs root the run's name is made relative to.
+
+    Returns:
+        The values, in ``COLUMNS`` order.
+    """
+    rel = view.run_dir.relative_to(root).as_posix() or "."
+    if view.elapsed_s is None or view.wall_stated_h is None:
+        wall = "?"
+    else:
+        ratio = view.elapsed_s / 3600.0 / view.wall_stated_h
+        wall = (f"{runlib.fmt_hours(view.elapsed_s)}/{runlib.fmt_hours(view.wall_stated_h * 3600.0)} "
+                f"({ratio:.2f}x)")
+    return (rel, view.host, view.gpu, view.state, view.pid_check, "-" if view.epoch is None else str(view.epoch),
+            wall, "-" if view.log_age_s is None else f"{view.log_age_s:.0f}s", str(view.alerts))
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Find every run folder under the runs root and print one line a run.
+
+    Args:
+        argv: The arguments; ``None`` means ``sys.argv[1:]``.
+
+    Returns:
+        The exit code (module docstring).
+    """
+    p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    p.add_argument("--runs-root", default=os.environ.get("LSL_RUNS_ROOT"),
+                   help="Folder searched for run folders (default $LSL_RUNS_ROOT; required when that is unset).")
+    p.add_argument("--max-depth", type=int, default=None,
+                   help="Folder levels searched (default the settings' status_max_depth).")
+    p.add_argument("--epoch-regex", default=None,
+                   help="Regex whose first group is the trainer's epoch count (one pass over the training "
+                        "set under train_order: shuffle; an interval of 225 optimizer steps under "
+                        "permutation_stream). Default the settings' epoch_regex.")
+    p.add_argument("--settings", default=None, help="Tooling settings YAML (default configs/run/run_tooling.yaml).")
+    a = p.parse_args(list(sys.argv[1:] if argv is None else argv))
+    if not a.runs_root:
+        print("no runs root: pass --runs-root or set LSL_RUNS_ROOT", file=sys.stderr)
+        return 2
+    root = Path(a.runs_root).resolve()
+    if not root.is_dir():
+        print(f"runs root {a.runs_root!r} is not a folder", file=sys.stderr)
+        return 2
+    try:
+        settings = runlib.load_settings(a.settings)
+        if a.epoch_regex is not None:
+            runlib.check_epoch_regex(a.epoch_regex)
+            settings = runlib.Settings(**{**settings.__dict__, "epoch_regex": a.epoch_regex})
+    except (OSError, ValueError) as e:
+        print(f"bad settings: {e}", file=sys.stderr)
+        return 2
+    depth = settings.status_max_depth if a.max_depth is None else a.max_depth
+    now = time.time()
+    rows = [row(runlib.run_state(d, settings, now), root) for d in find_runs(root, depth)]
+    widths = [max([len(c)] + [len(r[i]) for r in rows]) for i, c in enumerate(COLUMNS)]
+    print(f"# {len(rows)} run(s) under {root}, read on {runlib.host_name()} at {runlib.now_iso(now)}")
+    print("  ".join(c.ljust(w) for c, w in zip(COLUMNS, widths)).rstrip())
+    for r in rows:
+        print("  ".join(v.ljust(w) for v, w in zip(r, widths)).rstrip())
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

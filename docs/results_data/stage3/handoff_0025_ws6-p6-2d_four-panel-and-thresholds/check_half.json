@@ -1,0 +1,181 @@
+{
+ "all_pass": true,
+ "runs": {
+  "raw_p": {
+   "c1_pass": true,
+   "c2_pass": true,
+   "c3": {
+    "folders": 25,
+    "own_folder": "ep110",
+    "same_counts_folders": [
+     "ep110"
+    ],
+    "distance_own": 6.625352211389254e-05,
+    "next_nearest_folder": "ep105",
+    "distance_next": 0.0038086040502056744,
+    "ratio_next_over_own": 57.48530687407873,
+    "pass": true,
+    "trainer_epoch": 110,
+    "trainer_counts": {
+     "tp": 914615,
+     "fp": 811330,
+     "fn": 100373
+    },
+    "distance_trainer": 6.625352211389254e-05,
+    "scorer_vs_trainer_distance": 0.0,
+    "pass_counts": {
+     "tp": 914616,
+     "fp": 811211,
+     "fn": 100372
+    },
+    "scorer_counts": {
+     "tp": 914615,
+     "fp": 811330,
+     "fn": 100373
+    }
+   },
+   "pass": true
+  },
+  "a3_p": {
+   "c1_pass": true,
+   "c2_pass": true,
+   "c3": {
+    "folders": 25,
+    "own_folder": "ep070",
+    "same_counts_folders": [
+     "ep070"
+    ],
+    "distance_own": 6.08976310821509e-05,
+    "next_nearest_folder": "ep060",
+    "distance_next": 0.01031235093508488,
+    "ratio_next_over_own": 169.33911470502883,
+    "pass": true,
+    "trainer_epoch": 70,
+    "trainer_counts": {
+     "tp": 808400,
+     "fp": 532182,
+     "fn": 71624
+    },
+    "distance_trainer": 6.08976310821509e-05,
+    "scorer_vs_trainer_distance": 0.0,
+    "pass_counts": {
+     "tp": 808403,
+     "fp": 532262,
+     "fn": 71621
+    },
+    "scorer_counts": {
+     "tp": 808400,
+     "fp": 532182,
+     "fn": 71624
+    }
+   },
+   "pass": true
+  },
+  "raw_t4": {
+   "c1_pass": true,
+   "c2_pass": true,
+   "c3": {
+    "folders": 31,
+    "own_folder": "best_dev_micro_dice",
+    "same_counts_folders": [
+     "best_dev_micro_dice",
+     "ep145"
+    ],
+    "distance_own": 0.00012550823538339846,
+    "next_nearest_folder": "ep135",
+    "distance_next": 0.047427738504917945,
+    "ratio_next_over_own": 377.8854699059168,
+    "pass": true,
+    "trainer_epoch": 145,
+    "trainer_counts": {
+     "tp": 976947,
+     "fp": 3096296,
+     "fn": 38041
+    },
+    "distance_trainer": 0.00012550823538339846,
+    "scorer_vs_trainer_distance": 0.0,
+    "pass_counts": {
+     "tp": 976955,
+     "fp": 3096796,
+     "fn": 38033
+    },
+    "scorer_counts": {
+     "tp": 976947,
+     "fp": 3096296,
+     "fn": 38041
+    }
+   },
+   "pass": true
+  },
+  "a3_t4": {
+   "c1_pass": true,
+   "c2_pass": true,
+   "c3": {
+    "folders": 31,
+    "own_folder": "ep150",
+    "same_counts_folders": [
+     "ep150"
+    ],
+    "distance_own": 0.00018446648550142565,
+    "next_nearest_folder": "ep105",
+    "distance_next": 0.006131487094717561,
+    "ratio_next_over_own": 33.239030266395865,
+    "pass": true,
+    "trainer_epoch": 150,
+    "trainer_counts": {
+     "tp": 846817,
+     "fp": 1765443,
+     "fn": 33207
+    },
+    "distance_trainer": 0.00018446648550142565,
+    "scorer_vs_trainer_distance": 0.0,
+    "pass_counts": {
+     "tp": 846820,
+     "fp": 1765925,
+     "fn": 33204
+    },
+    "scorer_counts": {
+     "tp": 846817,
+     "fp": 1765443,
+     "fn": 33207
+    }
+   },
+   "pass": true
+  },
+  "a1_t4": {
+   "c1_pass": true,
+   "c2_pass": true,
+   "c3": {
+    "folders": 31,
+    "own_folder": "ep100",
+    "same_counts_folders": [
+     "ep100"
+    ],
+    "distance_own": 0.00024013255131937698,
+    "next_nearest_folder": "ep095",
+    "distance_next": 0.0029628726678530516,
+    "ratio_next_over_own": 12.338488270640253,
+    "pass": true,
+    "trainer_epoch": 100,
+    "trainer_counts": {
+     "tp": 939432,
+     "fp": 3354292,
+     "fn": 33053
+    },
+    "distance_trainer": 0.00024013255131937698,
+    "scorer_vs_trainer_distance": 0.0,
+    "pass_counts": {
+     "tp": 939424,
+     "fp": 3355315,
+     "fn": 33061
+    },
+    "scorer_counts": {
+     "tp": 939432,
+     "fp": 3354292,
+     "fn": 33053
+    }
+   },
+   "pass": true
+  }
+ }
+}

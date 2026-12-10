@@ -1,0 +1,38 @@
+# stand_in_train_chips_128 and stand_in_train_residual_chips_128 -- the
+# training chips of a stand-in scene set (configs/data/stand_in_512x512x64.yaml),
+# cut by scripts/data/cut_training_chips.py with the cell rule of
+# configs/data/layered_v2_train_128.yaml: from a present scene every occupied
+# cell and one empty cell, from an absent scene one cell.
+#
+# scripts/data/walk_stand_in.py cuts them with the script's "smoke" command
+# (cut, check and list scenes as one index range named "smoke", chips numbered
+# from 0), which writes chip_index_smoke.csv at each set's root; the training
+# smoke configs (configs/segmenter/stand_in_*.yaml) read that file. The end-to-end
+# run writes a copy of this file into its output folder with two keys set from
+# the scene set it runs over: source_datasets, the dataset name the scenes'
+# records carry, and cells_per_side, the scene's side over chip_px.
+#
+# The split by scene index of the 16 stand-in scenes, half-open [start, stop):
+# validation 0 to 3 (the validation chips are the one-chip-a-scene set of
+# configs/data/stand_in_chips.yaml), training 4 to 11, test 12 to 15.
+# Each holds target-following scenes, scenes that are not, and an absent scene (idx % 4 == 3).
+
+dataset: stand_in_train_chips_128
+residual_dataset: stand_in_train_residual_chips_128
+source_datasets: [stand_in_512x512x64]   # set by the end-to-end run from the scenes' records
+# layered_v2_train_128.yaml's seed, so a stand-in scene's cells are drawn as a v2 scene's are.
+train_chip_seed: 20261201
+cells_per_side: 4      # set by the end-to-end run: the scene's side over chip_px
+chip_px: 128           # as configs/data/stand_in_chips.yaml
+# The two residuals the front end writes and the 5-channel early-fusion input configuration
+# reads.
+residual_arms: [A1, A3]
+# Scenes that give no training chip: validation and test.
+excluded_index_ranges:
+  - [0, 4]       # validation
+  - [12, 16]     # test
+# The training scenes, as the cutter's Block A and Block B; the end-to-end run cuts both at
+# once as the index range "smoke". block_b_size: one index range of Block B.
+block_a: [4, 10]
+block_b: [10, 12]
+block_b_size: 2

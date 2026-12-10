@@ -1,0 +1,126 @@
+"""One frame of a target-following layered scene three ways: raw and the residuals of A1 and A3, all in the sensor's frame.
+
+brief_0014 section 8, P3.3 step 5: for a target-following present scene,
+one frame as it arrives and as A1 and A3 leave it with the pointing path in
+front (``localizer.gate.pointed_front_end``), each panel on its own grey
+scale (stated in the panel title and written beside the figure). Every
+panel is in the sensor's frame, so a target is ringed at the same place in
+all three: the followed target (the target the line of sight follows) in
+one colour, the other targets visible in that frame in another. The method
+variants are run in memory with the committed configs; no residual is
+written to disk. The ground truth is read from the scene record, to ring the
+targets only.
+
+A residual is a front end's output: the input frames minus its prediction of
+the background, in read-noise sigma.
+
+Usage:
+    python scripts/data/figure_pointed_front_ends.py \\
+        --data-dir $LSL_DATA_ROOT/layered_v2_512x512x64 --idx 12 --frame 32 --out <figures>/scene12.png
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from pathlib import Path
+
+for _var in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
+    os.environ.setdefault(_var, "1")
+
+import matplotlib  # noqa: E402
+
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt  # noqa: E402
+import numpy as np  # noqa: E402
+
+from localizer.gate import front_end_arms as fe  # noqa: E402
+from localizer.gate import pointed_front_end as pf  # noqa: E402
+from localizer.gate import registered_median as rgm  # noqa: E402
+from localizer.gate import scene_predictor as sp  # noqa: E402
+from localizer.gate import sensor_artifacts as sa  # noqa: E402
+from localizer.gate import terrain_alignment as ta  # noqa: E402
+from localizer.synth.layered import load_scene_record, pointing_path  # noqa: E402
+
+REPO = Path(__file__).resolve().parents[2]
+ARMS = ("A1", "A3")
+RING_PX = 7.0          # ring radius drawn around a target, px (3.5 PSF FWHM, clear of its light)
+RESIDUAL_SPAN = 5.0    # residual panels run from -5 to +5 read-noise sigma
+RAW_PERCENTILES = (0.5, 99.5)  # raw panel from the frame's 0.5th to 99.5th percentile
+FOLLOWED_COLOUR = "red"
+OTHERS_COLOUR = "orange"
+
+
+def main() -> None:
+    """Run A1 and A3 with the pointing path on one scene and draw one frame three ways."""
+    p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    p.add_argument("--data-dir", required=True)
+    p.add_argument("--idx", type=int, required=True)
+    p.add_argument("--frame", type=int, default=32)
+    p.add_argument("--out", required=True)
+    p.add_argument("--dpi", type=int, default=90)
+    a = p.parse_args()
+    d = Path(a.data_dir)
+    lab = int(next((d / "scene_meta").glob(f"vid{a.idx}_*.npz")).stem.split("_")[1])
+    vol = np.load(d / "data_all" / f"vid{a.idx}_{lab}.npy")
+    pnt = np.load(pointing_path(d, a.idx, lab))
+    rec = load_scene_record(d / "scene_meta" / f"vid{a.idx}_{lab}.npz")
+    cfg = fe.load_config(REPO / "configs/gate/front_end_arms.yaml")
+    g = REPO / "configs/gate"
+    pieces = fe.PieceConfigs(cleaning=sa.load_config(g / "sensor_artifacts.yaml"),
+                             alignment=ta.load_config(g / "terrain_alignment.yaml"),
+                             median=rgm.load_config(g / "registered_median.yaml"),
+                             predictor=sp.load_config(g / "scene_predictor.yaml"))
+    out, state = pf.run_pointed_arms(vol, pnt, tuple(cfg.arm(n) for n in ARMS), pieces)
+    t = a.frame
+    sig = cfg.read_noise_counts
+    tpos = np.asarray(rec["target_pos_image"], dtype=np.float64).reshape(-1, vol.shape[0], 2)[:, t]   # (N, 2)
+    vis = np.zeros(tpos.shape[0], dtype=bool)
+    sel = rec["truth_t"] == t
+    vis[np.unique(rec["truth_target"][sel]).astype(int)] = True
+    followed = int(rec["followed_target"])
+
+    raw = vol[t].astype(np.float64) / sig
+    lo, hi = np.percentile(raw, RAW_PERCENTILES)
+    panels = [("raw frame", raw, (lo, hi))]
+    for n in ARMS:
+        panels.append((f"{n} residual, pointing path in front", out[n].residual[t] / sig,
+                       (-RESIDUAL_SPAN, RESIDUAL_SPAN)))
+    fig, axes = plt.subplots(1, 3, figsize=(15, 5.6))
+    scales = {}
+    for ax, (title, img, (vmin, vmax)) in zip(axes, panels):
+        ax.imshow(np.nan_to_num(img, nan=vmin), cmap="gray", vmin=vmin, vmax=vmax, interpolation="nearest")
+        for k, ((y, x), v) in enumerate(zip(tpos, vis)):
+            if not v:
+                continue
+            ax.add_patch(plt.Circle((x, y), RING_PX, fill=False, lw=1.2,
+                                    color=FOLLOWED_COLOUR if k == followed else OTHERS_COLOUR))
+        ax.set_title(f"{title}\ngrey {vmin:.1f} to {vmax:.1f} sigma", fontsize=10)
+        ax.set_xticks([])
+        ax.set_yticks([])
+        scales[title] = [float(vmin), float(vmax)]
+    travel = float(np.ptp(pnt, axis=0).max())
+    fig.suptitle(f"layered_v2_512x512x64 scene {a.idx}, target-following, {int(rec['n_layers'])} cloud layers, frame {t}; "
+                 f"line of sight travels {travel:.0f} px; {FOLLOWED_COLOUR}: followed target, "
+                 f"{OTHERS_COLOUR}: other visible targets", fontsize=10)
+    fig.tight_layout(rect=(0.0, 0.0, 1.0, 0.93))
+    Path(a.out).parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(a.out, dpi=a.dpi)
+    true = np.asarray(rec["terrain_displacement_px"], dtype=np.float64)
+    ref = pieces.alignment.reference_index(vol.shape[0])
+    e = state.shifts - (true - true[ref])
+    e = e - e.mean(axis=0)
+    meta = {"idx": a.idx, "frame": t, "mode": str(np.asarray(rec["mode"]).item()), "n_layers": int(rec["n_layers"]),
+            "followed_target": followed, "followed_visible_in_frame": bool(followed >= 0 and vis[followed]),
+            "followed_position_in_frame": tpos[followed].tolist() if followed >= 0 else None,
+            "other_targets_visible_in_frame": int(vis.sum() - (1 if followed >= 0 and vis[followed] else 0)),
+            "los_extent_px": travel, "alignment_error_px_mean_removed": float(np.sqrt(np.mean(np.sum(e ** 2, axis=1)))),
+            "grey_scale_sigma": scales, "ring_px": RING_PX,
+            "rings": f"{FOLLOWED_COLOUR}: the followed target; {OTHERS_COLOUR}: other targets visible in this frame"}
+    Path(a.out).with_suffix(".json").write_text(json.dumps(meta, indent=1))
+    print(json.dumps(meta))
+
+
+if __name__ == "__main__":
+    main()

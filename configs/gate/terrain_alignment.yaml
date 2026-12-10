@@ -1,0 +1,88 @@
+# Registering frames to the terrain under cloud: the motion with the least travel
+# (brief_0013 sections 5.2 and 15.2).
+# Code: src/localizer/gate/terrain_alignment.py.
+#
+# Per spec_0002 D14 and brief_0013 section 3 every value is argued from sensor facts
+# (64 frames of 512x512, 16-bit counts, read noise 16 counts, PSF FWHM 2.0 px with pixel
+# integration) or from a general argument. No value was read from the dataset's configs,
+# its spec's values, or a scene record. A value changed after a validation score was
+# read is listed in the phase's handoff with its earlier value.
+
+# White Gaussian read noise, counts (1 sigma). Sensor fact. Sets the noise floor of the
+# coherence weight of the seed's phase correlation and the floor of a fine tile's
+# residual power in its weight.
+read_noise_counts: 16.0
+
+# Reference frame: the middle one (T // 2). Every frame is measured against it (seed) or
+# against a template in its coordinates (refinement), never chained, so errors do not
+# accumulate; the middle frame halves the largest displacement a steady drift reaches.
+reference_frame: middle
+
+# Seed tile, px. 64 px is 32 PSF FWHM: enough texture that the phase correlation's
+# integer peak is unambiguous at the read noise, and small enough that a 512 px frame
+# holds 64 tiles, so a cloud covering a large part of the frame still leaves tiles that
+# show only terrain. Phase correlation reaches +/- 32 px on it.
+coarse_tile_px: 64
+
+# Refinement tile, px. 32 px is 16 PSF FWHM and holds 1024 pixels; a Lucas-Kanade step
+# on a PSF-limited texture several sigma deep is then a few hundredths of a px from the
+# ground truth at the read noise (the gradient sum grows with the pixel count), and 256 tiles
+# resolve cloud edges four times finer than the seed's.
+fine_tile_px: 32
+
+# Tukey taper of the seed tiles: the outer quarter of each edge (8 px of 64) is
+# cosine-tapered, which removes the periodic edge jump that would pull every peak to
+# (0, 0) and keeps most of the tile's pixels at full weight.
+taper_fraction: 0.5
+
+# Seed consensus radius, px. The seed only has to bring each frame within the reach of
+# a linearized step (under about a PSF FWHM, 2 px); a parabola on an integer correlation
+# peak is within a few tenths of a px, so tiles that agree on the terrain fall within
+# 1 px of each other, and a cloud 1 px or more away forms a candidate motion of its own.
+coarse_inlier_radius_px: 1.0
+
+# Refinement consensus radius, px. Ten times the read-noise error of one fine tile (a
+# few hundredths of a px), so every terrain tile is a member, and small enough that a
+# tile following a cloud that has moved a quarter px against the terrain is not.
+fine_inlier_radius_px: 0.25
+
+# Fewest seed tiles that make a candidate motion, tiles (brief_0013 section 15.2). One
+# tile alone can be a false correlation peak, and a tile's false peak lands anywhere in
+# the 64 x 64 correlation surface, so another lands within the 1 px radius of it with
+# probability pi / 4096 = 7.7e-4: three or more that agree by chance are rare. Six
+# tiles of 64 px is 4.7 percent of a 512x512 frame, so a terrain seen through gaps in
+# the cloud is kept as a candidate. Chosen from validation scores (handoff_0007): 3 at
+# first, from the chance argument alone; small clusters of cloud tiles that match the
+# smeared cloud of the zero-shift median at its home position (3 to 6 tiles, against 25
+# to 40 for the terrain on the scene that showed it) were then taken on frames of
+# strong jitter. 6 registered 99 of main scenes 0 to 119 under 0.1 px, against 94 at 3;
+# 8 gave the same as 6.
+coarse_min_mode_tiles: 6
+
+# Refinement passes. Each pass corrects the residual of a linearization that is exact to
+# first order, so the change falls by a large factor per pass once the seed is within a
+# fraction of a px; three passes leave the last change far below the tile noise.
+n_iterations: 3
+
+# A template pixel needs 16 registered frames, a quarter of the 64: the median of n
+# Gaussian samples has a standard error of 1.2533 sigma / sqrt(n), 0.31 sigma at 16.
+min_template_frames: 16
+
+# Cubic B-spline resampling. At FWHM 2 px the PSF times the pixel aperture passes 37
+# percent of the amplitude at 0.25 cycles/px and 1.8 percent at Nyquist, so a frame is
+# close to band-limited and a cubic spline reproduces it to well under the read noise.
+spline_order: 3
+
+# Frame edge margin, px. The cubic prefilter's pole is sqrt(3) - 2 = -0.268, so an error
+# of the mirror extension at a frame edge reaches k pixels inside attenuated by 0.268^k:
+# 0.5 percent at k = 4.
+edge_margin_px: 4
+
+# Per-frame median filter of the frames the shifts are measured on, px (the frames that
+# are registered are not filtered). A pixel sharper than the PSF is not light (brief_0013
+# section 3): a point of light at FWHM 2.0 px puts at least 0.54 of its peak on each edge
+# neighbour, while a hot pixel or a hit is one pixel alone. A 3 x 3 median removes any
+# one-pixel spike whatever its amplitude. Without it a hot pixel, fixed on the sensor,
+# is a pattern with no travel at all, which the least-travel rule would keep, and the
+# shifts would differ between frames as they come and cleaned frames.
+spike_filter_px: 3

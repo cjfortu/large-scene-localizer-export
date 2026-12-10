@@ -1,0 +1,76 @@
+"""The residual writer on a record without generator ground truth (brief_0019 section 4.4).
+
+``write_front_end_residuals.py`` read the record's ``n_layers`` and
+``terrain_displacement_px`` for its log line only, and raised ``KeyError``
+on a record without them, which a provided scene's will be. Now the log
+holds None for each one missing. These tests hold the log line of a full
+record to what the writer logged before the change, on the small
+target-following scene (rate-tracked pointing) of
+``test_write_front_end_residuals`` (values read from that run's
+log), and show that a record without the two fields gives byte-identical
+residual files.
+"""
+
+from __future__ import annotations
+
+import json
+
+import numpy as np
+import pytest
+
+from localizer.synth import layered as L
+from localizer.synth import layered_chips as C
+
+from tests.gate.test_write_front_end_residuals import IDX, SCENE_CFG, _module
+from tests.synth.layered_helpers import tracked_small_config
+
+BEFORE = {"idx": 2, "label": 1, "mode": "tracked", "n_layers": 0,
+          "files": {"data_a1/vid2_1.npy": 2359424, "data_a3/vid2_1.npy": 2359424, "front_end/vid2_1.npz": 7951},
+          "valid_voxels": {"A1": 934488, "A3": 736597},
+          "alignment_error_px": {"raw_rms": 0.013112320641636102, "rms": 0.007343094328854164}}
+"""The writer's log line for scene 2 before the change (``seconds`` and ``peak_rss_mib`` left out)."""
+
+TOL_PX = 1e-6
+"""Tolerance on the logged alignment error, px: float64 rounding of a shift
+measured on another BLAS build stays far under it, and a changed alignment
+would move it by more."""
+
+
+def _write(w, src, out, log):
+    """Run the writer on scene IDX with fixed commits; return its log line."""
+    argv = ["--data-dir", str(src), "--indices", str(IDX), "--residual-out", str(out), "--residual-commit",
+            "abc1234", "--frozen-commit", "9716821", "--workers", "1", "--log", str(log)]
+    assert w.main(argv) == 0
+    return json.loads(log.read_text().splitlines()[0])
+
+
+def test_full_record_logs_as_before_and_truth_free_record_writes_the_same_files(tmp_path):
+    """Full record: the log line as before. Without n_layers and terrain_displacement_px: None in the log, same files."""
+    w = _module("write_front_end_residuals")
+    src = tmp_path / "full"
+    L.generate_scene_files(tracked_small_config(**SCENE_CFG), IDX, src)
+    label = C.source_label(src, IDX)
+    line = _write(w, src, tmp_path / "out_full", tmp_path / "full.jsonl")
+    for k in ("idx", "label", "mode", "n_layers", "files", "valid_voxels"):
+        assert line[k] == BEFORE[k], k
+    for k in ("raw_rms", "rms"):
+        assert line["alignment_error_px"][k] == pytest.approx(BEFORE["alignment_error_px"][k], abs=TOL_PX)
+
+    bare = tmp_path / "bare"
+    for d in ("data_all", "label_msk", "pointing"):
+        (bare / d).mkdir(parents=True)
+        for p in (src / d).iterdir():
+            (bare / d / p.name).write_bytes(p.read_bytes())
+    (bare / "scene_meta").mkdir()
+    rec = L.load_scene_record(src / "scene_meta" / f"vid{IDX}_{label}.npz")
+    rec = {k: v for k, v in rec.items() if k not in ("n_layers", "terrain_displacement_px")}
+    L.save_npz_deterministic(bare / "scene_meta" / f"vid{IDX}_{label}.npz", rec)
+    line_b = _write(w, bare, tmp_path / "out_bare", tmp_path / "bare.jsonl")
+    assert line_b["n_layers"] is None and line_b["alignment_error_px"] is None
+    assert line_b["valid_voxels"] == line["valid_voxels"]
+    files = sorted(p.relative_to(tmp_path / "out_full") for p in (tmp_path / "out_full").rglob("*") if p.is_file())
+    assert len(files) == 3
+    for rel in files:
+        assert (tmp_path / "out_bare" / rel).read_bytes() == (tmp_path / "out_full" / rel).read_bytes(), rel
+    assert np.array_equal(np.load(tmp_path / "out_bare" / "data_a3" / f"vid{IDX}_{label}.npy"),
+                          np.load(tmp_path / "out_full" / "data_a3" / f"vid{IDX}_{label}.npy"))

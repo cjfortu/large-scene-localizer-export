@@ -1,0 +1,210 @@
+"""Target paths over the ground: six kinds, with the speed cap and the track-span rule.
+
+A target in a layered scene moves over the terrain on one of six kinds of
+path (spec_0002 D7): a straight line with changing speed, an arc, a weave,
+a zigzag, a reversal, or a loop. Each is built here as a sequence of ground
+velocities, one per step between consecutive frames, scaled so its mean
+speed is the one drawn for the target. The paths exist because the owner's
+targets turn, curve and reverse (spec R4); the swarm sets' targets move in
+straight lines at constant speed.
+
+A target is told apart from background only by its motion (spec R5), so a
+path is kept only when its track spans at least a set distance in the frame
+of every background layer and in the sensor's (``track_span_px``,
+``spans_in_frames``). The caller draws again while a path fails.
+
+Adapted from the retired ``localizer.synth.paths`` (tag
+``pre-reorg-2026-11``): its straight, arc, zigzag and backtrack paths, which
+were built by scaling a unit path to a swept area, are rebuilt here as
+velocity sequences at a drawn mean speed, and weave and loop are new.
+
+Units: positions in px as ``(row, col)``, velocities in px/frame, times in
+frames. A path over ``T`` frames has ``T - 1`` steps.
+"""
+
+from __future__ import annotations
+
+import math
+
+import numpy as np
+
+from localizer.synth.layered_config import PATH_KINDS, PathShapeConfig
+
+
+def _unit(theta: np.ndarray) -> np.ndarray:
+    """Unit vectors ``(row, col) = (sin theta, cos theta)`` for headings in radians.
+
+    Args:
+        theta: Headings, radians, shape ``(S,)``.
+
+    Returns:
+        float64 ``(S, 2)``.
+    """
+    return np.stack([np.sin(theta), np.cos(theta)], axis=1)
+
+
+def _uniform(rng: np.random.Generator, lo_hi: tuple) -> float:
+    """One draw from U[lo, hi]."""
+    return float(rng.uniform(lo_hi[0], lo_hi[1]))
+
+
+def path_velocities(rng: np.random.Generator, kind: str, mean_speed: float, n_steps: int,
+                    shapes: PathShapeConfig, max_speed: float) -> np.ndarray | None:
+    """Draw one path of a given kind as ground velocities.
+
+    Each kind sets a heading and a speed per step:
+
+    - ``straight``: one heading; speed ``m (1 + a cos(2 pi t / P + phi))``,
+      the swing ``a`` cut to ``max_speed / m - 1`` so the cap can hold.
+    - ``arc``: constant speed; the heading turns at a constant rate through
+      a total of ``arc_turn_deg``, left or right.
+    - ``weave``: constant speed; the heading swings sinusoidally by
+      ``+/- weave_amplitude_deg`` about a fixed course.
+    - ``zigzag``: constant speed; 2 or more straight legs of random lengths,
+      headings alternating ``+/- turn / 2`` about a course, so consecutive
+      legs meet at ``turn`` degrees.
+    - ``reversal``: one axis of motion; the signed speed is
+      ``c tanh((t_r - t) / w)``, so the target slows through zero at
+      ``t_r`` and comes back the way it came.
+    - ``loop``: constant speed; straight, then one full turn of 360 degrees
+      at a constant rate over a set number of steps, then straight on the
+      first heading. The loop's steps are headings spaced evenly round the
+      circle, so their sum is zero and the track closes on itself exactly.
+
+    After the shape, every speed is scaled so the mean speed over the steps
+    equals ``mean_speed`` exactly.
+
+    Args:
+        rng: The scene's target stream.
+        kind: One of ``PATH_KINDS``.
+        mean_speed: Mean speed over the ground, px/frame.
+        n_steps: Steps, ``T - 1``.
+        shapes: The kinds' shape ranges.
+        max_speed: Cap on the instantaneous speed, px/frame.
+
+    Returns:
+        float64 ``(n_steps, 2)`` ground velocities ``(row, col)`` in
+        px/frame, or None when the scaled path breaks the speed cap (the
+        caller draws again and counts it).
+
+    Raises:
+        ValueError: on an unknown kind or too few steps for it.
+    """
+    if kind not in PATH_KINDS:
+        raise ValueError(f"unknown path kind {kind!r}; expected one of {PATH_KINDS}")
+    if n_steps < 2:
+        raise ValueError(f"a path needs at least 2 steps; got {n_steps}")
+    t = np.arange(n_steps, dtype=np.float64)
+    theta0 = float(rng.uniform(0.0, 2.0 * math.pi))
+    sign = 1.0 if rng.random() < 0.5 else -1.0
+
+    if kind == "straight":
+        a = _uniform(rng, shapes.straight_speed_amplitude)
+        a = min(a, max(0.0, max_speed / mean_speed - 1.0)) if mean_speed > 0 else a
+        period = _uniform(rng, shapes.straight_speed_period_frames)
+        phi = float(rng.uniform(0.0, 2.0 * math.pi))
+        speed = 1.0 + a * np.cos(2.0 * math.pi * t / period + phi)
+        vel = speed[:, None] * _unit(np.full(n_steps, theta0))
+    elif kind == "arc":
+        turn = math.radians(_uniform(rng, shapes.arc_turn_deg)) * sign
+        theta = theta0 + turn * (t + 0.5) / n_steps
+        vel = _unit(theta)
+    elif kind == "weave":
+        amp = math.radians(_uniform(rng, shapes.weave_amplitude_deg))
+        period = _uniform(rng, shapes.weave_period_frames)
+        phi = float(rng.uniform(0.0, 2.0 * math.pi))
+        theta = theta0 + amp * np.sin(2.0 * math.pi * t / period + phi)
+        vel = _unit(theta)
+    elif kind == "zigzag":
+        lo, hi = shapes.zigzag_legs
+        n_legs = int(rng.integers(lo, hi + 1))
+        n_legs = min(n_legs, n_steps)
+        turn = math.radians(_uniform(rng, shapes.zigzag_turn_deg))
+        # Leg boundaries: n_legs - 1 distinct cut points among the steps.
+        cuts = np.sort(rng.choice(np.arange(1, n_steps), size=n_legs - 1, replace=False))
+        leg = np.searchsorted(cuts, t, side="right")
+        theta = theta0 + sign * np.where(leg % 2 == 0, 0.5 * turn, -0.5 * turn)
+        vel = _unit(theta)
+    elif kind == "reversal":
+        t_r = _uniform(rng, shapes.reversal_time_fraction) * n_steps
+        width = _uniform(rng, shapes.reversal_width_frames)
+        signed = np.tanh((t_r - (t + 0.5)) / width)
+        vel = signed[:, None] * _unit(np.full(n_steps, theta0))
+    else:  # loop
+        n_lead = int(round(_uniform(rng, shapes.loop_lead_fraction) * n_steps))
+        n_loop = int(round(_uniform(rng, shapes.loop_length_fraction) * n_steps))
+        n_loop = max(2, min(n_loop, n_steps - n_lead))
+        theta = np.full(n_steps, theta0)
+        k = np.arange(n_loop, dtype=np.float64)
+        theta[n_lead:n_lead + n_loop] = theta0 + sign * 2.0 * math.pi * (k + 0.5) / n_loop
+        vel = _unit(theta)
+
+    speeds = np.linalg.norm(vel, axis=1)
+    mean_now = float(speeds.mean())
+    if not mean_now > 0:
+        return None
+    vel = vel * (mean_speed / mean_now)
+    if float(np.linalg.norm(vel, axis=1).max()) > max_speed:
+        return None
+    return vel
+
+
+def positions_from_velocities(start: np.ndarray, vel: np.ndarray) -> np.ndarray:
+    """Positions over the frames from a start and per-step velocities.
+
+    Args:
+        start: ``(row, col)`` at frame 0, px, shape ``(2,)``.
+        vel: Per-step velocities, px/frame, shape ``(T - 1, 2)``.
+
+    Returns:
+        float64 ``(T, 2)`` positions; entry ``t`` is the start plus the sum
+        of the first ``t`` steps.
+    """
+    out = np.empty((vel.shape[0] + 1, 2), dtype=np.float64)
+    out[0] = start
+    out[1:] = start[None, :] + np.cumsum(vel, axis=0)
+    return out
+
+
+def track_span_px(track: np.ndarray) -> float:
+    """Span of a track: the largest distance between any two of its positions.
+
+    Args:
+        track: ``(T, 2)`` positions, px.
+
+    Returns:
+        The span, px.
+    """
+    d = track[:, None, :] - track[None, :, :]
+    return float(np.sqrt((d ** 2).sum(axis=2)).max())
+
+
+def spans_in_frames(ground: np.ndarray, terrain_velocity: np.ndarray, jitter: np.ndarray,
+                    layer_velocities: np.ndarray) -> np.ndarray:
+    """A target's track span in the terrain's frame, each cloud layer's, and the sensor's.
+
+    In the terrain's frame the track is the ground track itself. A cloud
+    layer moving at ``v_l`` sees the target at ``ground(t) + (v_terr - v_l)
+    t``: the jitter is shared by all layers and cancels. The sensor sees the
+    image track ``ground(t) + v_terr t + j(t)``, jitter included.
+
+    Args:
+        ground: ``(T, 2)`` ground track, px.
+        terrain_velocity: ``(2,)`` the terrain's drift across the frame,
+            px/frame.
+        jitter: ``(T, 2)`` pointing jitter per frame, px.
+        layer_velocities: ``(n_layers, 2)`` cloud layer velocities, px/frame;
+            may be empty.
+
+    Returns:
+        float64 ``(n_layers + 2,)``: span in the terrain's frame, then each
+        layer's, then the sensor's, px.
+    """
+    n_t = ground.shape[0]
+    t = np.arange(n_t, dtype=np.float64)[:, None]
+    v_terr = np.asarray(terrain_velocity, dtype=np.float64)[None, :]
+    out = [track_span_px(ground)]
+    for v_l in np.asarray(layer_velocities, dtype=np.float64).reshape(-1, 2):
+        out.append(track_span_px(ground + (v_terr - v_l[None, :]) * t))
+    out.append(track_span_px(ground + v_terr * t + jitter))
+    return np.asarray(out, dtype=np.float64)

@@ -1,0 +1,141 @@
+"""Chip-level region-proposal methods for the Stage 1 region-proposal model -> classifier
+evaluations, and the paired chip table.
+
+The system evaluations (``system_eval``, ``per_target_recall``) cut a scene
+into a grid of chips and send every proposed chip to the classifier. This
+module makes the proposal step selectable, so a non-learned stage can be
+measured through the same classifier and the same tallies as the shipped
+proposal model:
+
+* ``gate``: the evaluation's own Stage 1 path (the default; unchanged).
+* ``registered_residual``: ``localizer.gate.registered_residual``; a chip is
+  proposed if it holds any background-subtracted voxel in any frame, the same any-voxel
+  rule the Stage 1 path applies to binarised logits. No proposal model is built.
+
+It also holds ``paired_chip_table``, which compares the per-chip records of
+two ``system_eval`` runs on the same scenes.
+"""
+
+from __future__ import annotations
+
+from typing import Callable
+
+import numpy as np
+import torch
+
+from localizer.gate.registered_residual import (
+    RegisteredResidualConfig,
+    chip_flags,
+    registered_residual,
+)
+
+PROPOSER_CHOICES = ("gate", "registered_residual")
+DEFAULT_PROPOSER = "gate"
+
+# A region-proposal method maps one scene tensor (1, T, H, W), float in {0, 1}, to an
+# (n_chip, n_chip) bool array of proposed chips.
+ChipProposer = Callable[[torch.Tensor], np.ndarray]
+
+
+def registered_residual_chip_flags(vol_t: torch.Tensor, config: RegisteredResidualConfig,
+                                   chip_px: int) -> np.ndarray:
+    """Chip proposals of the registered-residual stage for one scene.
+
+    Args:
+        vol_t: Scene tensor ``(1, T, H, W)``, values in ``{0, 1}`` (the
+            ``MoverDataset`` volume), on any device.
+        config: Method config.
+        chip_px: Chip side in pixels.
+
+    Returns:
+        ``(H // chip_px, W // chip_px)`` bool.
+    """
+    vol = vol_t.detach().cpu().numpy()
+    if vol.ndim != 4 or vol.shape[0] != 1:
+        raise ValueError(f"expected a scene tensor (1, T, H, W); got shape {tuple(vol.shape)}")
+    return chip_flags(registered_residual(vol[0], config).residual, chip_px)
+
+
+def make_chip_proposer(name: str, *, n_chip: int, chip_px: int,
+                       gate_flags: ChipProposer | None = None,
+                       rr_config: RegisteredResidualConfig | None = None) -> ChipProposer:
+    """Return the chip-level region-proposal method an evaluation runs.
+
+    Args:
+        name: One of ``PROPOSER_CHOICES``.
+        n_chip: Chips per side the evaluation expects (4 for 512 x 512).
+        chip_px: Chip side in pixels (128).
+        gate_flags: The evaluation's Stage 1 path, required for ``gate``.
+        rr_config: Method config, required for ``registered_residual``.
+
+    Returns:
+        A callable ``vol_t -> (n_chip, n_chip) bool``.
+    """
+    if name == "gate":
+        if gate_flags is None:
+            raise ValueError("region-proposal method 'gate' needs the evaluation's gate_flags callable")
+        return gate_flags
+    if name == "registered_residual":
+        if rr_config is None:
+            raise ValueError("region-proposal method 'registered_residual' needs rr_config (give --rr-config)")
+
+        def propose(vol_t: torch.Tensor) -> np.ndarray:
+            """Registered-residual chip proposals, checked against the evaluation's grid."""
+            flags = registered_residual_chip_flags(vol_t, rr_config, chip_px)
+            if flags.shape != (n_chip, n_chip):
+                raise ValueError(
+                    f"registered-residual chip grid {flags.shape} != the evaluation's "
+                    f"({n_chip}, {n_chip}); scene shape {tuple(vol_t.shape)}")
+            return flags
+
+        return propose
+    raise ValueError(f"unknown proposer {name!r}; expected one of {PROPOSER_CHOICES}")
+
+
+def paired_chip_table(records_a: list[dict], records_b: list[dict]) -> dict:
+    """Compare two region-proposal methods chip by chip over the same scenes.
+
+    Each record is one scene of a ``system_eval --chips-out`` file:
+    ``file_name``, and ``flags``, ``occ``, ``s2pos`` as ``(n_chip, n_chip)``
+    nested 0/1 lists (proposed, target-occupied, classifier-positive; the
+    classifier verdict is only defined where the chip was proposed).
+
+    Args:
+        records_a: Records of region-proposal method A (for example the proposal model A).
+        records_b: Records of region-proposal method B, the same scenes in any order.
+
+    Returns:
+        Dict with ``n_scenes``, and for ``target_chips`` and
+        ``nontarget_chips`` the counts ``both``, ``a_only``, ``b_only``,
+        ``neither``; plus ``both_proposed_verdict_differs`` (chips both
+        propose on which the classifier verdicts disagree) and
+        ``both_proposed_total``.
+    """
+    by_name = {r["file_name"]: r for r in records_b}
+    if len(by_name) != len(records_b) or len(records_a) != len(records_b) \
+            or set(by_name) != {r["file_name"] for r in records_a}:
+        raise ValueError("the two chip-record sets must cover the same scenes exactly once each")
+    out = {key: dict(both=0, a_only=0, b_only=0, neither=0)
+           for key in ("target_chips", "nontarget_chips")}
+    differs = both_total = 0
+    for ra in records_a:
+        rb = by_name[ra["file_name"]]
+        occ_a = np.asarray(ra["occ"], dtype=bool)
+        if not np.array_equal(occ_a, np.asarray(rb["occ"], dtype=bool)):
+            raise ValueError(f"target occupancy differs between runs for {ra['file_name']}")
+        fa = np.asarray(ra["flags"], dtype=bool)
+        fb = np.asarray(rb["flags"], dtype=bool)
+        for key, sel in (("target_chips", occ_a), ("nontarget_chips", ~occ_a)):
+            out[key]["both"] += int((fa & fb & sel).sum())
+            out[key]["a_only"] += int((fa & ~fb & sel).sum())
+            out[key]["b_only"] += int((~fa & fb & sel).sum())
+            out[key]["neither"] += int((~fa & ~fb & sel).sum())
+        both = fa & fb
+        both_total += int(both.sum())
+        sa = np.asarray(ra["s2pos"], dtype=bool)
+        sb = np.asarray(rb["s2pos"], dtype=bool)
+        differs += int((both & (sa != sb)).sum())
+    out["n_scenes"] = len(records_a)
+    out["both_proposed_total"] = both_total
+    out["both_proposed_verdict_differs"] = differs
+    return out

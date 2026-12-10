@@ -1,0 +1,636 @@
+"""Tests for the hot-pixel and cosmic-ray hit cleaner (localizer.gate.sensor_artifacts).
+
+Scenes are small and built here from sensor facts only: white read noise, a
+flat level, single-pixel spikes, points through the pixel-integrated PSF, and
+a light texture made of independent point sources through the same PSF. Each
+numerical assertion states its tolerance and where it comes from; assertions
+on booleans and integer counts are exact unless a rate bound is stated.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import math
+from pathlib import Path
+
+import numpy as np
+import pytest
+from scipy import ndimage, special, stats
+
+from localizer.gate.sensor_artifacts import (
+    FWHM_TO_SIGMA,
+    CleaningResult,
+    SensorArtifactConfig,
+    clean,
+    load_config,
+    neighbour_count_map,
+    psf_edge_ratio_grid,
+    psf_edge_ratio_min,
+    replace_pixels,
+    ring_count_map,
+    ring_offsets,
+    shape_noise_map,
+    spike_flags,
+    spike_statistics,
+)
+
+_REPO = Path(__file__).resolve().parents[2]
+_CONFIG_YAML = _REPO / "configs" / "gate" / "sensor_artifacts.yaml"
+CFG = load_config(_CONFIG_YAML)
+SIGMA = CFG.read_noise_counts
+LEVEL = 1000.0            # flat background, counts; any level works (the test is offset-free)
+RHO_MIN = psf_edge_ratio_min(CFG.psf_fwhm_px)
+C = CFG.ratio_fraction * RHO_MIN
+
+
+def _cfg(**over: object) -> dict:
+    """The shipped config as a mapping, with some fields replaced."""
+    base = {f.name: getattr(CFG, f.name) for f in dataclasses.fields(CFG)}
+    base.update(over)
+    return base
+
+
+def _g1(n: int, centre: float) -> np.ndarray:
+    """Fraction of a 1D Gaussian of the shipped PSF in each of pixels 0..n-1.
+
+    Pixel ``i`` covers ``[i - 0.5, i + 0.5]``; the Gaussian is centred at
+    ``centre`` (pixels). Erf integration, not a sampled Gaussian.
+    """
+    scale = CFG.psf_fwhm_px * FWHM_TO_SIGMA * math.sqrt(2.0)
+    r = np.arange(n, dtype=np.float64) - centre
+    return 0.5 * (special.erf((r + 0.5) / scale) - special.erf((r - 0.5) / scale))
+
+
+def _point(h: int, w: int, yc: float, xc: float, peak: float) -> np.ndarray:
+    """Footprint ``(H, W)`` of a point at ``(yc, xc)``, brightest pixel scaled to ``peak``."""
+    f = np.outer(_g1(h, yc), _g1(w, xc))
+    return f * (peak / f.max())
+
+
+def _texture(rng: np.random.Generator, shape: tuple[int, int], std_counts: float) -> np.ndarray:
+    """A light texture ``(H, W)``: independent point sources at pixel centres through the PSF.
+
+    Each pixel holds a source of exponential flux (non-negative), and the
+    field is convolved with the pixel-integrated PSF (periodic wrap), so the
+    texture is light and as sharp as light can be. Scaled to the given
+    standard deviation in counts; its minimum is near 0, so it sits on top
+    of the flat background.
+    """
+    half = 4
+    k = np.outer(_g1(2 * half + 1, half), _g1(2 * half + 1, half))
+    tex = ndimage.convolve(rng.exponential(1.0, size=shape), k / k.sum(), mode="wrap")
+    tex = tex - tex.min()
+    return tex * (std_counts / tex.std())
+
+
+# ---------------------------------------------------------------------------
+# Config
+# ---------------------------------------------------------------------------
+
+def test_shipped_config_values() -> None:
+    """The YAML holds the values the docs argue for."""
+    assert CFG == SensorArtifactConfig(
+        psf_fwhm_px=2.0, read_noise_counts=16.0, ring_inner_radius_px=2.0,
+        ring_outer_radius_px=3.0, excess_z=5.0, shape_z=5.0, ratio_fraction=0.5,
+        hot_frame_fraction=0.5, spread_cell_px=64, spread_step_px=4)
+
+
+@pytest.mark.parametrize("over, match", [
+    ({"psf_fwhm_px": 0.0}, "psf_fwhm_px"),
+    ({"read_noise_counts": -1.0}, "read_noise_counts"),
+    ({"read_noise_counts": True}, "read_noise_counts"),
+    ({"excess_z": float("nan")}, "excess_z"),
+    ({"ring_inner_radius_px": 1.0}, "ring_inner_radius_px must be > 1"),
+    ({"ring_outer_radius_px": 2.0}, "ring_outer_radius_px must be > ring_inner"),
+    ({"ring_inner_radius_px": 2.1, "ring_outer_radius_px": 2.2}, "holds no pixel centre"),
+    ({"ratio_fraction": 1.0}, "ratio_fraction"),
+    ({"hot_frame_fraction": 1.5}, "hot_frame_fraction"),
+])
+def test_config_rejects_bad_values(over: dict, match: str) -> None:
+    """A bad value raises at construction and names the field."""
+    with pytest.raises(ValueError, match=match):
+        SensorArtifactConfig.from_mapping(_cfg(**over))
+
+
+def test_config_rejects_missing_and_unknown_keys() -> None:
+    """A missing or unknown key raises and names it."""
+    m = _cfg()
+    del m["shape_z"]
+    with pytest.raises(ValueError, match="shape_z"):
+        SensorArtifactConfig.from_mapping(m)
+    with pytest.raises(ValueError, match="extra"):
+        SensorArtifactConfig.from_mapping(_cfg(extra=1))
+
+
+# ---------------------------------------------------------------------------
+# The PSF guarantee
+# ---------------------------------------------------------------------------
+
+def test_rho_min_value_and_location() -> None:
+    """rho_min is about 0.54 at FWHM 2.0 px and sits at zero offset.
+
+    At zero offset the ratio is ``g(1) / g(0)`` for the 1D pixel-integrated
+    profile ``g``, a closed form in erf; the grid value must match it to
+    1e-12 (float64 rounding of a few erf calls). The brief quotes "about
+    0.54", a two-digit figure, so the check against 0.54 allows 0.005. The
+    argmin must be the grid point nearest zero (within one grid step,
+    1/40 px at n_grid = 41).
+    """
+    scale = 2.0 * FWHM_TO_SIGMA * math.sqrt(2.0)
+    e05, e15 = special.erf(0.5 / scale), special.erf(1.5 / scale)
+    closed = (e15 - e05) / (2.0 * e05)
+    assert RHO_MIN == pytest.approx(closed, abs=1e-12)
+    assert RHO_MIN == pytest.approx(0.54, abs=0.005)
+    offsets, ratio = psf_edge_ratio_grid(2.0, 41)
+    iy, ix = np.unravel_index(np.argmin(ratio), ratio.shape)
+    step = offsets[1] - offsets[0]
+    assert abs(offsets[iy]) <= step and abs(offsets[ix]) <= step
+    # A finer grid finds the same minimum: it is at zero offset, on both grids.
+    assert psf_edge_ratio_min(2.0, 81) == pytest.approx(RHO_MIN, abs=1e-12)
+
+
+def test_rho_grid_matches_direct_2d_footprint() -> None:
+    """The separable shortcut equals a direct 2D footprint with argmax centre.
+
+    At a few offsets the footprint is built as a full 2D array, the brightest
+    pixel found by argmax, and the four edge neighbours averaged. Agreement
+    to 1e-12 (float64 rounding).
+    """
+    offsets, ratio = psf_edge_ratio_grid(2.0, 11)
+    for iy in (0, 3, 5, 9):
+        for ix in (1, 5, 10):
+            f = np.outer(_g1(9, 4 + offsets[iy]), _g1(9, 4 + offsets[ix]))
+            cy, cx = np.unravel_index(np.argmax(f), f.shape)
+            nbar = 0.25 * (f[cy - 1, cx] + f[cy + 1, cx] + f[cy, cx - 1] + f[cy, cx + 1])
+            assert ratio[iy, ix] == pytest.approx(nbar / f[cy, cx], abs=1e-12)
+
+
+def test_axis_pair_ratio_holds_for_a_point_anywhere() -> None:
+    """The two neighbours along one axis keep a mean >= rho_min times the centre.
+
+    This is the fact behind the edge-pixel rule: for a point at any offset
+    (here -4 to 4 px, beyond the brightest-pixel square), the 1D ratio
+    ``(g[i - 1] + g[i + 1]) / (2 g[i])`` never drops below rho_min. Tolerance
+    1e-12 below rho_min (float rounding); the minimum is reached at zero.
+    """
+    u = np.linspace(-4.0, 4.0, 801)
+    g = np.stack([_g1(3, 1 + d) for d in u])                    # (n, 3), centre pixel 1
+    pair = (g[:, 0] + g[:, 2]) / (2.0 * g[:, 1])
+    assert pair.min() >= RHO_MIN - 1e-12
+    assert abs(u[np.argmin(pair)]) <= u[1] - u[0]
+
+
+def test_psf_edge_ratio_rejects_bad_input() -> None:
+    """Bad FWHM or grid size raises."""
+    with pytest.raises(ValueError, match="psf_fwhm_px"):
+        psf_edge_ratio_min(0.0)
+    with pytest.raises(ValueError, match="n_grid"):
+        psf_edge_ratio_min(2.0, 40)
+
+
+def test_ring_and_neighbour_maps() -> None:
+    """Interior pixels use the full 20-pixel ring and 4 neighbours; edges fewer.
+
+    The ring [2, 3] px holds the centres at distance 2 (4), sqrt(5) (8),
+    sqrt(8) (4) and 3 (4). On an edge row, the point-symmetric ring keeps the
+    4 offsets along the edge; a corner pixel has no symmetric pair and uses
+    the 7 in-frame offsets. Exact counts.
+    """
+    offsets = ring_offsets(2.0, 3.0)
+    assert offsets.shape == (20, 2)
+    m = ring_count_map(16, 16, offsets)
+    assert m[3:-3, 3:-3].min() == 20 and m[0, 8] == 4 and m[0, 0] == 7
+    k = neighbour_count_map(16, 16)
+    assert k[1:-1, 1:-1].min() == 4 and k[0, 8] == 2 and k[0, 0] == 2
+    noise = shape_noise_map(CFG, RHO_MIN, 16, 16)
+    expect = math.sqrt(0.25 + C * C + (1 - C) ** 2 * math.pi / 40.0)
+    assert noise[8, 8] == pytest.approx(expect, abs=1e-12)
+
+
+# ---------------------------------------------------------------------------
+# Noise behaviour of the per-image test
+# ---------------------------------------------------------------------------
+
+def test_shape_statistic_noise_matches_its_formula() -> None:
+    """On white noise the interior shape statistic has the predicted sigma.
+
+    Predicted factor 0.6038 uses the large-sample median variance pi / 40;
+    the exact variance of a median of 20 Gaussians (0.0734) makes the true
+    factor 0.3 percent lower. The sample is 8 x 120 x 120 interior pixels;
+    neighbouring values share pixels, so the effective count is lower, but
+    the standard error of the sample sigma stays under 1 percent. Tolerance
+    3 percent covers both.
+    """
+    rng = np.random.default_rng(11)
+    v = LEVEL + rng.normal(0.0, SIGMA, (8, 128, 128))
+    st = spike_statistics(v, CFG, SIGMA)
+    measured = st.shape[:, 4:-4, 4:-4].std()
+    assert measured / st.shape_sigma_counts[64, 64] == pytest.approx(1.0, abs=0.03)
+    assert st.ratio_threshold == pytest.approx(C, abs=1e-15)
+
+
+def test_white_noise_flag_rate_at_lowered_thresholds() -> None:
+    """At z = 2 the false-positive rate on white noise matches the bivariate Gaussian tail.
+
+    E and S are jointly Gaussian to a good approximation with
+    var(E) = 1 + var_b, var(S) = sigma_s^2 and cov(E, S) = -c + (1 - c) var_b
+    (sigma 1). At excess_z = shape_z = 2 the predicted rate is 2.7e-3, so
+    15 x 120 x 120 interior pixels give about 600 classified as artifacts;
+    Poisson error is 4 percent and weak clustering of them (neighbouring
+    pixels share terms) adds to it. Tolerance 15 percent. The rate the
+    shipped z = 5 implies is 1.7e-10 by the same formula, too rare to
+    measure here.
+    """
+    cfg = SensorArtifactConfig.from_mapping(_cfg(excess_z=2.0, shape_z=2.0))
+    rng = np.random.default_rng(5)
+    v = rng.normal(0.0, SIGMA, (16, 128, 128))
+    rate = spike_flags(v, cfg, SIGMA)[:, 4:-4, 4:-4].mean()
+    var_b = math.pi / 40.0
+    s_e = math.sqrt(1.0 + var_b)
+    s_s = math.sqrt(0.25 + C * C + (1 - C) ** 2 * var_b)
+    r = (-C + (1 - C) * var_b) / (s_e * s_s)
+    # P(E / s_e >= 2 / s_e, S / s_s <= -2) = P(-E / s_e <= -2 / s_e, S / s_s <= -2).
+    pred = stats.multivariate_normal(mean=[0.0, 0.0], cov=[[1.0, -r], [-r, 1.0]]).cdf(
+        [-2.0 / s_e, -2.0])
+    assert rate / pred == pytest.approx(1.0, abs=0.15)
+
+
+def test_white_noise_flag_rate_shipped_config() -> None:
+    """Pure white noise is flagged at or below the excess test's one-sided tail.
+
+    Either test alone bounds the joint rate. The excess test is a 5 sigma
+    cut on E, whose sigma is sqrt(1 + pi / 40) = 1.039 read-noise sigma, so
+    its tail is 7.4e-7 per pixel: under 0.2 pixels expected to be classified as
+    artifacts in 16 x 128 x 128 pixels. At most 2 are allowed (a Poisson mean
+    of 0.2 exceeds 2 with probability 1.1e-3); the joint Gaussian tail
+    predicts 1.7e-10 per pixel, so the expected count is 0.
+    """
+    rng = np.random.default_rng(3)
+    v = LEVEL + rng.normal(0.0, SIGMA, (16, 128, 128))
+    assert spike_flags(v, CFG, SIGMA).sum() <= 2
+
+
+def test_fast_path_matches_full_test() -> None:
+    """The median-free pre-test never drops a pixel the full test classifies as an artifact.
+
+    At lowered thresholds (z = 1.5) on a texture with spikes, thousands of
+    pixels pass the pre-test, and the classifications from ``spike_flags``
+    must equal the full criterion evaluated from ``spike_statistics`` at
+    every pixel.
+    Exact equality: both evaluate the same expressions in float64.
+    """
+    cfg = SensorArtifactConfig.from_mapping(_cfg(excess_z=1.5, shape_z=1.5))
+    rng = np.random.default_rng(8)
+    v = LEVEL + _texture(rng, (64, 64), 4 * SIGMA)[None] + rng.normal(0.0, SIGMA, (6, 64, 64))
+    v[2, 10, 20] += 20 * SIGMA
+    v[4, 0, 0] += 20 * SIGMA
+    st = spike_statistics(v, cfg, SIGMA)
+    full = (st.excess >= cfg.excess_z * SIGMA) & (st.shape < -cfg.shape_z
+                                                    * st.shape_sigma_counts[None])
+    fast = spike_flags(v, cfg, SIGMA)
+    assert full.sum() > 50
+    assert np.array_equal(fast, full)
+
+
+# ---------------------------------------------------------------------------
+# Light is not flagged
+# ---------------------------------------------------------------------------
+
+_OFFSETS = np.linspace(-0.5, 0.5, 11)
+_PEAKS_SIGMA = (3.0, 30.0, 300.0, 3000.0, 1.0e4)
+
+
+def _point_stack(h: int, w: int) -> np.ndarray:
+    """Points at 11 x 11 sub-pixel offsets around the frame centre, 5 peaks each.
+
+    Returns ``(605, H, W)`` noise-free frames on the flat background.
+    """
+    frames = [LEVEL + _point(h, w, h // 2 + dy, w // 2 + dx, a * SIGMA)
+              for a in _PEAKS_SIGMA for dy in _OFFSETS for dx in _OFFSETS]
+    return np.stack(frames)
+
+
+def test_psf_point_never_flagged_noise_free() -> None:
+    """A noise-free PSF point is never flagged, at any offset and peak.
+
+    Peaks from 3 to 1e4 read-noise sigma, 11 x 11 offsets over the pixel.
+    Before noise S >= 0.23 E at every pixel for an isolated point, so the
+    count must be exactly 0.
+    """
+    assert spike_flags(_point_stack(32, 32), CFG, SIGMA).sum() == 0
+
+
+def test_psf_point_near_edges_never_flagged_noise_free() -> None:
+    """Points near and beyond the frame edges are not flagged outside the corner blocks.
+
+    Points of peak 1e4 sigma placed from 3 px outside to 4 px inside an edge,
+    along rows and columns, on a 24 x 24 frame. The edge rule (neighbours
+    along the edge, point-symmetric ring) keeps the guarantee everywhere but
+    the 2 x 2 block at each corner, where none is claimed. Exact 0.
+    """
+    frames = []
+    for e in np.linspace(-3.0, 4.0, 15):
+        for along in (8.3, 15.0):
+            frames.append(LEVEL + _point(24, 24, along, e, 1.0e4 * SIGMA))
+            frames.append(LEVEL + _point(24, 24, 23.0 - e, along, 1.0e4 * SIGMA))
+    flags = spike_flags(np.stack(frames), CFG, SIGMA)
+    corner = np.zeros((24, 24), dtype=bool)
+    for sy in (slice(0, 2), slice(-2, None)):
+        for sx in (slice(0, 2), slice(-2, None)):
+            corner[sy, sx] = True
+    assert flags[:, ~corner].sum() == 0
+
+
+def test_psf_point_on_textured_background_with_noise() -> None:
+    """PSF points on a light texture with read noise are flagged at noise rates only.
+
+    Each of the 605 frames (5 peaks x 11 x 11 offsets, 64 x 64 px) has its own
+    texture (std 4 read-noise sigma) plus white noise. Allowed: at most 2
+    pixels of 2.5e6 classified as artifacts, the excess test's tail of 7.4e-7
+    per pixel (an upper bound on the joint rate; 1.9 expected at that
+    bound, 4e-4 at the joint Gaussian rate). None may fall within 3 px of the point: the point
+    is light, and its 7 x 7 box holds 3e4 pixel-frames, 0.02 expected even
+    at the bound.
+    """
+    rng = np.random.default_rng(21)
+    pts = _point_stack(64, 64) - LEVEL
+    tex = np.stack([_texture(rng, (64, 64), 4 * SIGMA) for _ in range(pts.shape[0])])
+    v = LEVEL + tex + pts + rng.normal(0.0, SIGMA, pts.shape)
+    flags = spike_flags(v, CFG, SIGMA)
+    assert flags.sum() <= 2
+    assert flags[:, 29:36, 29:36].sum() == 0
+
+
+# ---------------------------------------------------------------------------
+# Spikes are found, classified and replaced
+# ---------------------------------------------------------------------------
+
+_HOT = [(10, 12), (40, 50), (0, 33), (63, 63)]          # (y, x), incl. an edge and a corner
+_HITS = [(2, 20, 20), (5, 45, 9), (7, 0, 0), (9, 31, 63)]   # (t, y, x), incl. corner and edge
+_SPIKE = 40.0 * SIGMA
+# 40 sigma clears the worst-placed edge pixel's 50 percent limit
+# (5 x 0.996 / 0.2696 = 18.5 sigma) by more than 5 sigma of S.
+
+
+def _inject(v: np.ndarray) -> np.ndarray:
+    """Add the hot pixels (every frame) and hits (one frame) to a copy of ``v``."""
+    out = v.copy()
+    for y, x in _HOT:
+        out[:, y, x] += _SPIKE
+    for t, y, x in _HITS:
+        out[t, y, x] += _SPIKE
+    return out
+
+
+def _masks(shape: tuple[int, int, int]) -> tuple[np.ndarray, np.ndarray]:
+    """The injected hot-pixel mask ``(H, W)`` and hit mask ``(T, H, W)``."""
+    hot = np.zeros(shape[1:], dtype=bool)
+    hits = np.zeros(shape, dtype=bool)
+    for y, x in _HOT:
+        hot[y, x] = True
+    for t, y, x in _HITS:
+        hits[t, y, x] = True
+    return hot, hits
+
+
+def _check_replaced(cleaned: np.ndarray, truth: np.ndarray, hot: np.ndarray,
+                    hits: np.ndarray) -> None:
+    """Replaced pixels sit near the noise-free background, within a stated bound.
+
+    The replacement is the mean of up to 8 in-frame neighbours (3 at a
+    corner), so its noise is at most sigma / sqrt(3); 5 of those bounds it.
+    The noise-free background's own local curvature adds
+    ``|mean(neighbours) - centre|`` of ``truth``, taken at each pixel.
+    """
+    t_idx, y_idx, x_idx = np.nonzero(hits | hot[None])
+    for t, y, x in zip(t_idx, y_idx, x_idx):
+        y0, y1, x0, x1 = max(y - 1, 0), min(y + 2, truth.shape[1]), max(x - 1, 0), \
+            min(x + 2, truth.shape[2])
+        win = truth[t, y0:y1, x0:x1]
+        nb_mean = (win.sum() - truth[t, y, x]) / (win.size - 1)
+        tol = 5 * SIGMA / math.sqrt(3) + abs(nb_mean - truth[t, y, x])
+        assert abs(cleaned[t, y, x] - truth[t, y, x]) <= tol
+
+
+def test_spikes_found_and_classified_on_noise() -> None:
+    """Hot pixels and hits on flat noise are found, told apart and replaced.
+
+    T = 16 frames of 64 x 64 px. Classification is exact: every injected hot
+    pixel and hit, and nothing else (the false-positive rate puts 0.05 expected
+    false positives in 6.6e4 pixel-frames at the excess test's bound).
+    """
+    rng = np.random.default_rng(31)
+    truth = np.full((16, 64, 64), LEVEL)
+    v = _inject(truth + rng.normal(0.0, SIGMA, truth.shape))
+    res = clean(v, CFG)
+    hot, hits = _masks(v.shape)
+    assert np.array_equal(res.hot_pixels, hot)
+    assert np.array_equal(res.hits, hits)
+    assert np.array_equal(res.replaced, hits | hot[None])
+    _check_replaced(res.cleaned, truth, hot, hits)
+    assert np.array_equal(res.cleaned[~res.replaced], v[~res.replaced])
+
+
+def test_spikes_found_and_classified_on_moving_texture() -> None:
+    """The same on a light texture that drifts 1 px per frame across the sensor.
+
+    The scene moves relative to the sensor, as a real scene does; the hot
+    pixels do not. The texture has a std of 4 read-noise sigma. Exact sets,
+    as on flat noise, and replaced values near the noise-free texture.
+    """
+    rng = np.random.default_rng(41)
+    n_t = 16
+    field = _texture(rng, (64, 64 + n_t), 4 * SIGMA)
+    truth = LEVEL + np.stack([field[:, t:t + 64] for t in range(n_t)])
+    v = _inject(truth + rng.normal(0.0, SIGMA, truth.shape))
+    res = clean(v, CFG)
+    hot, hits = _masks(v.shape)
+    assert np.array_equal(res.hot_pixels, hot)
+    assert np.array_equal(res.hits, hits)
+    _check_replaced(res.cleaned, truth, hot, hits)
+
+
+def test_faint_hot_pixel_found_in_time_mean() -> None:
+    """A hot pixel too faint for one frame is found in the time mean.
+
+    Amplitude 3 read-noise sigma, below the single-frame limit (11.2 sigma
+    for 50 percent), over T = 64 frames: in the mean it is 24 sigma of the
+    mean's noise, and S sits at -0.27 x 24 = -6.5 against a cut of
+    -5 x 0.604 = -3.0, a margin of 5.8 of S's sigma. A one-frame hit of the
+    same amplitude adds 3/64 sigma to the mean and must not become hot.
+    """
+    rng = np.random.default_rng(51)
+    v = LEVEL + rng.normal(0.0, SIGMA, (64, 48, 48))
+    v[:, 20, 30] += 3.0 * SIGMA
+    v[10, 5, 40] += 3.0 * SIGMA
+    res = clean(v, CFG)
+    expect = np.zeros((48, 48), dtype=bool)
+    expect[20, 30] = True
+    assert np.array_equal(res.hot_pixels, expect)
+    assert res.replaced[:, 20, 30].all()
+
+
+def test_edge_and_corner_spikes() -> None:
+    """Spikes on every edge and in every corner are flagged and do not raise.
+
+    One 40-sigma spike per position in a 64 x 64 frame of noise; each is the
+    only spike in its frame. Exact: all 8 are flagged and nothing else.
+    """
+    rng = np.random.default_rng(61)
+    spots = [(0, 30), (63, 10), (20, 0), (45, 63), (0, 0), (0, 63), (63, 0), (63, 63)]
+    v = LEVEL + rng.normal(0.0, SIGMA, (len(spots), 64, 64))
+    expect = np.zeros(v.shape, dtype=bool)
+    for i, (y, x) in enumerate(spots):
+        v[i, y, x] += _SPIKE
+        expect[i, y, x] = True
+    assert np.array_equal(spike_flags(v, CFG, SIGMA), expect)
+    res = clean(v, CFG)        # 8 frames: a pixel classified as an artifact in one frame only is a hit, not hot
+    assert np.array_equal(res.hits, expect)
+    assert not res.hot_pixels.any()
+
+
+# ---------------------------------------------------------------------------
+# replace_pixels
+# ---------------------------------------------------------------------------
+
+def test_replace_pixels_is_linear_and_leaves_others() -> None:
+    """replace_pixels(a + b, m) = replace_pixels(a, m) + replace_pixels(b, m).
+
+    Mask with isolated pixels, edge and corner pixels, and a 3 x 3 block
+    (whose centre falls back to the ring). Tolerance 1e-9 counts: values up
+    to about 1e3 and at most 20 terms per mean put float64 rounding near
+    1e-12. Unmasked pixels are unchanged exactly.
+    """
+    rng = np.random.default_rng(71)
+    a = rng.normal(500.0, 50.0, (3, 32, 32))
+    b = rng.normal(-200.0, 80.0, (3, 32, 32))
+    m = rng.random((3, 32, 32)) < 0.05
+    m[1, 10:13, 10:13] = True
+    m[2, 0, 0] = m[2, 31, 31] = m[0, 0, 15] = True
+    whole = replace_pixels(a + b, m)
+    assert np.allclose(whole, replace_pixels(a, m) + replace_pixels(b, m), rtol=0, atol=1e-9)
+    assert np.array_equal(whole[~m], (a + b)[~m])
+
+
+def test_replace_pixels_values() -> None:
+    """Hand-checked replacements: 8-neighbour mean, corner, ring fallback, no-op.
+
+    A ramp ``v = 3 y + 5 x`` makes the expected means exact rationals;
+    tolerance 1e-12 (float64 rounding).
+    """
+    yy, xx = np.mgrid[0:12, 0:12].astype(np.float64)
+    v = (3 * yy + 5 * xx)[None].repeat(2, axis=0)
+    m = np.zeros(v.shape, dtype=bool)
+    m[0, 5, 5] = True                   # interior: mean of 8 = centre on a ramp
+    m[0, 0, 0] = True                   # corner: in-frame (0,1), (1,0), (1,1); (0,1) masked
+    m[0, 0, 1] = True                   # beside it: 5 in frame, (0,0) masked, 4 left
+    m[1, 4:7, 4:7] = True               # block: centre (5, 5) has no usable neighbour
+    out = replace_pixels(v, m)
+    assert out[0, 5, 5] == pytest.approx(v[0, 5, 5], abs=1e-12)
+    assert out[0, 0, 0] == pytest.approx((3.0 + 8.0) / 2.0, abs=1e-12)
+    assert out[0, 0, 1] == pytest.approx((10.0 + 3.0 + 8.0 + 13.0) / 4.0, abs=1e-12)
+    # The ring [2, 3] around (5, 5) is point-symmetric and wholly outside the
+    # block, so on a ramp its mean is the centre value.
+    assert out[1, 5, 5] == pytest.approx(v[1, 5, 5], abs=1e-12)
+    full = np.ones((1, 4, 4), dtype=bool)
+    assert np.array_equal(replace_pixels(v[:1, :4, :4], full), v[:1, :4, :4])
+
+
+def test_replace_pixels_rejects_bad_mask() -> None:
+    """A mask of the wrong shape or dtype raises."""
+    v = np.zeros((2, 8, 8))
+    with pytest.raises(ValueError, match="replaced"):
+        replace_pixels(v, np.zeros((2, 8, 7), dtype=bool))
+    with pytest.raises(ValueError, match="replaced"):
+        replace_pixels(v, np.zeros((2, 8, 8), dtype=np.uint8))
+
+
+# ---------------------------------------------------------------------------
+# Interface, determinism, fail loud
+# ---------------------------------------------------------------------------
+
+def test_clean_output_types_and_uint16_input() -> None:
+    """clean accepts uint16 and returns the documented shapes and dtypes."""
+    rng = np.random.default_rng(81)
+    v = (LEVEL + rng.normal(0.0, SIGMA, (4, 20, 24))).round().astype(np.uint16)
+    res = clean(v, CFG)
+    assert isinstance(res, CleaningResult)
+    assert res.cleaned.shape == (4, 20, 24) and res.cleaned.dtype == np.float64
+    assert res.replaced.shape == (4, 20, 24) and res.replaced.dtype == bool
+    assert res.hits.shape == (4, 20, 24) and res.hits.dtype == bool
+    assert res.hot_pixels.shape == (20, 24) and res.hot_pixels.dtype == bool
+    assert res.rho_min == RHO_MIN
+    assert np.isfinite(res.cleaned).all()
+
+
+def test_clean_is_deterministic() -> None:
+    """The same input twice gives identical output, byte for byte."""
+    rng = np.random.default_rng(91)
+    v = _inject(LEVEL + rng.normal(0.0, SIGMA, (16, 64, 64)))
+    r1, r2 = clean(v, CFG), clean(v.copy(), CFG)
+    for f in dataclasses.fields(CleaningResult):
+        a, b = getattr(r1, f.name), getattr(r2, f.name)
+        assert np.array_equal(a, b)
+
+
+@pytest.mark.parametrize("bad, match", [
+    (np.zeros((8, 8)), "3D"),
+    (np.zeros((0, 8, 8)), "at least one image"),
+    (np.zeros((2, 8, 2)), "at least"),
+    (np.full((2, 8, 8), np.nan), "non-finite"),
+    (np.zeros((2, 8, 8), dtype=bool), "real numbers"),
+])
+def test_bad_volume_fails_loud(bad: np.ndarray, match: str) -> None:
+    """A volume that is not 3D, empty, too small, non-finite or boolean raises."""
+    with pytest.raises(ValueError, match=match):
+        clean(bad, CFG)
+
+
+def test_bad_noise_sigma_fails_loud() -> None:
+    """A noise sigma that is not a finite number > 0 raises."""
+    for bad in (0.0, -1.0, float("inf"), True):
+        with pytest.raises(ValueError, match="noise_sigma_counts"):
+            spike_flags(np.zeros((1, 8, 8)), CFG, bad)
+
+
+
+def test_still_sharp_texture_gives_no_false_hot_pixels() -> None:
+    """A still light texture as sharp as light can be: the scene's own spread keeps its pixels out of the hot set.
+
+    T = 64 frames of 128 x 128 px of one static texture (std 4 read-noise
+    sigma, the sharpest light ``_texture`` makes) plus noise. The plain
+    test on the time mean passes over a hundred texture pixels for hot
+    pixels (measured 159), which shows the scene tests the property; the
+    cleaner, whose time-mean test is floored at the image's own spread of
+    the shape statistic, passes none. The price, on this texture, is that a
+    hot pixel of 6 read-noise sigma a frame is no longer found in the time
+    mean (handoff, Known limitations); bright ones are still found frame by
+    frame (``test_spikes_found_and_classified_on_moving_texture``).
+    """
+    rng = np.random.default_rng(61)
+    field = LEVEL + _texture(rng, (128, 128), 4 * SIGMA)
+    v = field[None] + rng.normal(0.0, SIGMA, (64, 128, 128))
+    plain = spike_flags(v.mean(axis=0)[None], CFG, SIGMA / 8.0)[0]
+    assert int(plain.sum()) > 100
+    res = clean(v, CFG)
+    assert not res.hot_pixels.any()
+
+
+def test_scene_spread_only_raises_the_bar() -> None:
+    """With ``scene_spread`` every artifact classification is also made without it; on flat noise the spikes are found both ways.
+
+    On a sharp texture of 8 sigma with two spikes the pixels classified with the
+    floor are a subset of those classified without it. On flat noise the
+    spread equals the read-noise value to within the MAD's sampling error,
+    so a 30 sigma hot pixel and a 40 sigma hit are flagged by both.
+    """
+    rng = np.random.default_rng(71)
+    v = LEVEL + _texture(rng, (96, 96), 8 * SIGMA)[None] + rng.normal(0.0, SIGMA, (4, 96, 96))
+    v[:, 40, 40] += 30 * SIGMA
+    v[2, 10, 70] += 40 * SIGMA
+    assert not (spike_flags(v, CFG, SIGMA, scene_spread=True) & ~spike_flags(v, CFG, SIGMA)).any()
+    n = LEVEL + rng.normal(0.0, SIGMA, (4, 96, 96))
+    n[:, 40, 40] += 30 * SIGMA
+    n[2, 10, 70] += 40 * SIGMA
+    for fl in (spike_flags(n, CFG, SIGMA), spike_flags(n, CFG, SIGMA, scene_spread=True)):
+        assert fl[:, 40, 40].all() and fl[2, 10, 70]

@@ -1,8 +1,9 @@
-"""Gate loss: ``CellFocalLoss`` (cell-level focal loss on the low-res grid).
+"""Loss of the Stage 1 region-proposal model: ``CellFocalLoss`` (cell-level focal
+loss on the low-res grid).
 
-``CellFocalLoss`` is the ``loss_target: cell_focal`` option of the gate
+``CellFocalLoss`` is the ``loss_target: cell_focal`` option of the Stage 1
 trainer (``localizer.gate.train``); it was introduced for the 512^2
-gate-precision ladder (recipe L3). The other Stage 1 losses of the retired
+proposal-precision ladder (recipe L3). The other Stage 1 losses of the retired
 Phase A line (focal, Tversky, direction, combined) were removed; they remain
 in the repository history under tag ``pre-reorg-2026-11``.
 """
@@ -16,7 +17,7 @@ from torch import Tensor
 
 
 class CellFocalLoss(nn.Module):
-    """Cell-level focal loss for the 512 gate-precision ladder (L3, §4.3).
+    """Cell-level focal loss for the 512 proposal-precision ladder (L3, §4.3).
 
     The Stage 1 v0.7 seg head emits low-res logits ``(B, 1, T_m, H_m,
     W_m)`` (at 512² with ``low_res_pool=(2,4,4)``: ``(B, 1, 32, 128,
@@ -25,7 +26,7 @@ class CellFocalLoss(nn.Module):
     This loss aggregates the per-voxel logits within each
     ``cell_size`` x ``cell_size`` x ``T_m`` block into a single cell logit,
     then applies focal loss against cell labels. A cell label is positive
-    iff any target voxel falls in its block -- the exact 8x8 rescore truth
+    iff any target voxel falls in its block -- the exact 8x8 rescore ground-truth
     rule (``scripts/gate/rescore_percell.py``).
 
     Aggregation (``aggregation``): the default ``'maxpool'`` takes the
@@ -131,7 +132,7 @@ class CellFocalLoss(nn.Module):
 
         Args:
             logits: ``(B, 1, T, H, W)`` low-res detection logits.
-            mask: ``(B, 1, T, H, W)`` low-res target mask (hard binary
+            mask: ``(B, 1, T, H, W)`` low-res target mask (binary hard labels
                 for ``loss_target='cell_focal'``).
 
         Returns:

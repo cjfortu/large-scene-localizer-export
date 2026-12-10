@@ -1,0 +1,229 @@
+"""Watch one run folder: a line every interval, and a visible ALERT when the run goes wrong.
+
+Reads the run folder's files (the run record, ``job.log``, ``job.pid``,
+``job_exit.json``) and prints one line a check: state, elapsed against the
+stated wall, seconds since the log was written, the last finished epoch, and
+the pid check. The epoch is the trainer's epoch count (one pass over the
+training set under ``train_order: shuffle``; an interval of 225 optimizer
+steps under ``permutation_stream``). It raises an ``ALERT`` line, printed and
+appended to ``<run_dir>/ALERT``, when:
+
+- the job runs and its log has not been written for longer than the
+  silence limit (the run record's ``silence_limit_s``, or ``--silence-s``);
+- the job ended without one of its expected output files, or with a
+  non-zero exit code (``FAILED``);
+- the elapsed wall passes ``wall_factor`` (1.5) times the stated wall;
+- the job is gone without an exit file (a stale pidfile; checked only when
+  the run is of this host);
+- the watcher reaches its own bound with the job still running.
+
+Every wait is bounded and has a sentinel. The sentinel is the exit file:
+between checks the watcher looks for it every ``sentinel_poll_s`` and makes
+its last check as soon as it appears. The bound is the earlier of
+``max_checks`` checks and the deadline ``start + wall_factor * wall +
+bound_grace_h``; waiting for the run record to appear is bounded by
+``record_wait_s``. The watcher opens no connection to any host and runs any
+number of times beside a job; run it on the job's host, where the log's
+modification time and the clock agree.
+
+Usage:
+    python scripts/run/watch_run.py --run-dir <runs_root>/my_run
+    python scripts/run/watch_run.py --run-dir <runs_root>/my_run --interval-s 60 --silence-s 600
+
+Exit codes: 0 the job ended DONE and no ALERT was raised; 1 any ALERT;
+2 bad arguments or settings.
+"""
+
+from __future__ import annotations
+
+import argparse
+import sys
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import runlib  # noqa: E402  (the path insertion above makes the sibling module importable)
+
+hours = runlib.fmt_hours
+
+
+class Watcher:
+    """Prints a run's check lines and ALERT lines, and counts the ALERTs raised.
+
+    Attributes:
+        run_dir: The run folder.
+        name: The run's name in every line (the folder's name).
+        alerts: Number of ALERT lines raised so far.
+    """
+
+    def __init__(self, run_dir: Path) -> None:
+        """Bind the watcher to one run folder.
+
+        Args:
+            run_dir: The run folder.
+        """
+        self.run_dir = run_dir
+        self.name = run_dir.name
+        self.alerts = 0
+
+    def line(self, msg: str) -> None:
+        """Print one check line, time-stamped, flushed at once so a detached watcher's log advances.
+
+        Args:
+            msg: The line's body.
+        """
+        print(f"{runlib.now_iso()} watch {self.name}: {msg}", flush=True)
+
+    def alert(self, msg: str) -> None:
+        """Print one ALERT line and append it to the run folder's ALERT file.
+
+        Args:
+            msg: What is wrong, with the numbers that show it.
+        """
+        text = f"{runlib.now_iso()} ALERT {self.name}: {msg}"
+        print(text, flush=True)
+        runlib.append_alert(self.run_dir, text)
+        self.alerts += 1
+
+
+def wait_for_record(run_dir: Path, settings: runlib.Settings) -> bool:
+    """Wait, bounded by ``record_wait_s``, for the run record to appear.
+
+    Args:
+        run_dir: The run folder.
+        settings: The tooling's settings.
+
+    Returns:
+        Whether the record exists.
+    """
+    deadline = time.time() + settings.record_wait_s
+    while not (run_dir / runlib.RECORD_FILE).exists():
+        if time.time() >= deadline:
+            return False
+        time.sleep(min(settings.sentinel_poll_s, max(0.0, deadline - time.time())))
+    return True
+
+
+def sleep_until_next(run_dir: Path, seconds: float, poll_s: float) -> None:
+    """Sleep up to ``seconds``, returning early once the run's exit file exists (the sentinel).
+
+    Args:
+        run_dir: The run folder.
+        seconds: The longest sleep, in seconds.
+        poll_s: Seconds between two looks at the exit file.
+    """
+    end = time.time() + seconds
+    while time.time() < end:
+        if (run_dir / runlib.EXIT_FILE).exists():
+            return
+        time.sleep(min(poll_s, max(0.0, end - time.time())))
+
+
+def watch(run_dir: Path, settings: runlib.Settings, interval_s: float, silence_s: float | None,
+          max_checks: int) -> int:
+    """Check a run every ``interval_s`` until it ends or a bound is reached.
+
+    Args:
+        run_dir: The run folder.
+        settings: The tooling's settings (wall factor, grace, polls, epoch regex).
+        interval_s: Seconds between two checks.
+        silence_s: Seconds of log silence that raise ALERT; ``None`` means the
+            run record's ``silence_limit_s``.
+        max_checks: The most checks made.
+
+    Returns:
+        The exit code: 0 the job ended DONE with no ALERT, else 1.
+    """
+    w = Watcher(run_dir)
+    if not wait_for_record(run_dir, settings):
+        w.alert(f"no {runlib.RECORD_FILE} after {settings.record_wait_s:.0f} s; was the run launched?")
+        return 1
+    rec = runlib.load_record(run_dir)
+    wall_s = float(rec["wall_stated_h"]) * 3600.0
+    fail_s = settings.wall_factor * wall_s
+    silence = float(rec["silence_limit_s"]) if silence_s is None else silence_s
+    start = float(rec["start_epoch_s"])
+    deadline = start + fail_s + settings.bound_grace_h * 3600.0
+    w.line(f"start; run on {rec['host']} gpu {runlib.gpu_label(rec)}, started {rec['start_time']}, wall stated "
+           f"{hours(wall_s)}, fail line {hours(fail_s)}, silence limit {silence:g} s, check every "
+           f"{interval_s:g} s, at most {max_checks} checks or until {runlib.now_iso(deadline)}")
+    if rec["host"] != runlib.host_name():
+        w.line(f"the run is of host {rec['host']!r}, not this one: its pid is not checked, only its files")
+    wall_alerted = False
+    for check in range(1, max_checks + 1):
+        now = time.time()
+        v = runlib.run_state(run_dir, settings, now)
+        age = "?" if v.log_age_s is None else f"{v.log_age_s:.0f}s"
+        w.line(f"check {check}/{max_checks} state={v.state} elapsed={hours(v.elapsed_s)}/{hours(wall_s)} "
+               f"log_age={age} epoch={'-' if v.epoch is None else v.epoch} pid={v.pid_check}")
+        # Past the fail line: once while running, and at the end if the job finished past it.
+        if v.elapsed_s is not None and v.elapsed_s > fail_s and not wall_alerted:
+            w.alert(f"elapsed {hours(v.elapsed_s)} past {settings.wall_factor:g} x the stated wall "
+                    f"{hours(wall_s)} = {hours(fail_s)}; treat the run as failed until shown otherwise")
+            wall_alerted = True
+        if v.state in ("done", "failed"):
+            if v.state == "failed":
+                missing = [p for p, ok in v.exit.get("outputs", {}).items() if not ok]
+                what = f"ended without its output file(s) {missing}" if missing else "ended FAILED"
+                w.alert(f"job {what}: {v.reason}")
+            w.line(f"stop: job ended {v.exit.get('outcome')} at {v.exit.get('end_time')}, exit code "
+                   f"{v.exit.get('exit_code')}, {w.alerts} ALERT(s) raised")
+            return 0 if v.state == "done" and w.alerts == 0 else 1
+        if v.state == "stale-pidfile":
+            w.alert(f"job gone without an exit file ({v.reason}); read {runlib.LOG_FILE} before anything else")
+            return 1
+        if v.state == "unknown":
+            w.alert(f"run folder unreadable: {v.reason}")
+            return 1
+        if v.log_age_s is not None and v.log_age_s > silence:
+            w.alert(f"{runlib.LOG_FILE} silent for {v.log_age_s:.1f} s, past the limit of {silence:g} s; "
+                    f"pid={v.pid_check}; check the GPU's power and process list, capture the log, then decide")
+        if now >= deadline:
+            w.alert(f"bound reached: {hours(now - start)} after start, past the fail line plus "
+                    f"{settings.bound_grace_h:g} h, job still running; this watcher stops")
+            return 1
+        if check < max_checks:
+            sleep_until_next(run_dir, min(interval_s, max(0.0, deadline - time.time())), settings.sentinel_poll_s)
+    w.alert(f"bound reached: {max_checks} checks made, job still running; this watcher stops")
+    return 1
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Parse the arguments, load the settings, and watch.
+
+    Args:
+        argv: The arguments; ``None`` means ``sys.argv[1:]``.
+
+    Returns:
+        The exit code (module docstring).
+    """
+    p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    p.add_argument("--run-dir", required=True, help="The run folder. Required, no default.")
+    p.add_argument("--interval-s", type=float, default=None,
+                   help="Seconds between two lines (default the settings' poll_interval_s).")
+    p.add_argument("--silence-s", type=float, default=None,
+                   help="Seconds of log silence that raise ALERT (default the run record's silence_limit_s).")
+    p.add_argument("--max-checks", type=int, default=None, help="Most checks (default the settings' max_checks).")
+    p.add_argument("--settings", default=None, help="Tooling settings YAML (default configs/run/run_tooling.yaml).")
+    a = p.parse_args(list(sys.argv[1:] if argv is None else argv))
+    try:
+        settings = runlib.load_settings(a.settings)
+    except (OSError, ValueError) as e:
+        print(f"bad settings: {e}", file=sys.stderr)
+        return 2
+    interval = settings.poll_interval_s if a.interval_s is None else a.interval_s
+    max_checks = settings.max_checks if a.max_checks is None else a.max_checks
+    if not interval > 0 or max_checks < 1 or (a.silence_s is not None and not a.silence_s > 0):
+        print(f"--interval-s {interval!r} and --silence-s {a.silence_s!r} must be > 0 and --max-checks "
+              f"{max_checks!r} >= 1", file=sys.stderr)
+        return 2
+    run_dir = Path(a.run_dir).resolve()
+    if not run_dir.is_dir():
+        print(f"--run-dir {a.run_dir!r} is not a folder", file=sys.stderr)
+        return 2
+    return watch(run_dir, settings, interval, a.silence_s, max_checks)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

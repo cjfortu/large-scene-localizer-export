@@ -1,0 +1,251 @@
+"""Tests of the renderer's fields and optics (spec_0002 D11 and section 6, "Layer motion", "No renderer mark").
+
+The renderer must leave no mark of its own: a displacement is applied
+without a blur that depends on its fractional part, and rendering at a finer
+composite grid changes nothing that matters. These tests show both, show
+that a bilinear shift (the retired continuous generator's) fails the same
+check, and test the field functions the renderer is built from.
+"""
+
+from __future__ import annotations
+
+import math
+
+import numpy as np
+import pytest
+from scipy import ndimage
+
+from localizer.synth import fields as fl
+from localizer.synth import layered as L
+from localizer.synth.layered_config import load_config
+
+from tests.synth.layered_helpers import MAIN_YAML, small_config
+
+BACKGROUND_ONLY = L.RenderSwitches(targets=False, hot_pixels=False, hits=False, noise=False)
+
+
+# ---------------------------------------------------------------------------
+# Field functions
+# ---------------------------------------------------------------------------
+
+def test_power_law_field_is_zero_mean_unit_variance():
+    """The drawn field has mean 0 and variance 1 over a period (Parseval and the grid agree)."""
+    c = fl.power_law_coefficients(np.random.default_rng(0), 64, 2, 2.5, 32.0)
+    g = fl.field_on_grid(c)
+    assert abs(g.mean()) < 1e-12
+    assert g.var() == pytest.approx(1.0, rel=1e-10)
+    assert fl.spectral_variance(c) == pytest.approx(1.0, rel=1e-12)
+
+
+def test_band_limit_is_respected():
+    """No coefficient above the band limit."""
+    c = fl.power_law_coefficients(np.random.default_rng(1), 64, 1, 3.0, 40.0, band_limit_cyc_per_px=0.2)
+    fy, fx = fl.rfft_freqs(c.shape[0], 1)
+    k = np.hypot(fy[:, None], fx[None, :])
+    assert np.all(c[k > 0.2] == 0)
+
+
+def test_render_window_shift_is_exact_on_grid():
+    """A whole-sample shift of the window equals the grid values moved by that many samples."""
+    c = fl.power_law_coefficients(np.random.default_rng(2), 32, 2, 2.0, 16.0)
+    grid = fl.field_on_grid(c)                                # samples at j / 2 px
+    w = fl.render_window(c, 32, 2, (1.5, -2.0), (0.0, 0.0), 40)
+    expect = np.roll(np.roll(grid, 3, axis=0), -4, axis=1)[:40, :40]
+    np.testing.assert_allclose(w, expect, atol=1e-12)
+
+
+def test_render_window_agrees_with_point_evaluation():
+    """Values of a band-limited field on the render window equal its direct series sum at those points."""
+    c1 = fl.power_law_coefficients(np.random.default_rng(3), 48, 1, 3.5, 24.0, band_limit_cyc_per_px=0.25)
+    c2 = fl.resize_coefficients(c1, 96)
+    shift = (3.37, -1.81)
+    w = fl.render_window(c2, 48, 2, shift, (-4.0, -4.0), 20)
+    yy, xx = np.mgrid[0:20, 0:20] / 2.0 - 4.0
+    direct = fl.evaluate_at_points(c1, 48, yy - shift[0], xx - shift[1], 0.25)
+    np.testing.assert_allclose(w, direct, atol=1e-10)
+
+
+def test_resize_keeps_the_shared_frequencies():
+    """Truncation then zero-padding gives back the low frequencies unchanged."""
+    c = fl.power_law_coefficients(np.random.default_rng(4), 32, 4, 2.0, 16.0)
+    small = fl.resize_coefficients(c, 64)
+    back = fl.resize_coefficients(small, 128)
+    fy, fx = fl.rfft_freqs(128, 4)
+    keep = (np.abs(fy)[:, None] < 1.0) & (fx[None, :] < 1.0)
+    np.testing.assert_array_equal(back[keep], c[keep])
+    assert np.all(back[~keep] == 0)
+
+
+def test_point_psf_conserves_light_and_peaks_at_centre():
+    """A point's pixel shares sum to 1; the centred share is the 2D product of the 1D centre share."""
+    sig = fl.psf_sigma_px(2.0)
+    o = np.arange(-12, 13) - 0.3
+    assert fl.pixel_psf_1d(o, sig).sum() == pytest.approx(1.0, abs=1e-12)
+    assert fl.centred_peak_share(sig) == pytest.approx(float(fl.pixel_psf_1d(np.array(0.0), sig)) ** 2)
+    # Spec section 4: "at 2.0 px an edge neighbour gets 0.54 of the centre pixel" (planning's figure).
+    ratio = float(fl.pixel_psf_1d(np.array(1.0), sig) / fl.pixel_psf_1d(np.array(0.0), sig))
+    assert 0.5 < ratio < 0.6
+
+
+def test_extended_and_point_optics_agree():
+    """A narrow bump rendered as a field through the transfer function matches the analytic point PSF.
+
+    A Gaussian bump of sigma b convolved with the PSF of sigma s and the
+    pixel equals a point through a PSF of sigma sqrt(s^2 + b^2), so the two
+    optics paths of the renderer must agree on it to rounding.
+    """
+    s_psf, b = fl.psf_sigma_px(2.0), 0.6
+    n_px, s = 32, 2
+    fy, fx = fl.rfft_freqs(n_px * s, s)
+    spec = np.exp(-2 * np.pi ** 2 * b ** 2 * (fy[:, None] ** 2 + fx[None, :] ** 2))
+    spec = spec * np.exp(-2j * np.pi * (fy[:, None] * 16.3 + fx[None, :] * 15.6)) / float(n_px * n_px)
+    spec[n_px * s // 2, :] = 0
+    spec[:, n_px * s // 2] = 0
+    fine = fl.field_on_grid(spec.astype(np.complex128))       # unit-flux bump at (16.3, 15.6)
+    frame = fl.psf_pixel_filter_and_sample(fine, s, s_psf, 0, n_px, n_px)
+    expect = np.zeros((n_px, n_px))
+    fl.add_points(expect, np.array([16.3]), np.array([15.6]), np.array([1.0]), math.hypot(s_psf, b), 10)
+    np.testing.assert_allclose(frame, expect, atol=1e-9)
+
+
+# ---------------------------------------------------------------------------
+# No renderer mark (D11)
+# ---------------------------------------------------------------------------
+
+def test_render_at_two_and_four_times_the_grid_agree():
+    """A terrain-only scene at 2x and at 4x the pixel grid agrees within 0.1 sigma RMS (spec section 6).
+
+    Measured agreement is about 1e-8 sigma: the field is defined on the 4x
+    grid, and what the 2x grid leaves out, above 1 cycle/px, the PSF and the
+    pixel cut to under 1e-6.
+    """
+    cfg = small_config(cloud__layer_count_probs=[1.0, 0.0, 0.0])
+    for idx in (0, 1):
+        a = L.render_scene(L.build_scene(cfg, idx, render_oversample=2), BACKGROUND_ONLY, keep_parts=True)
+        b = L.render_scene(L.build_scene(cfg, idx, render_oversample=4), BACKGROUND_ONLY, keep_parts=True)
+        diff = (a.parts["background"] - b.parts["background"]) / 16.0
+        assert float(np.sqrt(np.mean(diff ** 2))) < 0.1
+
+
+def _radial_power(frame: np.ndarray, edges: np.ndarray) -> np.ndarray:
+    """Mean power of a Hann-windowed frame in radial frequency bands (cycles/px)."""
+    n = frame.shape[0]
+    win = np.hanning(n)[:, None] * np.hanning(n)[None, :]
+    p = np.abs(np.fft.fft2((frame - frame.mean()) * win)) ** 2
+    f = np.fft.fftfreq(n)
+    k = np.hypot(f[:, None], f[None, :])
+    return np.array([p[(k >= lo) & (k < hi)].mean() for lo, hi in zip(edges[:-1], edges[1:])])
+
+
+def test_power_spectrum_does_not_depend_on_fractional_shift():
+    """The terrain frame's power spectrum is the same at fractional shifts 0, 0.25, 0.5, 0.75 px.
+
+    Tolerance 1 percent per band from 0.05 to 0.45 cycles/px. A shift under
+    a pixel changes the window's content only at its edges, which the Hann
+    window suppresses; on the main config's 512 px frames the bands move by
+    under 0.2 percent. Below 0.05 cycles/px a 128 px frame holds too few
+    modes for that edge change to average out (1 percent was seen at 0.02). A bilinear shift by 0.5 px removes about 8 percent of the power
+    at 0.1 cycles/px and over 80 percent at 0.4, so it fails the same check.
+    """
+    cfg = small_config(image_size=[128, 128], render__field_period_px=192)
+    sc = L.build_scene(cfg, 0)
+    n, m, s = 128, cfg.render.margin_px, sc.render_oversample
+    nw = (n + 2 * m) * s
+
+    def frame(shift):
+        comp = fl.render_window(sc.terrain_render, cfg.render.field_period_px, s, shift, (-m, -m), nw)
+        return fl.psf_pixel_filter_and_sample(comp, s, sc.psf_sigma, m, n, n)
+
+    edges = np.linspace(0.05, 0.45, 9)
+    p0 = _radial_power(frame((0.0, 0.0)), edges)
+    for fr in (0.25, 0.5, 0.75):
+        p = _radial_power(frame((fr, fr)), edges)
+        assert np.max(np.abs(p / p0 - 1.0)) < 0.01, fr
+    bilinear = ndimage.shift(frame((0.0, 0.0)), (0.5, 0.5), order=1, mode="nearest")
+    assert np.max(np.abs(_radial_power(bilinear, edges) / p0 - 1.0)) > 0.3
+
+
+def test_no_field_content_repeats_in_what_a_scene_sees():
+    """A footprint at or over the field period is refused; the shipped config's ground-stabilized scenes cannot reach it.
+
+    Its target-following scenes (rate-tracked pointing) are checked in ``test_layered_tracking.py``.
+
+    The worst case of a config is the largest speed of terrain drift or
+    cloud on one axis over all frames, plus the frame and both margins, plus
+    a jitter range of 12 of the largest jitter sigma, steady or in an
+    episode (6 each way; a normal draw beyond 6 sigma has probability 2e-9
+    per frame and axis).
+    """
+    cfg = small_config(render__field_period_px=80, cloud__layer_count_probs=[1.0, 0.0, 0.0])
+    with pytest.raises(ValueError, match="content would repeat"):
+        L.build_scene(cfg, 0)
+    for path in (MAIN_YAML,):
+        c = load_config(path)
+        vmax = max(c.motion.drift_speed_px_per_frame[1], c.cloud.speed_px_per_frame[1])
+        jmax = max(c.motion.steady_jitter_sigma_px[1], c.motion.episode_jitter_sigma_px[1])
+        worst = c.image_size[0] + 2 * c.render.margin_px + vmax * (c.n_frames - 1) + 12 * jmax
+        assert worst < c.render.field_period_px, path
+
+
+# ---------------------------------------------------------------------------
+# Layer motion
+# ---------------------------------------------------------------------------
+
+def test_terrain_frames_are_the_field_displaced_by_drift_and_jitter():
+    """With only the terrain on, every frame is the PSF- and pixel-filtered field read at x - (v_res t + j(t)), episodes included.
+
+    The reference is an independent code path: the direct series sum of the
+    filtered field at the pixel centres, against the renderer's FFT window,
+    transfer function and decimation. Tolerance 1e-6 sigma (rounding of
+    sums of about 1e5 terms of a field of 200 sigma).
+    """
+    cfg = small_config(cloud__layer_count_probs=[1.0, 0.0, 0.0], motion__episode_counts=[2])
+    sc = L.build_scene(cfg, 1)
+    assert sc.jitter.std() > 0 and sc.episode_start.size == 2
+    bg = L.render_scene(sc, BACKGROUND_ONLY, keep_parts=True).parts["background"] / 16.0
+    c = sc.terrain_render
+    fy, fx = fl.rfft_freqs(c.shape[0], sc.render_oversample)
+    cf = c * fl.psf_pixel_transfer(fy, fx, sc.psf_sigma)
+    yy, xx = np.mgrid[0:64, 0:64].astype(float)
+    d = sc.terrain_disp
+    frames = sorted({0, 7, 15} | {int(x) for x in sc.episode_start})     # at least one frame in each episode
+    for t in frames:
+        direct = fl.evaluate_at_points(cf, cfg.render.field_period_px, yy - d[t, 0], xx - d[t, 1],
+                                       sc.render_oversample / 2.0)
+        np.testing.assert_allclose(bg[t], direct, atol=1e-6)
+
+
+def _rigid_check(bg: np.ndarray, delta: np.ndarray, t: int) -> None:
+    """Frame ``t`` equals frame 0 moved by the whole-pixel ``delta`` (row, col), inside the overlap."""
+    dy, dx = (int(round(v)) for v in delta)
+    assert np.allclose(delta, (dy, dx), atol=1e-12)
+    h, w = bg.shape[1:]
+    a = bg[t][max(dy, 0):h + min(dy, 0), max(dx, 0):w + min(dx, 0)]
+    b = bg[0][max(-dy, 0):h + min(-dy, 0), max(-dx, 0):w + min(-dx, 0)]
+    np.testing.assert_allclose(a, b, atol=1e-8)
+
+
+def test_terrain_and_each_cloud_layer_move_rigidly():
+    """With one layer on at a time, frame t is frame 0 displaced by that layer's recorded motion.
+
+    The jitter is set to a fractional constant and the velocities so that
+    d(t) - d(0) is a whole number of pixels at the frames tested while every
+    d(t) itself is fractional; frame t must then equal frame 0 moved by
+    whole pixels to rounding (1e-8 sigma), which no interpolating renderer
+    does. Each layer is checked over flat terrain, the terrain under no cloud.
+    """
+    cfg = small_config(cloud__layer_count_probs=[0.0, 0.0, 1.0], cloud__coverage=[0.5, 0.5])
+    sc = next(s for s in (L.build_scene(cfg, i) for i in range(10)) if len(s.layers) == 2)
+    sc.jitter = np.tile(np.array([[0.37, -0.21]]), (cfg.n_frames, 1))
+    sc.terrain_velocity = np.array([0.25, -0.5])
+    sc.layers[0].velocity = np.array([-0.5, 0.25])
+    sc.layers[1].velocity = np.array([0.75, 0.5])
+    off = dict(targets=False, hot_pixels=False, hits=False, noise=False)
+    cases = [(L.RenderSwitches(cloud_layers=(), **off), sc.terrain_disp)]
+    for k in range(2):
+        cases.append((L.RenderSwitches(terrain_texture=False, cloud_layers=(k,), **off), sc.layer_disp(k)))
+    for sw, d in cases:
+        bg = L.render_scene(sc, sw, keep_parts=True).parts["background"] / 16.0
+        assert bg.std() > 1.0                        # the layer is in view
+        for t in (4, 12):
+            _rigid_check(bg, d[t] - d[0], t)

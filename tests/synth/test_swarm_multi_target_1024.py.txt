@@ -1,7 +1,7 @@
 """Tests for the multi-target chip-aware swarm generator (spec §6).
 
 Covers the five required tests from
-documents/history/specs/multi_target_swarm_1024x1024x64_dataset_spec.md §6:
+Specs/history/multi_target_swarm_1024x1024x64_dataset_spec.md §6:
 
 - 6.1: test_swarm_chip_aware_n_distribution
 - 6.2: test_swarm_chip_aware_empty_fraction

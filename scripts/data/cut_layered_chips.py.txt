@@ -1,0 +1,22 @@
+"""Cut one chip per layered scene (spec_0003 D8) from a YAML config, e.g. configs/data/layered_128_v2.yaml.
+
+Thin wrapper around ``localizer.synth.layered_chips.main``. BLAS is held to
+one thread per process before NumPy loads, so each worker uses one core and
+the worker count alone sets the parallelism. Run with ``--help`` for the
+arguments.
+
+Usage:
+    python scripts/data/cut_layered_chips.py --config configs/data/layered_128_v2.yaml \
+        --source-dir <root>/layered_v2_512x512x64_sample --out-dir <root>/layered_v2_128x128x64_sample \
+        --workers 8 --run-dir <run>/chips
+"""
+
+import os
+
+for _var in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
+    os.environ.setdefault(_var, "1")
+
+from localizer.synth.layered_chips import main  # noqa: E402
+
+if __name__ == "__main__":
+    main()

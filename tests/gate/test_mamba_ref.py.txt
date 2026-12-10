@@ -9,8 +9,9 @@ Coverage:
 * ``test_gpu_parity_vs_cuda_kernel`` (marked ``gpu``) compares against the
   fused CUDA kernel; it runs in Phase 3 validation on a CUDA node with
   ``mamba_ssm`` installed and is skipped otherwise;
-* the checkpoint test loads every Mamba submodule group of the shipped gate
-  checkpoint ``$LSL_CKPT_ROOT/gate_A_stem2_bs1_ep42.safetensors`` (or ``.pth``) (skipped if that
+* the checkpoint test loads every Mamba submodule group of the shipped
+  checkpoint of the Stage 1 region-proposal model,
+  ``$LSL_CKPT_ROOT/gate_A_stem2_bs1_ep42.safetensors`` (or ``.pth``) (skipped if that
   file is absent; override the path with the ``MAMBA_REF_CKPT`` environment
   variable).
 
@@ -51,7 +52,7 @@ from localizer.gate.mamba_ref import Mamba  # noqa: E402
 # expand and (for the dt_init_std blocks) dt_scale; the remaining entries
 # exercise the other mamba_simple constructor arguments.
 REPO_CONFIGS: list[dict[str, Any]] = [
-    {"d_model": 64, "d_state": 16, "d_conv": 4, "expand": 2},  # v0.6 Arm 2 / v0.10 gate stage 2
+    {"d_model": 64, "d_state": 16, "d_conv": 4, "expand": 2},  # v0.6 Arm 2 / v0.10 Stage 1, stage 2
     {"d_model": 64, "d_state": 16, "d_conv": 4, "expand": 2, "dt_scale": 0.001 * 2.0},
     {"d_model": 128, "d_state": 16, "d_conv": 4, "expand": 2},
     {"d_model": 512, "d_state": 16, "d_conv": 4, "expand": 2, "dt_scale": 0.001 * 32 ** 0.5},
@@ -68,7 +69,7 @@ DEFAULT_CKPT_NAME = "gate_A_stem2_bs1_ep42.safetensors"
 
 
 def _default_ckpt() -> Path:
-    """Return the shipped gate checkpoint path (may not exist)."""
+    """Return the shipped Stage 1 checkpoint path (may not exist)."""
     if os.environ.get("MAMBA_REF_CKPT"):
         return Path(os.environ["MAMBA_REF_CKPT"])
     return Path(os.environ.get("LSL_CKPT_ROOT", "")) / DEFAULT_CKPT_NAME
@@ -429,7 +430,7 @@ def _infer_cfg(group: dict[str, torch.Tensor]) -> dict[str, Any]:
 
 
 def test_real_checkpoint_groups_load_strict(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Every Mamba group of a real gate checkpoint loads with strict=True and
+    """Every Mamba group of a real Stage 1 checkpoint loads with strict=True and
     runs a finite forward pass; when mamba_ssm is importable, the trained
     weights also match the CPU-patched mamba_inner_ref to 1e-5."""
     path = _default_ckpt()

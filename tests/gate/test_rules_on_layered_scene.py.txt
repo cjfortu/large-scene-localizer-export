@@ -1,0 +1,102 @@
+"""The two non-learned baselines of spec_0002 D13 on a scene of the layered generator itself.
+
+``test_registered_median.py`` and ``test_one_frame_contrast.py`` test the
+baselines on scenes built inside those tests. This file runs the median over
+time on a cloud-free layered scene with the sensor artifacts and targets
+switched off, so that spec section 6's "the median over time returns a
+zero-mean residual both ways, and the lined-up way recovers the recorded
+terrain displacement within a stated tolerance, episodes included" is shown
+on the dataset's own renderer, with the recorded terrain motion as the
+known shifts. "Both ways" is with the frames as they come (no shift) and
+with each frame registered by the measured global sub-pixel shift.
+"""
+
+from __future__ import annotations
+
+import numpy as np
+
+from localizer.gate import registered_median as rgm
+from localizer.synth import layered as L
+
+from tests.synth.layered_helpers import REPO, small_config
+
+ONLY_TERRAIN_AND_NOISE = L.RenderSwitches(targets=False, hot_pixels=False, hits=False)
+
+
+def _scene():
+    """A 128 x 128 x 32 cloud-free layered scene with two jitter episodes, terrain and read noise only."""
+    cfg = small_config(image_size=[128, 128], n_frames=32, render__field_period_px=256,
+                       cloud__layer_count_probs=[1.0, 0.0, 0.0], motion__episode_counts=[2])
+    sc = L.build_scene(cfg, 1)
+    assert sc.episode_start.size == 2
+    return sc, L.render_scene(sc, ONLY_TERRAIN_AND_NOISE).volume
+
+
+def _config() -> rgm.RegisteredMedianConfig:
+    """The shipped baseline config."""
+    return rgm.load_config(REPO / "configs" / "gate" / "registered_median.yaml")
+
+
+def test_registration_recovers_the_recorded_terrain_motion():
+    """Measured shifts equal the recorded d(t) - d(ref) within 0.05 px RMS, episode frames included.
+
+    0.05 px is ten times the noise-free floor measured for the baseline
+    (0.003 to 0.005 px) and five times its error on noisy textured test
+    scenes of 512 px (0.0055 px RMS), allowing for a frame of 128 px with a
+    quarter of the pixels to correlate. The episode frames are also checked
+    on their own against the same bound, since their shifts are the largest.
+    """
+    sc, vol = _scene()
+    cfg = _config()
+    d = rgm.estimate_shifts(vol, cfg)
+    ref = cfg.reference_index(vol.shape[0])
+    true = sc.terrain_disp - sc.terrain_disp[ref]
+    err = np.sqrt(np.sum((d - true) ** 2, axis=1))
+    assert float(np.sqrt(np.mean(err ** 2))) < 0.05
+    ep = sc.jitter_sigma > sc.steady_jitter_sigma_px
+    assert ep.any() and float(np.sqrt(np.mean(err[ep] ** 2))) < 0.05
+
+
+def _check_zero_mean(res: rgm.RegisteredMedianResult, n_voxels: int, rms_hi: float) -> None:
+    """Residual over valid voxels, in sigma: mean within 5 * 3 / sqrt(N), RMS within [sqrt(1 - 2/16) - 0.01, rms_hi].
+
+    Mean bound: 5 standard errors of a mean of N valid voxels of unit
+    variance, widened 3x for the correlation that the shared median
+    introduces between frames. RMS lower bound: a frame that is one of n >=
+    16 median inputs, 16 sqrt(1 - 2/n) counts (the per-voxel bound derived for this residual).
+    """
+    r = res.residual[res.valid] / 16.0
+    n = r.size
+    assert n > 0.5 * n_voxels
+    assert abs(float(r.mean())) < 15.0 / np.sqrt(n)
+    rms = float(np.sqrt(np.mean(r.astype(np.float64) ** 2)))
+    assert np.sqrt(1 - 2 / 16) - 0.01 < rms < rms_hi
+
+
+def test_lined_up_median_residual_is_zero_mean_noise():
+    """Registered by the measured shifts, the residual on terrain and noise has mean ~0 and RMS ~1 sigma.
+
+    RMS upper bound: 16 sqrt(1 + pi/(2 n)) counts for a frame that is one of
+    n >= 16 median inputs, plus 0.1 sigma for the spline's error on the
+    dataset's sharp-edged terrain (measured 0.05 sigma on these scenes in
+    test_layered_render).
+    """
+    _, vol = _scene()
+    _check_zero_mean(rgm.registered_median(vol, _config()), vol.size, np.sqrt(1 + np.pi / 32) + 0.1)
+
+
+def test_median_as_the_frames_come_is_zero_mean():
+    """With no shift applied, the residual of the median over time is zero-mean; its RMS carries the terrain's motion.
+
+    The same mean bound as with registration. The RMS is not bounded near the noise:
+    the terrain moves by the drift and the jitter, and an unaligned median
+    leaves the terrain's gradient times that motion. The upper bound, 6
+    sigma, is the residual of a terrain std of at most 20 sigma at the
+    small config's PSF moved by at most about 1 px in the episode frames;
+    measured on this scene it is 2.17 sigma (terrain std 14.1 sigma, two
+    episodes at 0.69 and 0.59 px), against 0.99 with registration.
+    """
+    sc, vol = _scene()
+    res = rgm.registered_median(vol, _config(), shifts=np.zeros((vol.shape[0], 2)))
+    np.testing.assert_array_equal(res.shifts, 0.0)
+    _check_zero_mean(res, vol.size, 6.0)

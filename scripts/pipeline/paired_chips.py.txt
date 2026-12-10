@@ -1,0 +1,74 @@
+"""Paired chip table of two system evaluations over the same scenes.
+
+Reads two ``--chips-out`` files of ``lsl-system-eval`` (for example the Stage 1
+region-proposal model A and the registered-residual region-proposal method) and
+counts, over all scenes, the target-occupied chips proposed by both, by A only,
+by B only, and by neither;
+the same four counts for chips with no target; and, for chips both propose,
+how many the classifier judged differently. The classifier sees the same crop
+whichever region-proposal method sent it, so that last count is a consistency
+check and should be 0.
+
+  python scripts/pipeline/paired_chips.py --a gate_chips.json --b rr_chips.json \\
+      --out paired_chips.json
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+
+from localizer.pipeline.proposers import paired_chip_table
+
+
+def _records(path: str, label: str | None) -> tuple[str, list[dict]]:
+    """Return ``(run label, chip records)`` from a ``--chips-out`` file.
+
+    Args:
+        path: The file.
+        label: Run label to take; None takes the only one and fails if there
+            are several.
+    """
+    chips = json.loads(Path(path).read_text())["chips"]
+    if label is None:
+        if len(chips) != 1:
+            raise ValueError(f"{path} holds runs {sorted(chips)}; name one with the label option")
+        label = next(iter(chips))
+    if label not in chips:
+        raise ValueError(f"{path} has no run {label!r}; it holds {sorted(chips)}")
+    return label, chips[label]
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Write the paired table; see the module docstring.
+
+    Args:
+        argv: Argument list (default ``sys.argv[1:]``).
+
+    Returns:
+        Process exit code, 0 on success.
+    """
+    p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    p.add_argument("--a", required=True, help="chips file of region-proposal method A")
+    p.add_argument("--b", required=True, help="chips file of region-proposal method B")
+    p.add_argument("--a-label", default=None, help="run label inside --a (default: the only one)")
+    p.add_argument("--b-label", default=None, help="run label inside --b (default: the only one)")
+    p.add_argument("--out", required=True, help="output JSON path")
+    args = p.parse_args(argv)
+    la, ra = _records(args.a, args.a_label)
+    lb, rb = _records(args.b, args.b_label)
+    table = paired_chip_table(ra, rb)
+    payload = {"meta": {"a": {"file": args.a, "run": la}, "b": {"file": args.b, "run": lb},
+                        "a_only": f"proposed by {la} only", "b_only": f"proposed by {lb} only"},
+               "table": table}
+    out = Path(args.out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(payload, indent=2))
+    print(json.dumps(table, indent=2))
+    print(f"wrote {out}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

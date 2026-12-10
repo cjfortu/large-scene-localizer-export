@@ -1,36 +1,37 @@
-"""Honest per-cell (8x8) coverage re-score of v0.10 Stage-1 best_gate checkpoints.
+"""Per-cell (8x8) coverage re-score of v0.10 Stage-1 best_gate checkpoints on the native grid.
 
 INFERENCE-ONLY diagnostic (no training, no backward, no optimizer, no checkpoint
 or code-path mutation). Forward-passes the saved ``best_gate_model.pth`` for each
-arm over the SAME val set / threshold 0.5 / native low-res grid (32x128x128) the
+run over the SAME val set / threshold 0.5 / native low-res grid (32x128x128) the
 live pipeline uses, then scores coverage on an 8x8 = 64-cell grid (16x16
-prediction-voxel blocks), time-collapsed over the 32 frames -- holding the gate
-to its own decision resolution (no nearest-upsample-to-512 step).
+prediction-voxel blocks), time-collapsed over the 32 frames -- holding the Stage 1
+region-proposal model to its own decision resolution (no nearest-upsample-to-512 step).
 
 The checkpoints are EMA-averaged weights for B1/B2; they are loaded AS-IS (EMA is
 not re-applied -- the saved state_dict already is the EMA shadow).
 
 Cell rules (swept):
-  truth-positive cell: mask_hard has any target voxel in the 16x16 block at any frame.
+  ground-truth-positive cell: mask_hard has any target voxel in the 16x16 block at any frame.
   pred-positive cell : count of (sigmoid(logits)>0.5) voxels in the 16x16xT block
                        is >= k, for k in {1 (any), 2, 4, 8}.
 
 Reports, per checkpoint:
-  1. Caught-rate (honest cluster_recall analog): fraction of PRESENT scenes with
-     >=1 cell both truth- and pred-positive. Shown beside the logged cluster_recall.
-  2. Per-cell recall (strict): sum(truth&pred cells) / sum(truth cells) over present.
-  3. Per-cell FP load: absent scenes -> mean flagged cells (+ rate/64, p50, p95);
-     present scenes -> mean non-target cells flagged.
+  1. Scene-level recall (cluster_recall's analog on the native cell grid): fraction of
+     PRESENT scenes with >=1 cell both ground-truth- and pred-positive. Shown beside the logged
+     cluster_recall.
+  2. Per-cell recall: sum(ground-truth&pred cells) / sum(ground-truth cells) over present.
+  3. Per-cell false positives (FP) per scene: absent scenes -> mean cells predicted positive (+ rate/64, p50, p95);
+     present scenes -> mean non-target cells predicted positive.
   4. The above swept over k.
 
-Verification anchors (B1): identify the exact scenes saved as comp_1_ep33 (present)
+Verification against reference measurements (B1): identify the exact scenes saved as comp_1_ep33 (present)
 and comp_0_ep33 (absent) by matching the recomputed binarized prediction against
-the saved pred_{1,0}_ep33.npy, then dump their full 8x8 truth + pred grids.
+the saved pred_{1,0}_ep33.npy, then dump their full 8x8 ground-truth + pred grids.
 
 Needs a CUDA GPU for practical speed (Mamba kernels); data/run/checkpoint
 locations resolve under $LSL_DATA_ROOT / $LSL_RUNS_ROOT / $LSL_CKPT_ROOT:
   python scripts/gate/rescore_percell.py --gate-ckpt A=gate_A_stem2_bs1_ep42.safetensors --out rescore.json
-  (historical layout: --runs_dir <runs>/stage1_v0_10, scores A/B1/B2 and the B1 anchors)
+  (historical layout: --runs_dir <runs>/stage1_v0_10, scores A/B1/B2 and the B1 reference measurements)
 """
 
 from __future__ import annotations
@@ -123,7 +124,7 @@ def score_arm(arm: str, ckpt: Path, dataset, device) -> dict:
     absent_flagged = {k: [] for k in K_SWEEP}               # per-scene
     n_present = n_absent = 0
 
-    # For the anchor: recomputed binarized preds keyed by index, per label.
+    # For the reference measurement: recomputed binarized preds keyed by index, per label.
     recomputed = {}   # idx -> (label, pred_count_grid_anyvoxel, voxel_pos)
 
     for i in range(n):
@@ -135,7 +136,7 @@ def score_arm(arm: str, ckpt: Path, dataset, device) -> dict:
 
         truth_cnt = cell_counts(truth_vox)                  # (8,8) int
         pred_cnt = cell_counts(pred_vox)                    # (8,8) int
-        truth_cells = truth_cnt >= 1                        # any-voxel truth rule
+        truth_cells = truth_cnt >= 1                        # any-voxel ground-truth rule
 
         if label == 1:
             n_present += 1
@@ -233,7 +234,7 @@ def main() -> int:
     p.add_argument("--runs_dir", required=RUNS_REQUIRED,
                    help="run directory holding <arm>/models/*.pth; relative to the runs root, or absolute")
     p.add_argument("--gate-ckpt", action="append", default=None,
-                   help="score LABEL=PATH (or PATH) instead of the --runs_dir arms; relative "
+                   help="score LABEL=PATH (or PATH) instead of the --runs_dir runs; relative "
                         "paths resolve under the checkpoints root (repeatable)")
     p.add_argument("--out", required=True)
     add_root_args(p, ("data", "runs", "ckpt"))
@@ -271,7 +272,7 @@ def main() -> int:
         sc.pop("_recomputed", None)
         results[arm] = sc
         ck1 = sc["per_k"]["1"]
-        print(f"  {arm}: caught@any={ck1['caught_rate']:.3f} "
+        print(f"  {arm}: sceneRecall@any={ck1['caught_rate']:.3f} "
               f"(logged cR={sc['logged_cluster_recall']}) "
               f"cellRecall@any={ck1['per_cell_recall_strict']:.3f} "
               f"absentFlag@any mean={ck1['absent_cells_flagged']['mean']:.2f} "

@@ -1,0 +1,484 @@
+"""Tests for the per-scene linear predictor (background removal without training).
+
+Scenes are small and built here: white-noise frames tied by a known linear
+rule, a still textured scene under white read noise, and hand-written masks.
+Each numerical assertion states its tolerance and where it comes from;
+assertions on booleans, counts and bytes are exact.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import numpy as np
+import pytest
+from scipy import ndimage
+
+from localizer.gate.scene_predictor import (
+    N_NEIGHBOURS,
+    PredictorFit,
+    ScenePredictorConfig,
+    apply_predictor,
+    fit_predictor,
+    frames_with_residual,
+    load_config,
+    predictor_valid,
+)
+
+_REPO = Path(__file__).resolve().parents[2]
+_CONFIG_YAML = _REPO / "configs" / "gate" / "scene_predictor.yaml"
+SHIPPED = load_config(_CONFIG_YAML)
+WINDOW = SHIPPED.window_px
+HALF = WINDOW // 2                      # window half-size, px; the invalid frame border
+SIGMA = 16.0                            # read noise, counts (1 sigma); sensor fact
+GAP_PAIRS = ((1, 2), (2, 4), (4, 8))    # the gap pairs the method is run at, frames
+
+
+def _cfg(**over: object) -> dict:
+    """The shipped config as a mapping, with some fields replaced."""
+    base = {"window_px": 7, "n_samples": 250000, "sample_seed": 0, "chunk_samples": 25000}
+    base.update(over)
+    return base
+
+
+def _test_config(**over: object) -> ScenePredictorConfig:
+    """Shipped window, a small sample and small chunks so several chunks run."""
+    base = {"window_px": WINDOW, "n_samples": 20000, "sample_seed": 0, "chunk_samples": 1500}
+    base.update(over)
+    return ScenePredictorConfig(**base)
+
+
+def _direct_residual(volume: np.ndarray, valid: np.ndarray, fit: PredictorFit,
+                     offset: float) -> np.ndarray:
+    """Residual by direct 2D correlation, frame by frame, float64, NaN where not valid.
+
+    The slow reference for ``apply_predictor``: ``scipy.ndimage.correlate``
+    centres an odd kernel on the voxel, which is the weights' convention.
+    """
+    x = volume.astype(np.float64) - offset
+    x[~valid] = 0.0
+    n_frames = x.shape[0]
+    a, b = fit.gaps
+    out = np.full(x.shape, np.nan)
+    for t in range(b, n_frames - b):
+        pred = np.zeros(x.shape[1:])
+        for j, g in enumerate((-b, -a, a, b)):
+            pred += ndimage.correlate(x[t + g], fit.weights[j], mode="constant", cval=0.0)
+        out[t] = x[t] - pred
+    out[~predictor_valid(valid, fit.gaps, fit.window_px)] = np.nan
+    return out
+
+
+def _still_scene(rng: np.random.Generator, shape: tuple[int, int, int],
+                 texture_counts: float) -> np.ndarray:
+    """A still scene: one fixed texture in every frame plus white read noise.
+
+    The texture is white with standard deviation ``texture_counts`` around a
+    pedestal of 3000 counts; the read noise has sigma ``SIGMA``.
+    """
+    _, h, w = shape
+    texture = 3000.0 + rng.normal(0.0, texture_counts, (h, w))
+    return texture[None] + rng.normal(0.0, SIGMA, shape)
+
+
+# ---------------------------------------------------------------------------
+# Config
+# ---------------------------------------------------------------------------
+
+def test_shipped_config_values() -> None:
+    """The shipped YAML holds the method's values (exact)."""
+    assert SHIPPED == ScenePredictorConfig(window_px=7, n_samples=250000, sample_seed=0,
+                                           chunk_samples=25000)
+    assert SHIPPED.n_weights == 196
+    # The method's definition asks for at least 200,000 samples.
+    assert SHIPPED.n_samples >= 200000
+
+
+@pytest.mark.parametrize("field, value", [
+    ("window_px", 6), ("window_px", 0), ("window_px", -1), ("window_px", 7.0),
+    ("window_px", True),
+    ("n_samples", 0), ("n_samples", 1.5), ("n_samples", None),
+    ("sample_seed", -1), ("sample_seed", False), ("sample_seed", "0"),
+    ("chunk_samples", 0), ("chunk_samples", 2.0),
+])
+def test_config_rejects_bad_value(field: str, value: object) -> None:
+    """A bad field value raises and the message names the field."""
+    with pytest.raises(ValueError, match=field):
+        ScenePredictorConfig.from_mapping(_cfg(**{field: value}))
+
+
+def test_config_rejects_missing_and_unknown_keys(tmp_path: Path) -> None:
+    """A missing or unknown key raises and names it; a non-mapping file raises."""
+    m = _cfg()
+    del m["chunk_samples"]
+    with pytest.raises(ValueError, match="chunk_samples"):
+        ScenePredictorConfig.from_mapping(m)
+    with pytest.raises(ValueError, match="gaps"):
+        ScenePredictorConfig.from_mapping(_cfg(gaps=[1, 2]))
+    bad = tmp_path / "bad.yaml"
+    bad.write_text("- 7\n")
+    with pytest.raises(ValueError, match="mapping"):
+        load_config(bad)
+
+
+@pytest.mark.parametrize("gaps", [(2, 1), (0, 1), (1, 1), (1,), (1, 2, 3), (1.0, 2), (True, 2),
+                                  "12"])
+def test_bad_gaps_raise(gaps: object) -> None:
+    """Gaps must be a pair of ints with 1 <= a < b; the message names gaps."""
+    with pytest.raises(ValueError, match="gaps"):
+        frames_with_residual(10, gaps)          # type: ignore[arg-type]
+
+
+def test_bad_inputs_raise() -> None:
+    """Shape, dtype and finiteness are checked at the boundary, naming the problem."""
+    cfg = _test_config()
+    vol = np.zeros((9, 20, 20))
+    with pytest.raises(ValueError, match="3D"):
+        fit_predictor(vol[0], None, (1, 2), cfg)
+    with pytest.raises(ValueError, match="shape"):
+        fit_predictor(vol, np.ones((9, 20, 19), bool), (1, 2), cfg)
+    with pytest.raises(ValueError, match="bool"):
+        fit_predictor(vol, np.ones(vol.shape, np.uint8), (1, 2), cfg)
+    nan_vol = vol.copy()
+    nan_vol[4, 10, 10] = np.nan
+    with pytest.raises(ValueError, match="non-finite"):
+        fit_predictor(nan_vol, None, (1, 2), cfg)
+    # Too few frames for gaps (4, 8): no frame has all four neighbours.
+    with pytest.raises(ValueError, match="no predictable voxel"):
+        fit_predictor(vol, None, (4, 8), cfg)
+    # Frames smaller than the window: no voxel holds a full window.
+    with pytest.raises(ValueError, match="no predictable voxel"):
+        fit_predictor(np.zeros((9, 6, 6)), None, (1, 2), cfg)
+    with pytest.raises(ValueError, match="offset"):
+        apply_predictor(vol, None, _hand_fit(np.random.default_rng(0)), offset=float("nan"))
+
+
+# ---------------------------------------------------------------------------
+# Which voxels have a residual
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("gaps", GAP_PAIRS)
+def test_frames_with_residual_drops_first_and_last_b(gaps: tuple[int, int]) -> None:
+    """Exactly the first b and the last b frames have no residual (exact)."""
+    n_frames = 20
+    b = gaps[1]
+    got = frames_with_residual(n_frames, gaps)
+    assert got.dtype == bool and got.shape == (n_frames,)
+    expected = np.zeros(n_frames, bool)
+    expected[b:n_frames - b] = True
+    np.testing.assert_array_equal(got, expected)
+
+
+def test_frames_with_residual_short_scene() -> None:
+    """2 b + 1 frames leave one residual frame; 2 b leave none (exact)."""
+    np.testing.assert_array_equal(frames_with_residual(17, (4, 8)), np.arange(17) == 8)
+    assert not frames_with_residual(16, (4, 8)).any()
+    assert not frames_with_residual(1, (1, 2)).any()
+
+
+@pytest.mark.parametrize("gaps", GAP_PAIRS)
+def test_predictor_valid_all_valid_input(gaps: tuple[int, int]) -> None:
+    """All-valid input: the residual frames, minus the window_px // 2 border (exact)."""
+    shape = (18, 15, 13)
+    got = predictor_valid(np.ones(shape, bool), gaps, WINDOW)
+    expected = np.zeros(shape, bool)
+    expected[:, HALF:shape[1] - HALF, HALF:shape[2] - HALF] = True
+    expected &= frames_with_residual(shape[0], gaps)[:, None, None]
+    np.testing.assert_array_equal(got, expected)
+
+
+def test_predictor_valid_invalid_voxel_spreads_to_its_users() -> None:
+    """One invalid voxel removes its window in the frames that use it, and itself (exact).
+
+    The expected mask is built by brute force from the definition: for every
+    output voxel, check the own voxel and the four full windows.
+    """
+    shape = (9, 16, 17)
+    gaps = (1, 2)
+    valid = np.ones(shape, bool)
+    t0, y0, x0 = 4, 7, 9
+    valid[t0, y0, x0] = False
+    valid[1, 0, 3] = False                  # on the frame edge
+    got = predictor_valid(valid, gaps, WINDOW)
+
+    n_frames, h, w = shape
+    expected = np.zeros(shape, bool)
+    for t in range(n_frames):
+        for y in range(h):
+            for x in range(w):
+                ok = valid[t, y, x]
+                for g in (-2, -1, 1, 2):
+                    tt = t + g
+                    if not (0 <= tt < n_frames) or not (HALF <= y < h - HALF) \
+                            or not (HALF <= x < w - HALF):
+                        ok = False
+                        break
+                    ok &= bool(valid[tt, y - HALF:y + HALF + 1, x - HALF:x + HALF + 1].all())
+                expected[t, y, x] = ok
+    np.testing.assert_array_equal(got, expected)
+
+    # The same in words: frames t0 -/+ 1 and t0 -/+ 2 lose the 7x7 square around
+    # (y0, x0); frame t0 loses only the voxel itself.
+    square = np.zeros((h, w), bool)
+    square[y0 - HALF:y0 + HALF + 1, x0 - HALF:x0 + HALF + 1] = True
+    interior = predictor_valid(np.ones(shape, bool), gaps, WINDOW)
+    for t in (t0 - 2, t0 - 1, t0 + 1, t0 + 2):
+        assert not got[t][square & interior[t]].any()
+    assert not got[t0, y0, x0]
+    assert got[t0, y0, x0 + 1] and got[t0, y0 + 1, x0]
+
+
+# ---------------------------------------------------------------------------
+# Fit
+# ---------------------------------------------------------------------------
+
+def test_fit_recovers_a_known_linear_rule() -> None:
+    """Frame 2 of a 5-frame scene is a known weighting of four white-noise frames.
+
+    With gaps (1, 2) only frame 2 has all four neighbours, so every sample
+    comes from it. The neighbours are white noise of unit sigma on a pedestal
+    of 1000 counts, each with its own frame mean removed; the interior of
+    frame 2 is ``1000 + sum_j w_j (*) (x_j - 1000)`` plus white noise of sigma
+    1e-6, and its 3 px border (never a target, never a regressor) is set so
+    the frame's mean is 1000 too. The scene mean is then 1000 to float64
+    roundoff, so the rule holds exactly on the mean-removed scene. (With the
+    scene mean off by d, the rule would leave a constant ``d * (sum w - 1)``
+    that the fit absorbs into the weights: about 1e-4 per weight for d = 7e-3,
+    the mean of 20480 unit-variance voxels.)
+
+    Tolerances. Least squares on n = 58 x 58 = 3364 samples, p = 196 unknowns,
+    regressors of unit variance and residual noise e = 1e-6 gives each weight
+    a standard error of about e / sqrt(n - p) = 1.8e-8 (the mean error adds a
+    comparable term). ``atol = 1e-6`` is over 50 standard errors, and still
+    5 orders of magnitude below the weights' scale (0.1). The RMS fit residual
+    is ``e * sqrt((n - p) / n)``, with a relative sampling spread of
+    1 / sqrt(2 (n - p)) = 1.3 percent; 10 percent is 8 spreads.
+    """
+    rng = np.random.default_rng(7)
+    shape = (5, 64, 64)
+    gaps = (1, 2)
+    pedestal = 1000.0
+    noise = 1e-6
+    w_true = rng.normal(0.0, 0.1, (N_NEIGHBOURS, WINDOW, WINDOW))
+    z = rng.normal(0.0, 1.0, shape)
+    vol = pedestal + (z - z.mean(axis=(1, 2), keepdims=True))
+    pred = np.zeros(shape[1:])
+    for j, t in enumerate((0, 1, 3, 4)):
+        pred += ndimage.correlate(vol[t] - pedestal, w_true[j], mode="constant")
+    inner = (slice(HALF, shape[1] - HALF), slice(HALF, shape[2] - HALF))
+    frame2 = np.zeros(shape[1:])
+    frame2[inner] = pred[inner] + rng.normal(0.0, noise, pred[inner].shape)
+    border = np.ones(shape[1:], bool)
+    border[inner] = False
+    frame2[border] = -frame2[inner].sum() / border.sum()
+    vol[2] = pedestal + frame2
+
+    cfg = _test_config(n_samples=10000, chunk_samples=1000)
+    fit = fit_predictor(vol, None, gaps, cfg)
+    n_expected = (shape[1] - 2 * HALF) * (shape[2] - 2 * HALF)
+    # Fewer predictable voxels than n_samples: all are used and the count recorded.
+    assert fit.n_samples == n_expected == 3364
+    assert fit.gaps == gaps
+    assert fit.weights.shape == (N_NEIGHBOURS, WINDOW, WINDOW) and fit.weights.dtype == np.float64
+    np.testing.assert_allclose(fit.mean, pedestal, rtol=0, atol=1e-9)
+    np.testing.assert_allclose(fit.weights, w_true, rtol=0, atol=1e-6)
+    n, p = n_expected, cfg.n_weights
+    np.testing.assert_allclose(fit.rms_fit_residual, noise * np.sqrt((n - p) / n), rtol=0.10)
+
+
+def test_fit_mean_is_over_valid_voxels_only() -> None:
+    """Voxels outside valid (NaN here) do not enter the mean (float64 sum, atol 1e-9 counts)."""
+    rng = np.random.default_rng(3)
+    vol = 500.0 + rng.normal(0.0, SIGMA, (7, 24, 24))
+    valid = np.ones(vol.shape, bool)
+    valid[:, :, :3] = False
+    vol[~valid] = np.nan
+    fit = fit_predictor(vol, valid, (1, 2), _test_config())
+    np.testing.assert_allclose(fit.mean, np.mean(vol[valid]), rtol=0, atol=1e-9)
+
+
+def test_still_scene_residual_is_noise_at_the_level_the_weights_imply() -> None:
+    """A still scene under white read noise leaves residual noise of std sigma * sqrt(1 + sum w^2).
+
+    The scene is one white texture (std 2000 counts, so its power is 4e6
+    counts^2 per pixel, 6e4 times the read noise variance) repeated in every
+    frame. Any weights with ``sum_j w_j = delta`` reproduce it exactly, and
+    least squares picks the split with the least noise, close to 0.25 per
+    frame at the centre tap; the texture leaks into the residual only by the
+    shrinkage ``(sigma^2 / 4) / (P + sigma^2 / 4) = 1.6e-5`` in amplitude.
+    What is left is the frame's own noise minus the weighted noise of four
+    other frames, std ``sigma * sqrt(1 + sum w^2)``.
+
+    Tolerance 3 percent. The std is measured over 4 x 122 x 122 = 59536 voxels:
+    a relative sampling spread of 1 / sqrt(2 N) = 0.3 percent, at most about
+    0.6 percent after the correlation between frames that share neighbours.
+    The finite sample (n = 20000 of the 59536, p = 196) moves the residual
+    variance by order p / n = 1 percent, 0.5 percent in std, and the
+    estimation error of the weights times the 2000-count texture is of the
+    same order. 3 percent is several times their sum and far below the
+    25 percent between ``sigma * 1.118`` and the raw noise ``sigma``.
+    """
+    rng = np.random.default_rng(11)
+    shape = (8, 128, 128)
+    gaps = (1, 2)
+    vol = _still_scene(rng, shape, texture_counts=2000.0)
+    fit = fit_predictor(vol, None, gaps, _test_config())
+    residual, ok = apply_predictor(vol, None, fit)
+    assert int(ok.sum()) == 4 * 122 * 122
+    measured = float(np.std(residual[ok].astype(np.float64)))
+    implied = SIGMA * fit.noise_gain
+    np.testing.assert_allclose(measured, implied, rtol=0.03)
+    # The weights reproduce the still scene: they sum to 1 to the shrinkage
+    # above times a few (atol 1e-3), and the noise gain sits near the
+    # equal-split optimum sqrt(1.25) = 1.118 (rtol 3 percent, from the same
+    # sample-size terms as above).
+    np.testing.assert_allclose(fit.weights.sum(), 1.0, rtol=0, atol=1e-3)
+    np.testing.assert_allclose(fit.noise_gain, np.sqrt(1.25), rtol=0.03)
+    # Not NaN on any valid voxel, NaN on every other one.
+    assert np.isfinite(residual[ok]).all() and np.isnan(residual[~ok]).all()
+
+
+def test_fit_and_apply_are_deterministic() -> None:
+    """Same scene and seed give identical bytes; another seed draws another sample."""
+    rng = np.random.default_rng(5)
+    vol = _still_scene(rng, (9, 48, 48), texture_counts=300.0)
+    cfg = _test_config(n_samples=4000, chunk_samples=700)
+    fit_a = fit_predictor(vol, None, (1, 2), cfg)
+    fit_b = fit_predictor(vol.copy(), None, (1, 2), cfg)
+    assert fit_a.weights.tobytes() == fit_b.weights.tobytes()
+    assert fit_a.rms_fit_residual == fit_b.rms_fit_residual and fit_a.n_samples == 4000
+    res_a, _ = apply_predictor(vol, None, fit_a)
+    res_b, _ = apply_predictor(vol, None, fit_b)
+    assert res_a.tobytes() == res_b.tobytes()
+
+    # 4000 of 5 x 42 x 42 = 8820 predictable voxels: another seed picks
+    # another subset, so the least-squares weights change.
+    fit_c = fit_predictor(vol, None, (1, 2), _test_config(n_samples=4000, chunk_samples=700,
+                                                          sample_seed=1))
+    assert not np.array_equal(fit_c.weights, fit_a.weights)
+    # Chunk size changes only the summation order of the normal equations:
+    # the weights agree to float64 roundoff of a well-conditioned 196 x 196
+    # solve (atol 1e-9 on weights of order 0.1).
+    fit_d = fit_predictor(vol, None, (1, 2), _test_config(n_samples=4000, chunk_samples=4000))
+    np.testing.assert_allclose(fit_d.weights, fit_a.weights, rtol=0, atol=1e-9)
+
+
+def test_fit_accepts_integer_counts() -> None:
+    """A uint16 volume fits to the same weights as its float64 copy (float64 roundoff, atol 1e-9)."""
+    rng = np.random.default_rng(9)
+    vol = np.round(_still_scene(rng, (7, 40, 40), texture_counts=300.0)).astype(np.uint16)
+    cfg = _test_config(n_samples=3000)
+    fit_int = fit_predictor(vol, None, (1, 2), cfg)
+    fit_flt = fit_predictor(vol.astype(np.float64), None, (1, 2), cfg)
+    np.testing.assert_allclose(fit_int.weights, fit_flt.weights, rtol=0, atol=1e-9)
+    np.testing.assert_allclose(fit_int.mean, fit_flt.mean, rtol=0, atol=1e-9)
+
+
+# ---------------------------------------------------------------------------
+# Apply
+# ---------------------------------------------------------------------------
+
+def _hand_fit(rng: np.random.Generator, gaps: tuple[int, int] = (1, 2)) -> PredictorFit:
+    """A fit with random, asymmetric weights, so a flipped window would show."""
+    w = rng.normal(0.0, 0.1, (N_NEIGHBOURS, WINDOW, WINDOW))
+    return PredictorFit(weights=w, gaps=gaps, mean=100.0, n_samples=1, rms_fit_residual=0.0)
+
+
+@pytest.mark.parametrize("gaps", [(1, 2), (2, 4)])
+def test_fft_apply_equals_direct_correlation(gaps: tuple[int, int]) -> None:
+    """The FFT residual equals frame-by-frame ndimage.correlate on every valid voxel.
+
+    Frame size 37 x 45 is not a fast FFT length, so the padded grid is
+    exercised, and invalid voxels (holding NaN) sit inside the frame.
+
+    Tolerance. The FFT result is rounded to float32, a relative 2^-24 =
+    6e-8 of the value; float64 FFT roundoff on a 40 x 48 grid is near 1e-15
+    of the largest value. ``atol = 1e-6 * max|direct|`` is 16 float32
+    half-steps at that scale.
+    """
+    rng = np.random.default_rng(13)
+    shape = (11, 37, 45)
+    vol = 100.0 + rng.normal(0.0, SIGMA, shape)
+    valid = np.ones(shape, bool)
+    valid[3, 10:13, 20:22] = False
+    valid[:, :2, :] = False
+    vol[~valid] = np.nan
+    fit = _hand_fit(rng, gaps)
+    residual, ok = apply_predictor(vol, valid, fit, offset=90.0)
+    direct = _direct_residual(vol, valid, fit, offset=90.0)
+    np.testing.assert_array_equal(ok, predictor_valid(valid, gaps, WINDOW))
+    np.testing.assert_array_equal(np.isnan(residual), ~ok)
+    assert residual.dtype == np.float32 and residual.shape == shape
+    scale = float(np.max(np.abs(direct[ok])))
+    np.testing.assert_allclose(residual[ok], direct[ok], rtol=0, atol=1e-6 * scale)
+
+
+def test_apply_default_offset_is_fit_mean() -> None:
+    """offset=None uses fit.mean (bytes identical to passing it)."""
+    rng = np.random.default_rng(17)
+    vol = 100.0 + rng.normal(0.0, SIGMA, (7, 20, 20))
+    fit = _hand_fit(rng)
+    r_none, _ = apply_predictor(vol, None, fit)
+    r_mean, _ = apply_predictor(vol, None, fit, offset=fit.mean)
+    assert r_none.tobytes() == r_mean.tobytes()
+
+
+def test_apply_is_linear_with_offsets() -> None:
+    """apply(a + b, offset=oa + ob) == apply(a, offset=oa) + apply(b, offset=ob) on valid voxels.
+
+    The parts are a fitted scene and an independent additive part (a moving
+    blob plus noise), with NaN at the invalid voxels of both.
+
+    Tolerance. Each of the three outputs is rounded to float32, a relative
+    2^-24 = 6e-8; the sum of two rounded parts against the rounded whole
+    differs by at most about 3 half-steps of the largest value, plus float64
+    FFT roundoff near 1e-15 of it. ``atol = 1e-6 * max|r|`` is above 10 of
+    those half-steps.
+    """
+    rng = np.random.default_rng(19)
+    shape = (12, 40, 40)
+    part_a = _still_scene(rng, shape, texture_counts=300.0)
+    part_b = rng.normal(0.0, SIGMA, shape)
+    yy, xx = np.mgrid[0:shape[1], 0:shape[2]]
+    for t in range(shape[0]):
+        part_b[t] += 200.0 * np.exp(-((yy - 20) ** 2 + (xx - 5 - 2.5 * t) ** 2) / 2.0)
+    valid = np.ones(shape, bool)
+    valid[:, :, 36:] = False
+    valid[6, 15:18, 15:18] = False
+    part_a[~valid] = np.nan
+    part_b[~valid] = np.nan
+    fit = fit_predictor(part_a, valid, (2, 4), _test_config(n_samples=5000))
+    oa, ob = fit.mean, 7.0
+    r_ab, ok = apply_predictor(part_a + part_b, valid, fit, offset=oa + ob)
+    r_a, ok_a = apply_predictor(part_a, valid, fit, offset=oa)
+    r_b, ok_b = apply_predictor(part_b, valid, fit, offset=ob)
+    np.testing.assert_array_equal(ok, ok_a)
+    np.testing.assert_array_equal(ok, ok_b)
+    assert ok.any()
+    total = r_a[ok].astype(np.float64) + r_b[ok].astype(np.float64)
+    scale = float(np.max(np.abs(r_ab[ok])))
+    np.testing.assert_allclose(r_ab[ok].astype(np.float64), total, rtol=0, atol=1e-6 * scale)
+
+
+def test_apply_on_scene_too_short_returns_no_residual() -> None:
+    """A scene with fewer than 2 b + 1 frames: all NaN, nothing valid (exact)."""
+    rng = np.random.default_rng(23)
+    vol = rng.normal(0.0, SIGMA, (8, 20, 20))
+    residual, ok = apply_predictor(vol, None, _hand_fit(rng, (2, 4)))
+    assert not ok.any() and np.isnan(residual).all() and residual.shape == vol.shape
+
+
+def test_predictor_fit_rejects_bad_weights() -> None:
+    """A hand-built fit with a wrong weights shape or dtype raises, naming weights."""
+    with pytest.raises(ValueError, match="weights"):
+        PredictorFit(weights=np.zeros((3, 7, 7)), gaps=(1, 2), mean=0.0, n_samples=1,
+                     rms_fit_residual=0.0)
+    with pytest.raises(ValueError, match="weights"):
+        PredictorFit(weights=np.zeros((4, 6, 6)), gaps=(1, 2), mean=0.0, n_samples=1,
+                     rms_fit_residual=0.0)
+    with pytest.raises(ValueError, match="weights"):
+        PredictorFit(weights=np.zeros((4, 7, 7), np.float32), gaps=(1, 2), mean=0.0,
+                     n_samples=1, rms_fit_residual=0.0)
+    with pytest.raises(ValueError, match="gaps"):
+        PredictorFit(weights=np.zeros((4, 7, 7)), gaps=(2, 2), mean=0.0, n_samples=1,
+                     rms_fit_residual=0.0)

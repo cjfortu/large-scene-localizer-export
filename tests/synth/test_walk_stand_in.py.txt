@@ -1,0 +1,133 @@
+"""The stand-in end-to-end run's own pieces (``scripts/data/walk_stand_in.py``, brief_0019 section 4.3).
+
+The end-to-end run executes real scripts on real scenes, which the CPU
+suite cannot do in seconds; these tests hold what the end-to-end run
+computes itself: the facts it reads from a scene set, the chip configs it
+writes from the shipped ones, the split it reads from the configs, the
+stated wall of a smoke test, and that it refuses a used output folder
+before it runs anything.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import sys
+
+import numpy as np
+import pytest
+import yaml
+
+from tests.synth.layered_helpers import REPO
+
+SCRIPTS = REPO / "scripts" / "data"
+SMOKES = (REPO / "configs" / "segmenter" / "stand_in_raw.yaml", REPO / "configs" / "segmenter" / "stand_in_raw_a3_a1.yaml")
+
+
+def _module(name: str):
+    """A script under ``scripts/data/`` as a module."""
+    sys.path.insert(0, str(SCRIPTS))
+    if name in sys.modules:
+        return sys.modules[name]
+    spec = importlib.util.spec_from_file_location(name, SCRIPTS / f"{name}.py")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _fake_set(root, side: int, n_t: int, dataset: str = "stand_in_x"):
+    """A scene set folder with one scene's volume and a record holding only ``config_json``."""
+    for d in ("data_all", "scene_meta"):
+        (root / d).mkdir(parents=True)
+    np.save(root / "data_all" / "vid0_1.npy", np.zeros((n_t, side, side), dtype=np.uint16))
+    np.savez(root / "scene_meta" / "vid0_1.npz", config_json=np.asarray(json.dumps({"dataset": dataset})))
+    return root
+
+
+@pytest.mark.parametrize("side,cells", [(384, 3), (512, 4), (640, 5)])
+def test_chip_configs_take_the_scene_set_grid_and_name(tmp_path, side, cells):
+    """The end-to-end run's chip configs: cells_per_side = side / chip_px and the records' dataset name; the rest as shipped."""
+    w = _module("walk_stand_in")
+    facts = w.scene_facts(_fake_set(tmp_path, side, 48))
+    assert facts == {"n_frames": 48, "height": side, "width": side, "dataset": "stand_in_x", "n_scenes": 1}
+    chips, train = w.resolve_chip_configs(facts)
+    shipped_c = yaml.safe_load(w.SHIPPED["chips"].read_text())
+    shipped_t = yaml.safe_load(w.SHIPPED["train_chips"].read_text())
+    assert chips == {**shipped_c, "cells_per_side": cells, "source_dataset": "stand_in_x"}
+    assert train == {**shipped_t, "cells_per_side": cells, "source_datasets": ["stand_in_x"]}
+
+
+def test_a_side_off_the_chip_grid_is_refused(tmp_path):
+    """A scene side that is not a multiple of chip_px is refused before any step runs."""
+    w = _module("walk_stand_in")
+    with pytest.raises(ValueError, match="not a multiple of chip_px"):
+        w.resolve_chip_configs(w.scene_facts(_fake_set(tmp_path, 200, 16)))
+
+
+def test_a_record_without_config_json_is_refused(tmp_path):
+    """The chip cutters read the dataset name from config_json; the end-to-end run says so when a record lacks it."""
+    w = _module("walk_stand_in")
+    root = _fake_set(tmp_path, 128, 16)
+    np.savez(root / "scene_meta" / "vid0_1.npz", idx=np.asarray(0))
+    with pytest.raises(ValueError, match="config_json"):
+        w.scene_facts(root)
+
+
+def test_split_from_the_shipped_configs_keeps_the_splits_apart():
+    """Validation 0-3 from the smoke configs, training 4-11 from blocks A and B, none of them in a test range."""
+    w = _module("walk_stand_in")
+    train_cfg = yaml.safe_load(w.SHIPPED["train_chips"].read_text())
+    s = w.split_indices(train_cfg, yaml.safe_load(SMOKES[0].read_text()))
+    assert s == {"dev": [0, 3], "train": list(range(4, 12)), "skipped": []}
+    reserved = [r for r in train_cfg["excluded_index_ranges"] if r[0] > s["dev"][1]]
+    for lo, hi in reserved:
+        assert not set(range(lo, hi)) & (set(s["train"]) | set(range(s["dev"][0], s["dev"][1] + 1)))
+
+
+def test_a_skipped_scene_must_be_a_training_scene():
+    """Training scenes may be left out; a validation or test scene may not, and some training scene must remain."""
+    w = _module("walk_stand_in")
+    train_cfg = yaml.safe_load(w.SHIPPED["train_chips"].read_text())
+    smoke = yaml.safe_load(SMOKES[0].read_text())
+    s = w.split_indices(train_cfg, smoke, [7])
+    assert s["train"] == [4, 5, 6, 8, 9, 10, 11] and s["skipped"] == [7]
+    with pytest.raises(ValueError, match="not training scenes"):
+        w.split_indices(train_cfg, smoke, [2])
+    with pytest.raises(ValueError, match="no training scene"):
+        w.split_indices(train_cfg, smoke, list(range(4, 12)))
+
+
+def test_the_two_smoke_configs_differ_only_in_arm_and_run_name():
+    """A difference between the two smokes is a difference of input (as chips_m3_t10.yaml against chips_a3_t10.yaml)."""
+    a, b = (yaml.safe_load(p.read_text()) for p in SMOKES)
+    assert (a["arm"], b["arm"]) == ("raw", "raw_a3_a1")
+    assert {k: v for k, v in a.items() if k not in ("arm", "run_name")} == \
+        {k: v for k, v in b.items() if k not in ("arm", "run_name")}
+    assert a["num_epochs"] == 2
+
+
+def test_expected_wall_is_startup_plus_epochs_of_steps_and_a_dev_pass():
+    """10 s of process beyond 2 steps of 3 s and a 4 s validation pass; 2 intervals of 4 optimizer steps: 10 + 2 * (12 + 4) = 42 s."""
+    w = _module("walk_stand_in")
+    probe = {"seconds_per_step_mean": 3.0, "steps": 2, "dev_pass_seconds": 4.0, "steps_per_epoch": 4}
+    assert w.expected_wall(probe, 20.0, 2) == pytest.approx(42.0, abs=1e-12)
+
+
+def test_index_text():
+    """A run of indices is written as a range, anything else as a list."""
+    w = _module("walk_stand_in")
+    assert w.index_text([4, 5, 6, 7]) == "4-7"
+    assert w.index_text([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]) == "0-11"
+    assert w.index_text([1, 3, 4]) == "1,3,4"
+
+
+def test_a_used_output_folder_is_refused_before_anything_runs(tmp_path):
+    """The end-to-end run writes into an empty folder only; a folder holding anything stops it with no step run."""
+    w = _module("walk_stand_in")
+    out = tmp_path / "out"
+    out.mkdir()
+    (out / "walk.jsonl").write_text("")
+    with pytest.raises(SystemExit, match="not empty"):
+        w.main(["--scene-dir", str(tmp_path / "none"), "--out-dir", str(out)])
+    assert (out / "walk.jsonl").read_text() == ""

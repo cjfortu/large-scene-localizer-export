@@ -1,0 +1,526 @@
+"""The front end on scenes whose line of sight may follow a target: the pointing path in front.
+
+The method variants of ``front_end_arms`` were built for frames that arrive corrected
+for the sensor's own motion, so that the terrain is the motion with the
+least travel over a scene. In a target-following scene (rate-tracked pointing) the line of sight follows one
+target and every piece of scene content arrives displaced by ``-p(t)``, the
+pointing path, which a method is given beside the volume
+(``Specs/spec_0003_tracked_layered_dataset.md`` D7 and D11). This module
+runs the same components (``sensor_artifacts``, ``terrain_alignment``,
+``registered_median``, ``scene_predictor``), unchanged, with three
+properties added (``Specs/brief_0014_front_end_on_tracked_scenes.md``
+section 4):
+
+1. **The pointing path in front of the alignment.** Artifact correction runs
+   on the frames as they arrive (a hot pixel is fixed in the sensor). The alignment
+   then measures what is left once the pointing path is undone, and the
+   frames are registered by the sum of the two: each frame is resampled once.
+   The pointing path is undone by a whole-pixel shift of each frame and a
+   crop to the ground that every frame sees (``measure_shifts``), so the
+   frames the alignment measures are pixels of the frames themselves, never
+   resampled and never filled. After that the terrain is again the motion
+   with the least travel, which is the premise the alignment was approved on
+   (brief_0013 section 15.2; brief_0014 section 3). For a ground-stabilized
+   scene the path is zero, the crop is the whole frame, and the shifts are
+   the frozen alignment's, bit for bit.
+2. **Ground that not every frame sees.** The registered frames are held on a
+   canvas that holds every frame (``line_up_on_canvas``, the canvas of
+   ``registered_median``), not on the reference frame's grid, so no part of
+   any frame is dropped for lying outside it. A voxel gets a residual
+   wherever the variant has what it needs: for the median, ground seen by at
+   least ``min_valid_frames`` frames; for a predictor, its window in the four
+   neighbour frames.
+3. **Residuals in the sensor's frame.** Every variant returns its residual in
+   each frame's own coordinates, where the ground-truth mask and the chips are. The
+   median does so already (``registered_median`` samples the background back
+   at each frame's shift). A predictor's residual is formed on the canvas and
+   carried back to each frame by its shift (``to_sensor_frame``), a second
+   resampling of the residual (not of the frame); the cost of that is
+   measured by the scorer against the residual as formed on the canvas of
+   registered frames.
+
+Shift convention, as ``registered_median`` and ``terrain_alignment``:
+``shifts[t] = (d_row, d_col)`` with ``frame_t(y, x) ~= ref(y - d_row, x -
+d_col)``, so a point at frame position ``p`` sits at reference coordinates
+``p - d_t``. Scene content appears displaced by ``-p(t)``, so the pointing
+path alone gives ``d_t = -(p(t) - p(ref))``.
+
+Arrays follow ``(T, H, W)``: frames x rows x columns, counts unless stated.
+NumPy and SciPy; from the package only ``localizer.gate``.
+"""
+
+from __future__ import annotations
+
+import time
+from dataclasses import dataclass, field
+
+import numpy as np
+from scipy import ndimage
+
+from localizer.gate import front_end_arms as fe
+from localizer.gate import registered_median as rgm
+from localizer.gate import scene_predictor as sp
+from localizer.gate import sensor_artifacts as sa
+from localizer.gate import terrain_alignment as ta
+
+
+# ---------------------------------------------------------------------------
+# The pointing path
+# ---------------------------------------------------------------------------
+
+def check_pointing(pointing: np.ndarray, n_frames: int) -> np.ndarray:
+    """Validate a pointing path and return it as float64.
+
+    Args:
+        pointing: ``p(t)``, ``(T, 2)`` px ``(row, col)``, the line of sight's
+            displacement over the ground since frame 0; zero in every frame
+            of a ground-stabilized scene.
+        n_frames: The scene's frame count ``T``.
+
+    Returns:
+        float64 ``(T, 2)`` px.
+    """
+    p = np.asarray(pointing)
+    if p.shape != (n_frames, 2):
+        raise ValueError(f"pointing path must have shape ({n_frames}, 2) (frames, (row, col) px); "
+                         f"got {p.shape}")
+    if p.dtype == bool or not (np.issubdtype(p.dtype, np.integer) or np.issubdtype(p.dtype, np.floating)):
+        raise ValueError(f"pointing path must hold real numbers (px); got dtype {p.dtype}")
+    p = p.astype(np.float64)
+    if not np.isfinite(p).all():
+        raise ValueError("pointing path holds non-finite values")
+    return p
+
+
+def pointing_shifts(pointing: np.ndarray, reference_index: int) -> np.ndarray:
+    """The shifts the pointing path alone implies, relative to the reference frame.
+
+    Content appears displaced by ``-p(t)``, so frame ``t`` shows the
+    reference frame's content displaced by ``-(p(t) - p(ref))``. It leaves
+    the residual drift and jitter of the following, which the alignment
+    measures.
+
+    Args:
+        pointing: ``p(t)``, ``(T, 2)`` px.
+        reference_index: Index of the reference frame, int in ``[0, T)``.
+
+    Returns:
+        float64 ``(T, 2)`` px, zero at the reference frame.
+    """
+    p = check_pointing(pointing, np.asarray(pointing).shape[0])
+    if not 0 <= reference_index < p.shape[0]:
+        raise ValueError(f"reference_index must be in [0, {p.shape[0]}); got {reference_index}")
+    return -(p - p[reference_index])
+
+
+def common_ground(whole_px: np.ndarray, h: int, w: int) -> tuple[tuple[int, int], tuple[int, int]]:
+    """The window of reference coordinates that every frame covers after whole-pixel shifts.
+
+    Frame ``t`` shifted by ``k_t`` whole pixels covers reference coordinates
+    ``[-k_t, H - 1 - k_t]`` on each axis, so every frame covers
+    ``[max_t(-k_t), min_t(H - 1 - k_t)]``.
+
+    Args:
+        whole_px: ``(T, 2)`` int shifts ``k_t``, px.
+        h: Frame rows.
+        w: Frame columns.
+
+    Returns:
+        ``((r0, r1), (c0, c1))``: the half-open window ``[r0, r1) x [c0, c1)``
+        in reference coordinates.
+
+    Raises:
+        ValueError: When the frames share no ground.
+    """
+    k = np.asarray(whole_px, dtype=np.int64)
+    r0, r1 = int((-k[:, 0]).max()), int((h - k[:, 0]).min())
+    c0, c1 = int((-k[:, 1]).max()), int((w - k[:, 1]).min())
+    if r1 <= r0 or c1 <= c0:
+        raise ValueError(f"the frames share no ground after the pointing path's whole-pixel shifts: "
+                         f"rows [{r0}, {r1}), cols [{c0}, {c1}) of a {h} x {w} frame")
+    return (r0, r1), (c0, c1)
+
+
+@dataclass(frozen=True)
+class PointedAlignment:
+    """Output of ``measure_shifts``.
+
+    Attributes:
+        shifts: float64 ``(T, 2)`` px, the sum the frames are registered by,
+            relative to the reference frame (zero there).
+        pointing_shifts: float64 ``(T, 2)`` px, what the pointing path alone
+            implies (``pointing_shifts``).
+        whole_px: int64 ``(T, 2)`` px, the pointing shifts rounded to whole
+            pixels, by which each frame was cut before the measurement.
+        window: ``((r0, r1), (c0, c1))``, reference coordinates of the ground
+            every frame sees after ``whole_px`` (``common_ground``).
+        alignment: The frozen alignment's result on the cut frames; its
+            shifts are ``shifts - whole_px``.
+    """
+
+    shifts: np.ndarray
+    pointing_shifts: np.ndarray
+    whole_px: np.ndarray
+    window: tuple[tuple[int, int], tuple[int, int]]
+    alignment: ta.AlignmentResult
+
+
+def measure_shifts(frames: np.ndarray, pointing: np.ndarray,
+                   config: ta.TerrainAlignmentConfig) -> PointedAlignment:
+    """Line the frames up on the terrain with the pointing path in front.
+
+    Each frame is cut to the ground that every frame sees once it is moved by
+    the pointing path's shift rounded to whole pixels, ``k_t``: frame ``t``
+    contributes its rows ``[r0 + k_t, r1 + k_t)`` and columns likewise, the
+    window of ``common_ground``. A whole-pixel cut is an index operation, so
+    the alignment measures pixels of the frames themselves, with nothing
+    resampled and nothing filled in where a frame does not reach. What the
+    frozen alignment (``terrain_alignment.estimate_terrain_shifts``) measures
+    on the cut frames, ``r_t``, is what the pointing path left: its fraction
+    of a pixel, the residual drift and the jitter. Frame ``t`` of the cut
+    volume at pixel ``c`` is ``frame_t(c + r0 + k_t)`` and the reference
+    frame's is ``frame_ref(c + r0)`` (``k_ref = 0``), so
+    ``frame_t(y) ~= frame_ref(y - k_t - r_t)`` and the shift is the sum
+    ``d_t = k_t + r_t``.
+
+    With a zero path (a ground-stabilized scene, or the "measured" way of a
+    target-following one) the window is the whole frame and the shifts are the frozen
+    alignment's on the same frames, bit for bit.
+
+    Args:
+        frames: ``(T, H, W)`` counts, the frames the variants register (artifact-corrected).
+        pointing: ``p(t)``, ``(T, 2)`` px.
+        config: The alignment's config.
+
+    Returns:
+        The summed shifts and their parts.
+    """
+    v = ta._as_volume(frames)
+    n_t, h, w = v.shape
+    ref = config.reference_index(n_t)
+    s = pointing_shifts(check_pointing(pointing, n_t), ref)
+    k = np.rint(s).astype(np.int64)
+    (r0, r1), (c0, c1) = common_ground(k, h, w)
+    cut = np.empty((n_t, r1 - r0, c1 - c0), dtype=np.float64)
+    for t in range(n_t):
+        cut[t] = v[t, r0 + k[t, 0]:r1 + k[t, 0], c0 + k[t, 1]:c1 + k[t, 1]]
+    res = ta.estimate_terrain_shifts(cut, config)
+    return PointedAlignment(shifts=k.astype(np.float64) + res.shifts, pointing_shifts=s, whole_px=k,
+                            window=((r0, r1), (c0, c1)), alignment=res)
+
+
+# ---------------------------------------------------------------------------
+# The canvas, and back to the sensor's frame
+# ---------------------------------------------------------------------------
+
+def line_up_on_canvas(volume: np.ndarray, shifts: np.ndarray, spline_order: int, edge_margin_px: int,
+                      coefficients: np.ndarray | None = None
+                      ) -> tuple[np.ndarray, np.ndarray, tuple[int, int]]:
+    """Resample every frame once onto a canvas, in reference coordinates, that holds every frame.
+
+    ``aligned_t(c) = frame_t(c + origin + d_t)`` for each canvas pixel ``c``,
+    by B-spline interpolation with a mirror boundary, as
+    ``terrain_alignment.line_up``; the canvas is ``registered_median``'s,
+    the integer rectangle of reference coordinates that every frame's
+    footprint lies in. ``line_up`` holds the frames on the reference frame's
+    grid and drops whatever of a frame lies outside it, which in a target-following
+    scene is up to a fifth of the frame on each axis; here nothing is
+    dropped. On the reference grid the values equal ``line_up``'s, since the
+    same coefficients are sampled at the same points. A value is valid only
+    where its sample point lies at least ``edge_margin_px`` inside the frame.
+
+    Args:
+        volume: Frames ``(T, H, W)``, counts.
+        shifts: ``(T, 2)`` ``(d_row, d_col)`` px, finite.
+        spline_order: B-spline order, int in [1, 5].
+        edge_margin_px: Validity margin, px, int >= 0.
+        coefficients: ``terrain_alignment.spline_coefficients`` of these
+            frames at this order; default None computes them.
+
+    Returns:
+        ``(aligned, valid, origin)``: float32 ``(T, Hc, Wc)`` counts, NaN
+        where not valid; bool ``(T, Hc, Wc)``; and the reference coordinates
+        ``(row, col)`` of canvas pixel ``(0, 0)``, ints.
+    """
+    v = ta._as_volume(volume)
+    n_t, h, w = v.shape
+    d = np.asarray(shifts, dtype=np.float64)
+    if d.shape != (n_t, 2) or not np.isfinite(d).all():
+        raise ValueError(f"shifts must be finite with shape ({n_t}, 2); got shape {d.shape}")
+    coeffs = ta.spline_coefficients(v, spline_order) if coefficients is None else coefficients
+    if coeffs.shape != v.shape:
+        raise ValueError(f"coefficients shape {coeffs.shape} differs from the volume's {v.shape}")
+    origin, (hc, wc) = rgm._canvas_extent(d, h, w)
+    cy = np.arange(hc, dtype=np.float64) + origin[0]                 # reference rows of the canvas
+    cx = np.arange(wc, dtype=np.float64) + origin[1]
+    aligned = np.full((n_t, hc, wc), np.nan, dtype=np.float32)
+    valid = np.zeros((n_t, hc, wc), dtype=bool)
+    for t in range(n_t):
+        sy = cy + d[t, 0]                                            # frame rows sampled
+        sx = cx + d[t, 1]
+        rows = np.nonzero((sy >= edge_margin_px) & (sy <= h - 1 - edge_margin_px))[0]
+        cols = np.nonzero((sx >= edge_margin_px) & (sx <= w - 1 - edge_margin_px))[0]
+        if rows.size == 0 or cols.size == 0:
+            continue
+        r0, r1, c0, c1 = rows[0], rows[-1] + 1, cols[0], cols[-1] + 1
+        coords = np.stack(np.meshgrid(sy[r0:r1], sx[c0:c1], indexing="ij"))
+        aligned[t, r0:r1, c0:c1] = ndimage.map_coordinates(coeffs[t], coords, order=spline_order,
+                                                           mode="mirror", prefilter=False)
+        valid[t, r0:r1, c0:c1] = True
+    return aligned, valid, (int(origin[0]), int(origin[1]))
+
+
+def to_sensor_frame(residual: np.ndarray, valid: np.ndarray, shifts: np.ndarray, origin: tuple[int, int],
+                    frame_shape: tuple[int, int], spline_order: int, edge_margin_px: int
+                    ) -> tuple[np.ndarray, np.ndarray]:
+    """Carry a residual formed on the canvas back to each frame's own coordinates.
+
+    ``out_t(y, x) = R_t(y - d_row - origin_row, x - d_col - origin_col)``, by
+    B-spline interpolation of the canvas residual ``R_t``: the value at frame
+    pixel ``p`` is the residual of the canvas point ``p - d_t`` that frame
+    ``t``'s own pixel ``p`` was resampled to. Undefined canvas voxels enter as
+    0 before the prefilter (a residual's expected value), and a frame pixel is
+    valid only when every canvas voxel within ``(spline_order + 1) // 2 +
+    edge_margin_px`` of the four canvas pixels around its sample point is
+    defined: the rule ``registered_median`` applies to its background, so the
+    zero fill reaches no valid pixel by more than ``0.268 ** edge_margin_px``
+    of its size through the cubic prefilter's pole.
+
+    Args:
+        residual: ``(T, Hc, Wc)`` canvas residual, counts, any value where
+            ``valid`` is False.
+        valid: bool ``(T, Hc, Wc)``.
+        shifts: ``(T, 2)`` px, the shifts the canvas was made with.
+        origin: Reference coordinates ``(row, col)`` of canvas pixel ``(0, 0)``.
+        frame_shape: ``(H, W)`` of the frames.
+        spline_order: B-spline order, int in [1, 5].
+        edge_margin_px: Margin, px, int >= 0.
+
+    Returns:
+        ``(residual, valid)``: float32 ``(T, H, W)`` counts, NaN where not
+        valid, and bool ``(T, H, W)``.
+    """
+    r = np.asarray(residual)
+    m = np.asarray(valid, dtype=bool)
+    if r.ndim != 3 or m.shape != r.shape:
+        raise ValueError(f"residual and valid must be (T, Hc, Wc) of one shape; got {r.shape}, {m.shape}")
+    n_t, hc, wc = r.shape
+    h, w = frame_shape
+    d = np.asarray(shifts, dtype=np.float64)
+    if d.shape != (n_t, 2) or not np.isfinite(d).all():
+        raise ValueError(f"shifts must be finite with shape ({n_t}, 2); got shape {d.shape}")
+    gy = np.arange(h, dtype=np.float64)
+    gx = np.arange(w, dtype=np.float64)
+    reach = (spline_order + 1) // 2 + edge_margin_px
+    out = np.full((n_t, h, w), np.nan, dtype=np.float32)
+    ok_out = np.zeros((n_t, h, w), dtype=bool)
+    core = np.zeros((hc + 1, wc + 1), dtype=bool)
+    for t in range(n_t):
+        if not m[t].any():
+            continue
+        py = gy - d[t, 0] - origin[0]                                # canvas rows sampled
+        px = gx - d[t, 1] - origin[1]
+        if py[0] < 0 or px[0] < 0 or py[-1] > hc - 1 or px[-1] > wc - 1:
+            raise ValueError(f"frame {t}: shift {d[t].tolist()} reaches outside the canvas of "
+                             f"{hc} x {wc} at origin {origin}")
+        filled = np.where(m[t], r[t].astype(np.float64), 0.0)
+        coeffs = ndimage.spline_filter(filled, order=spline_order, mode="mirror") if spline_order > 1 \
+            else filled
+        coords = np.stack(np.meshgrid(py, px, indexing="ij"))
+        vals = ndimage.map_coordinates(coeffs, coords, order=spline_order, mode="mirror", prefilter=False)
+        core[:hc, :wc] = ndimage.minimum_filter(m[t], size=2 * reach + 1, mode="constant", cval=False)
+        iy = np.floor(py).astype(np.int64)
+        ix = np.floor(px).astype(np.int64)
+        ok = core[iy][:, ix] & core[iy + 1][:, ix] & core[iy][:, ix + 1] & core[iy + 1][:, ix + 1]
+        ok_out[t] = ok
+        out[t] = np.where(ok, vals, np.nan)
+    return out, ok_out
+
+
+def crop_to_reference_grid(canvas: np.ndarray, origin: tuple[int, int],
+                           frame_shape: tuple[int, int]) -> np.ndarray:
+    """The part of a canvas stack that lies on the reference frame's grid, ``[0, H) x [0, W)``.
+
+    It exists so a residual of registered frames made on the canvas can be set beside the
+    frozen front end's, which is held on that grid (brief_0014 section 6
+    item 7).
+
+    Args:
+        canvas: ``(T, Hc, Wc)`` any dtype.
+        origin: Reference coordinates of canvas pixel ``(0, 0)``; both <= 0,
+            since the reference frame lies on the canvas.
+        frame_shape: ``(H, W)``.
+
+    Returns:
+        ``(T, H, W)``, a view.
+    """
+    h, w = frame_shape
+    r0, c0 = -origin[0], -origin[1]
+    if r0 < 0 or c0 < 0 or r0 + h > canvas.shape[1] or c0 + w > canvas.shape[2]:
+        raise ValueError(f"the reference grid {h} x {w} is not inside the canvas {canvas.shape[1:]} at "
+                         f"origin {origin}")
+    return canvas[:, r0:r0 + h, c0:c0 + w]
+
+
+# ---------------------------------------------------------------------------
+# Running the variants
+# ---------------------------------------------------------------------------
+
+@dataclass
+class LinedResidual:
+    """A predictor variant's residual as formed, on the canvas in reference coordinates.
+
+    Attributes:
+        residual: float32 ``(T, Hc, Wc)`` counts, NaN where not valid.
+        valid: bool ``(T, Hc, Wc)``.
+        origin: Reference coordinates of canvas pixel ``(0, 0)``.
+    """
+
+    residual: np.ndarray
+    valid: np.ndarray
+    origin: tuple[int, int]
+
+
+@dataclass
+class PointedArmOutput:
+    """What one variant made of one scene, in each frame's own coordinates.
+
+    Attributes:
+        name: Variant name.
+        residual: float32 ``(T, H, W)`` counts, NaN where undefined.
+        valid: bool ``(T, H, W)``.
+        frames_with_residual: Frames holding at least one residual voxel.
+        seconds: Wall time of this variant's own removal and carrying back, s.
+        fit: The predictor's fit, or None for a median variant.
+        lined: For a predictor variant that registers the frames, its residual as
+            formed on the canvas, when ``keep_lined`` asked for it; else None.
+    """
+
+    name: str
+    residual: np.ndarray
+    valid: np.ndarray
+    frames_with_residual: int
+    seconds: float
+    fit: sp.PredictorFit | None = None
+    lined: LinedResidual | None = None
+
+
+@dataclass
+class PointedState:
+    """What the shared components fixed on one scene.
+
+    Attributes:
+        cleaning: The artifact-correction result, or None if no variant runs it.
+        shifts: float64 ``(T, 2)`` px the frames were registered by, or None.
+        shifts_given: True when the shifts were passed in, not measured.
+        alignment: ``measure_shifts``'s result when they were measured.
+        seconds: Wall time of each shared component, s (``clean``, ``align``,
+            ``line_up``).
+    """
+
+    cleaning: sa.CleaningResult | None = None
+    shifts: np.ndarray | None = None
+    shifts_given: bool = False
+    alignment: PointedAlignment | None = None
+    seconds: dict = field(default_factory=dict)
+
+
+def run_pointed_arms(volume: np.ndarray, pointing: np.ndarray, arms: tuple[fe.ArmSpec, ...],
+                     pieces: fe.PieceConfigs, shifts: np.ndarray | None = None,
+                     cleaning: sa.CleaningResult | None = None,
+                     keep_lined: bool = False) -> tuple[dict[str, PointedArmOutput], PointedState]:
+    """Run variants on one scene with its pointing path, each shared component once, every residual
+    in the sensor's frame.
+
+    Artifact correction runs on the frames as they arrive. The shifts are
+    measured on the artifact-corrected frames with the pointing path in front (``measure_shifts``)
+    unless given. A median variant is ``registered_median`` with those shifts,
+    whose canvas already holds every frame and whose residual is already in
+    each frame's coordinates. The predictor variants that register the frames
+    share one canvas of registered frames (``line_up_on_canvas``); each fits its
+    weights there with ``scene_predictor`` exactly as the frozen variant does on
+    the reference grid, and its residual is carried back to each frame
+    (``to_sensor_frame``). A variant that does not register the frames works on them
+    as they are, which is already the sensor's frame.
+
+    Passing a zero pointing path runs the "measured" way: the frozen
+    alignment on the whole frames.
+
+    Args:
+        volume: ``(T, H, W)`` counts, any real dtype.
+        pointing: ``p(t)``, ``(T, 2)`` px, the scene's pointing file.
+        arms: The variants to run (``front_end_arms.ArmSpec``).
+        pieces: The components' configs.
+        shifts: ``(T, 2)`` px to register with instead of measuring (the
+            "exact" runs pass the recorded terrain displacement); default
+            None measures them.
+        cleaning: The artifact correction of this same volume from an earlier
+            call, to reuse; default None runs the correction.
+        keep_lined: Also return the residual of each predictor variant that
+            registers the frames, as formed on the canvas; default False.
+
+    Returns:
+        ``(outputs, state)``: each variant's output by name, and the shared state.
+    """
+    v = rgm.as_volume(volume)
+    n_t, h, w = v.shape
+    p = check_pointing(pointing, n_t)
+    state = PointedState()
+    for a in arms:
+        if a.line_up and not a.clean:
+            raise ValueError(f"method variant {a.name}: registration without artifact correction is not "
+                             f"a variant of the table")
+    if any(a.clean for a in arms):
+        if cleaning is not None:
+            if cleaning.cleaned.shape != v.shape:
+                raise ValueError(f"cleaning shape {cleaning.cleaned.shape} differs from the volume's {v.shape}")
+            state.cleaning = cleaning
+        else:
+            t0 = time.perf_counter()
+            state.cleaning = sa.clean(v, pieces.cleaning)
+            state.seconds["clean"] = time.perf_counter() - t0
+    cleaned = state.cleaning.cleaned if state.cleaning is not None else v
+    if any(a.line_up for a in arms):
+        if shifts is None:
+            t0 = time.perf_counter()
+            state.alignment = measure_shifts(cleaned, p, pieces.alignment)
+            state.shifts = state.alignment.shifts
+            state.seconds["align"] = time.perf_counter() - t0
+        else:
+            d = np.asarray(shifts, dtype=np.float64)
+            if d.shape != (n_t, 2) or not np.isfinite(d).all():
+                raise ValueError(f"shifts must be finite with shape ({n_t}, 2); got {d.shape}")
+            state.shifts, state.shifts_given = d, True
+    canvas = None
+    if any(a.line_up and a.removal == "predictor" for a in arms):
+        t0 = time.perf_counter()
+        canvas = line_up_on_canvas(cleaned, state.shifts, pieces.alignment.spline_order,
+                                   pieces.alignment.edge_margin_px)
+        state.seconds["line_up"] = time.perf_counter() - t0
+    out = {}
+    for a in arms:
+        base = cleaned if a.clean else v
+        t0 = time.perf_counter()
+        if a.removal == "median":
+            d = state.shifts if a.line_up else np.zeros((n_t, 2))
+            res = rgm.registered_median(base, pieces.median, shifts=d)
+            o = PointedArmOutput(a.name, res.residual, res.valid, int(res.valid.any(axis=(1, 2)).sum()), 0.0)
+        elif a.line_up:
+            frames, ok, origin = canvas
+            frames = np.where(ok, frames, 0.0)
+            fit = sp.fit_predictor(frames, ok, a.gaps, pieces.predictor)
+            r_c, v_c = sp.apply_predictor(frames, ok, fit)
+            del frames
+            resid, rv = to_sensor_frame(r_c, v_c, state.shifts, origin, (h, w),
+                                        pieces.alignment.spline_order, pieces.alignment.edge_margin_px)
+            lined = LinedResidual(r_c, v_c, origin) if keep_lined else None
+            del r_c, v_c
+            o = PointedArmOutput(a.name, resid, rv, int(rv.any(axis=(1, 2)).sum()), 0.0, fit, lined)
+        else:
+            ok = np.ones(base.shape, dtype=bool)
+            fit = sp.fit_predictor(base, ok, a.gaps, pieces.predictor)
+            resid, rv = sp.apply_predictor(base, ok, fit)
+            o = PointedArmOutput(a.name, resid, rv, int(rv.any(axis=(1, 2)).sum()), 0.0, fit)
+        o.seconds = time.perf_counter() - t0
+        out[a.name] = o
+    return out, state

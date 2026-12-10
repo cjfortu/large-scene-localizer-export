@@ -1,0 +1,150 @@
+"""Tests of scripts/run/runlib.py: the settings, the pid check, and the epoch regex against the trainer's own lines."""
+
+from __future__ import annotations
+
+import os
+import subprocess
+import time
+from pathlib import Path
+
+import pytest
+import yaml
+
+from tests.run.conftest import REPO, runlib
+
+TRAINER = REPO / "src" / "localizer" / "segmenter" / "chip_train.py"
+EPOCH_DONE_FMT = '"[epoch %d] wall train=%.1fs dev=%.1fs"'
+STEP_FMT = '"[epoch %d] step %d/%d running loss=%.6g"'
+LOG_PREFIX = "2026-12-09 10:00:00,000 INFO localizer.segmenter.chip_train: "
+"""What logging.basicConfig in scripts/segmenter/train_chips.py puts before each message."""
+
+
+def test_shipped_settings_load():
+    """configs/run/run_tooling.yaml loads, with the values the conventions name: 300 s, 1200 s, 1.5."""
+    s = runlib.load_settings()
+    assert (s.poll_interval_s, s.silence_limit_s, s.wall_factor) == (300.0, 1200.0, 1.5)
+    assert s.poll_interval_s <= 300  # a line at least every five minutes
+
+
+@pytest.mark.parametrize("change,msg", [
+    ({"drop": "wall_factor"}, "missing keys"),
+    ({"set": {"walll_factor": 1.5}}, "unknown keys"),
+    ({"set": {"poll_interval_s": 0}}, "poll_interval_s"),
+    ({"set": {"max_checks": 0}}, "max_checks"),
+    ({"set": {"epoch_regex": r"\[epoch \d+\]"}}, "no capturing group"),
+    ({"set": {"epoch_regex": "([unclosed"}}, "does not compile"),
+])
+def test_bad_settings_fail_loud(tmp_path, change, msg):
+    """A missing or unknown key, a non-positive number, or an epoch regex without a group is refused by name."""
+    vals = yaml.safe_load(runlib.DEFAULT_SETTINGS.read_text())
+    if "drop" in change:
+        del vals[change["drop"]]
+    vals.update(change.get("set", {}))
+    p = tmp_path / "s.yaml"
+    p.write_text(yaml.safe_dump(vals))
+    with pytest.raises(ValueError, match=msg):
+        runlib.load_settings(p)
+
+
+def test_epoch_regex_matches_the_trainers_finished_epoch_line_only(tmp_path):
+    """The shipped regex finds the trainer's end-of-epoch line and not its step lines.
+
+    The epoch is the trainer's epoch count (one pass over the training set under
+    ``train_order: shuffle``; an interval of 225 optimizer steps under ``permutation_stream``).
+    The two format strings are read from chip_train.py, so the test fails if
+    the trainer's line changes under the regex.
+    """
+    src = TRAINER.read_text()
+    assert EPOCH_DONE_FMT in src and STEP_FMT in src
+    done = EPOCH_DONE_FMT.strip('"')
+    step = STEP_FMT.strip('"')
+    log = tmp_path / "job.log"
+    log.write_text("".join(LOG_PREFIX + ln + "\n" for ln in (
+        done % (11, 812.3, 95.1), step % (12, 40, 400, 0.25), step % (12, 80, 400, 0.24))))
+    s = runlib.load_settings()
+    assert runlib.last_epoch(log, s.epoch_regex, s.log_tail_bytes) == 11
+    log.write_text(LOG_PREFIX + step % (1, 1, 400, 0.5) + "\n")
+    assert runlib.last_epoch(log, s.epoch_regex, s.log_tail_bytes) is None
+    assert runlib.last_epoch(tmp_path / "absent.log", s.epoch_regex, s.log_tail_bytes) is None
+
+
+def test_last_epoch_scans_whole_log_when_tail_has_none(tmp_path):
+    """An epoch line before the tail window is still found, by the whole-file scan."""
+    log = tmp_path / "job.log"
+    log.write_text("[epoch 4] wall train=1.0s dev=1.0s\n" + "step line without an epoch\n" * 200)
+    assert runlib.last_epoch(log, r"\[epoch (\d+)\] wall train=", 64) == 4
+
+
+CMDLINE_WAIT_S = 5.0
+"""Longest wait, in seconds, for a new process's command line to appear in /proc; generous, so a loaded host does not fail the test."""
+
+
+def _wait_for_cmdline(pid: int, timeout_s: float = CMDLINE_WAIT_S) -> bytes:
+    """Wait, bounded, until ``/proc/<pid>/cmdline`` of a just-started process is non-empty, and return it.
+
+    Why: ``subprocess.Popen`` returns once the child has begun its exec, and the kernel
+    sets the new program's argument area a little later. A read of the command line in
+    between gets an empty one, and ``runlib.pid_state`` then calls the process foreign;
+    the test below failed about 1 run in 30 from this. It tests ``pid_state``'s verdicts,
+    not that instant, so it waits for the command line first.
+
+    Inputs: ``pid``, a live child of this process; ``timeout_s``, seconds, default
+    ``CMDLINE_WAIT_S``.
+    Returns: the raw command line (NUL-separated); ``b""`` at once where there is no
+    ``/proc`` (not Linux).
+    Raises: AssertionError naming the pid when the command line is still empty after
+    ``timeout_s``.
+    """
+    path = Path("/proc") / str(pid) / "cmdline"
+    if not path.parent.is_dir():
+        return b""
+    deadline = time.monotonic() + timeout_s
+    while True:
+        cmdline = path.read_bytes()
+        if cmdline or time.monotonic() >= deadline:
+            break
+        time.sleep(0.001)
+    assert cmdline, f"/proc/{pid}/cmdline still empty after {timeout_s} s"
+    return cmdline
+
+
+def test_pid_state_dead_zombie_foreign_alive():
+    """A reaped pid and a zombie are dead; a live process that is not the tooling is foreign; one that is, alive."""
+    gone = subprocess.Popen(["true"])
+    gone.wait()
+    assert runlib.pid_state(gone.pid, ("supervise_job.py",)) == "dead"
+    zombie = subprocess.Popen(["true"])
+    deadline = time.time() + 10
+    # Not waited for, so once it exits it stays a zombie of this process until
+    # reaped below. While it exits its state passes through others; wait, bounded,
+    # for the end state.
+    while runlib.pid_state(zombie.pid, ("true",)) != "dead" and time.time() < deadline:
+        time.sleep(0.01)
+    os.kill(zombie.pid, 0)  # the pid still exists (kill -0 succeeds on a zombie) ...
+    assert runlib.pid_state(zombie.pid, ("true",)) == "dead"  # ... and is counted dead
+    zombie.wait()
+    sleeper = subprocess.Popen(["sleep", "30"])
+    try:
+        _wait_for_cmdline(sleeper.pid)
+        assert runlib.pid_state(sleeper.pid, ("supervise_job.py",)) == "foreign"
+        assert runlib.pid_state(sleeper.pid, ("sleep",)) == "alive"
+    finally:
+        sleeper.kill()
+        sleeper.wait()
+
+
+def test_read_pid_fails_loud_on_garbage(tmp_path):
+    """A pidfile holding anything but one positive integer is refused, naming its content."""
+    p = tmp_path / "job.pid"
+    p.write_text("not-a-pid\n")
+    with pytest.raises(ValueError, match="not-a-pid"):
+        runlib.read_pid(p)
+    assert runlib.read_pid(tmp_path / "absent.pid") is None
+
+
+def test_layout_names_are_distinct_from_the_trainers_files():
+    """The launcher's record is not run_record.json, which train_chips.py writes into its own output folder."""
+    assert runlib.RECORD_FILE != "run_record.json"
+    src = (REPO / "scripts" / "segmenter" / "train_chips.py").read_text()
+    for name in runlib.LAUNCH_FILES:
+        assert f'"{name}"' not in src, name

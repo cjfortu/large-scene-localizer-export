@@ -1,7 +1,7 @@
 """Tests for the v2 grf_cluster multi-target swarm generator (spec §6).
 
 Covers the six required tests from
-documents/specs/multi_target_swarm_1024_v2_dataset_spec.md §6:
+Specs/multi_target_swarm_1024_v2_dataset_spec.md §6:
 
 - 6.1: test_swarm_grf_n_distribution
 - 6.2: test_swarm_grf_fraction_distribution_shape
@@ -145,7 +145,7 @@ def test_swarm_grf_fraction_distribution_shape(tmp_path: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
-# 6.3 -- field contiguity (non-empty chips form contiguous clusters)
+# 6.3 -- field contiguity (non-empty sampler grid cells form contiguous clusters)
 # ---------------------------------------------------------------------------
 
 def test_swarm_grf_field_contiguity(tmp_path: Path) -> None:

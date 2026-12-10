@@ -1,0 +1,1450 @@
+"""Cut the training chips of spec_0006: every occupied cell of a scene with its empties, indexed by chip (WS4 P4.3).
+
+``layered_v2_128x128x64`` holds one chip a scene, chip ``idx`` cut from scene
+``idx``. A learned stage that trains on it sees 1350 present chips. This
+script cuts many chips from each training scene into two sets indexed by
+chip, ``layered_v2_train_128x128x64`` (volume, mask, record, pointing file)
+and ``layered_v2_train_residual_128x128x64`` (the A1 and A3 residuals and
+their valid masks), so the training set can be about ten times larger while
+the validation and test chips stay as they are. Without it every
+consumer would cut its own cells, and two consumers would not train on the
+same chips.
+
+The cell rule (spec_0006 D3). From a present scene every occupied cell, and
+one empty cell drawn uniformly among its empty cells if it has one; from an
+absent scene one cell drawn uniformly among all cells. A cell is occupied
+when the scene's mask holds a ground-truth voxel in it in any frame
+(``localizer.synth.layered_chips.cell_occupancy``, the occupancy of
+``system_eval.target_chip_occ``). The draw is one uniform number ``u`` from
+``default_rng(SeedSequence([train_chip_seed, idx]))``, taken whatever the
+branch, and the pick among ``n`` cells in flat order is the cell at
+``floor(u * n)`` (``layered_chips._pick``). Branches, stored in each chip
+record's ``cell_branch``: ``occupied``, ``empty_of_present``,
+``absent_uniform``.
+
+The order (D4). Scenes in index order, block A then block B (in the
+committed config the scenes 600 to 2399 and the new scenes 3000 to 5999);
+within a scene its kept cells in row-major (flat) order; the chip index
+``j`` counts up through them from 0 with no gap. A chip's stem is ``vid{j}_{label}``, the
+label 1 exactly when the chip's own mask holds a ground-truth voxel (D1), so an
+empty cell of a present scene is a 0. ``j`` of a scene's first chip is the
+number of chips of every scene before it, so it is computed in two passes:
+the kept cells of every scene of an index range (``--block``) are counted first, then the scenes
+are cut in parallel each at its own offset. An index range's first ``j`` is the sum
+of the chips of the index ranges before it, read from their state files, so an
+index range cut after a stop gives the same files as one cut without it.
+
+An index range's life (spec_0006 Note 1): ``cut`` into a staging folder; ``check``
+(D7 checks 2 and 5 within the index range); ``block-files``, which puts the
+index range's ``chip_index_<block>.csv`` (its rows of ``chip_index.csv``) in each
+staged set's folder and lists every file of the index range there in
+``SHA256SUMS_<block>``; the copy to shared storage and the read-back past the page
+cache (the chain's); ``promote-record``, which writes
+``promotion_<block>.json`` (the chips, the counts, the class balance of the
+index range's masks, the lists and the read-back) only when every check passed;
+``done``, which marks the index range so it is never cut again. ``close`` joins
+the index files and lists of the done index ranges into each set's ``chip_index.csv`` and
+``SHA256SUMS`` (D7 check 6).
+
+What a chip holds:
+
+- ``layered_v2_train_128x128x64``: ``data_all/vid{j}_{label}.npy`` uint16
+  ``(T, chip_px, chip_px)`` the crop of the scene's volume; ``label_msk/vid{j}_{label}_mask.npy``
+  uint8 the same crop of the mask; ``pointing/vid{j}_{label}.npy`` float64
+  ``(T, 2)`` a byte copy of the scene's pointing file; ``scene_meta/vid{j}_{label}.npz``
+  the record of ``layered_chips.chip_record`` (spec_0003 D8's) with ``idx``
+  and ``label`` the chip's own (``j`` and its label) and ``j``,
+  ``scene_idx``, ``scene_label``, ``chip_stem``, ``block`` and
+  ``train_chip_seed`` added, and ``chip_config_json`` this config; written last.
+- ``layered_v2_train_residual_128x128x64``: ``data_a1/``, ``data_a3/``
+  ``float16`` ``(T, chip_px, chip_px)`` read-noise sigma, 0 where the method
+  variant has no residual, the slice of the scene's residual
+  (``residual_dataset.residual_chip``); ``front_end/vid{j}_{label}.npz``, the
+  record ``cut_residual_chips.residual_chip_record`` writes.
+
+Arrays follow ``(T, H, W)``: frames x rows x columns.
+
+Scenes without residuals (brief_0019 Note 1 item 2). The residual writer
+skips a scene the front end refuses and writes no residual file for it, so a
+provided scene set can hold scenes that have no residual record
+(``front_end/vid{idx}_{label}.npz`` absent under ``--residual-dir``). The
+cut with residuals leaves such a scene out: the counting pass and the cutting
+pass both skip it, so ``j`` stays contiguous over the scenes that are cut;
+each left-out scene is logged on one line, and ``cut.json`` records their
+indices and count (``scenes_left_out``, ``n_scenes_left_out``). A record
+present with a missing method variant's file, other method variants or
+another shape still raises. A cut in which no scene has a record raises:
+that is a wrong folder, not refusals. ``--no-residuals`` cuts the chip set
+alone, for the ``raw`` input configuration, whose model reads no residual:
+no residual set is read or written, and the chip set's files,
+``chip_index.csv`` and ``j`` are those of the cut with residuals over the
+same scenes. ``cut.json`` records which way an index range was cut
+(``residuals``), and ``check``, ``block-files``, ``promote-record`` and
+``close`` refuse an index range cut the other way.
+
+Usage (one index range; the chain is ``scripts/home/ws4_p4_3_chain.sh``):
+    python scripts/data/cut_training_chips.py cut --config configs/data/layered_v2_train_128.yaml --block A \\
+        --scene-dir $LSL_DATA_ROOT/layered_v2_512x512x64 --residual-dir $LSL_DATA_ROOT/layered_v2_residual_512x512x64 \\
+        --chip-out <stage>/layered_v2_train_128x128x64 --residual-out <stage>/layered_v2_train_residual_128x128x64 \\
+        --state-dir <run>/blocks --commit $(git rev-parse HEAD) --workers 8
+    python scripts/data/cut_training_chips.py check --config ... --block A --scene-dir ... --residual-dir ... \\
+        --chip-out ... --residual-out ... --state-dir <run>/blocks --workers 8
+    python scripts/data/cut_training_chips.py block-files --config ... --block A --chip-out ... --residual-out ... \\
+        --state-dir <run>/blocks --workers 8
+    python scripts/data/cut_training_chips.py promote-record --config ... --block A --state-dir <run>/blocks
+    python scripts/data/cut_training_chips.py done --config ... --block A --state-dir <run>/blocks --note "..."
+    python scripts/data/cut_training_chips.py close --config ... --state-dir <run>/blocks --out <run>/close
+    python scripts/data/cut_training_chips.py check-indices --config ... --indices 3000-3007
+
+Without residuals, ``--no-residuals`` takes the place of ``--residual-dir``
+and ``--residual-out`` on ``cut``, ``check``, ``block-files`` and ``smoke``,
+and is given to ``promote-record`` and ``close`` as well:
+    python scripts/data/cut_training_chips.py cut --config ... --block A --scene-dir ... --no-residuals \\
+        --chip-out <stage>/layered_v2_train_128x128x64 --state-dir <run>/blocks --commit ... --workers 8
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import hashlib
+import json
+import logging
+import os
+import shutil
+import sys
+import time
+from dataclasses import dataclass, fields
+from multiprocessing import Pool
+from pathlib import Path
+from typing import Any
+
+for _var in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
+    os.environ.setdefault(_var, "1")
+
+import numpy as np  # noqa: E402
+import yaml  # noqa: E402
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import check_training_chips as ctc  # noqa: E402
+import cut_residual_chips as crc  # noqa: E402
+
+from localizer.gate import residual_dataset as rd  # noqa: E402
+from localizer.synth import layered as L  # noqa: E402
+from localizer.synth import layered_chips as C  # noqa: E402
+from localizer.synth.layered_config import ConfigError  # noqa: E402
+
+logger = logging.getLogger("cut_training_chips")
+
+BRANCHES: tuple[str, ...] = ("occupied", "empty_of_present", "absent_uniform")
+"""The cell rule's branches (module docstring), as stored in a chip record's ``cell_branch``."""
+
+N_DRAWS = 1
+"""Uniform numbers each scene's draw takes, whatever its branch, so the cells
+depend on ``train_chip_seed``, the scene's index and its content only."""
+
+PROGRESS_SECONDS = 60.0
+"""A progress line at least this often, s (conventions 4.3 asks for one every five minutes)."""
+
+INDEX_COLUMNS: tuple[str, ...] = (
+    "j", "stem", "block", "scene_idx", "scene_label", "scene_stem", "scene_dataset", "cell_row", "cell_col",
+    "cell_flat", "origin_row", "origin_col", "label", "cell_branch", "mode", "n_layers", "n_truth_voxels",
+    "n_visible_targets", "holds_followed", "followed_target", "n_occupied_cells")
+"""Columns of ``chip_index.csv``, one row a chip in ``j`` order (spec_0006 D4); ``j`` first."""
+
+STATE_FILE = "done.json"
+INDEX_FILE = "chip_index.csv"
+CUT_FILE = "cut.json"
+CHECK_FILE = "check.json"
+BLOCK_FILES_FILE = "block_files.json"
+READBACK_LIST = "readback.sums"
+"""Names of an index range's files under ``<state>/<block>/``."""
+
+
+def block_list_name(block: str) -> str:
+    """``SHA256SUMS_<block>``: the index range's hash list in each set's folder."""
+    return f"SHA256SUMS_{block}"
+
+
+def block_index_name(block: str) -> str:
+    """``chip_index_<block>.csv``: the index range's rows of ``chip_index.csv`` in each set's folder."""
+    return f"chip_index_{block}.csv"
+
+
+def copy_check_name(dataset: str) -> str:
+    """``copy_check_<set>.json``: the read-back of one set's canonical copy, under ``<state>/<block>/``."""
+    return f"copy_check_{dataset}.json"
+
+
+def promotion_name(block: str) -> str:
+    """``promotion_<block>.json``: the index range's promotion record, under ``<state>/<block>/``."""
+    return f"promotion_{block}.json"
+
+
+def residual_record_path(residual_dir: Path, scene_stem: str) -> Path:
+    """The scene's residual record, ``<residual_dir>/front_end/<scene_stem>.npz``.
+
+    Its absence is what "the scene has no residuals" means (brief_0019 Note 1
+    item 2): the residual writer writes no file of a scene the front end
+    refused, and writes the record last for a scene it kept.
+    """
+    return Path(residual_dir) / rd.RECORD_DIR / f"{scene_stem}.npz"
+
+
+def residual_pair(residual_dir: Path | None, residual_out: Path | None) -> bool:
+    """True when a call reads and writes residuals, False when it reads and writes none.
+
+    Both None means the chip set alone (``--no-residuals``); both given means
+    the residual set too. One without the other would cut half a pair of
+    sets, so it raises.
+
+    Args:
+        residual_dir: The residual set of the scenes, or None.
+        residual_out: The residual chip set's folder, or None.
+
+    Raises:
+        ValueError: when exactly one of the two is None.
+    """
+    if (residual_dir is None) != (residual_out is None):
+        raise ValueError(f"residual_dir and residual_out are both given or both None (no residuals); got "
+                         f"residual_dir {residual_dir!s}, residual_out {residual_out!s}")
+    return residual_dir is not None
+
+
+def cut_residuals(bdir: Path) -> bool:
+    """Whether the index range under ``bdir`` was cut with residuals, from its ``cut.json``.
+
+    A ``cut.json`` written before the key existed holds no ``residuals``
+    member; every index range cut then read residuals, so its absence reads True.
+    """
+    return bool(json.loads((Path(bdir) / CUT_FILE).read_text()).get("residuals", True))
+
+
+def require_cut_mode(block: str, bdir: Path, residuals: bool) -> None:
+    """Refuse a subcommand whose residual mode is not the one the index range was cut in.
+
+    Without it an index range cut with ``--no-residuals`` could be checked, listed
+    or promoted as if it had a residual set (and fail on files that were
+    never meant to exist), or an index range cut with residuals could be promoted
+    without its residual set.
+
+    Args:
+        block: The index range's name, for the message.
+        bdir: The index range's state folder, holding ``cut.json``.
+        residuals: True when the subcommand was given the residual set,
+            False under ``--no-residuals``.
+
+    Raises:
+        RuntimeError: naming both modes when they differ.
+    """
+    was = cut_residuals(bdir)
+    if was != residuals:
+        how = {True: "with residuals", False: "without residuals (--no-residuals)"}
+        raise RuntimeError(f"block {block} was cut {how[was]} ({Path(bdir) / CUT_FILE}); this call asks for a block "
+                           f"cut {how[residuals]}")
+
+
+# ---------------------------------------------------------------------------
+# Config
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class TrainChipConfig:
+    """The training chip sets' config (spec_0006 D1 to D5; ``configs/data/layered_v2_train_128.yaml``).
+
+    Without it the grid, the seed, the refused scenes and the index ranges would be
+    constants in code, and a test could not cut small sets with the same code.
+
+    Attributes:
+        dataset: The chip set's folder name.
+        residual_dataset: The residual chip set's folder name.
+        source_datasets: Dataset names a scene's record may carry; any other
+            is refused.
+        train_chip_seed: First entry of every scene's ``SeedSequence``, int >= 0.
+        cells_per_side: Cells along each side of the grid, int >= 1.
+        chip_px: Side of a cell, px, int >= 1.
+        residual_arms: Method variants each scene's residual record must
+            hold, and each residual chip holds.
+        excluded_index_ranges: Half-open ``[start, stop)`` scene ranges that
+            give no chip (the validation and test scenes).
+        block_a: ``[start, stop)`` of block A's scenes.
+        block_b: ``[start, stop)`` of block B's scenes, after block A.
+        block_b_size: Scenes of one sub-range of block B, int >= 1.
+    """
+
+    dataset: str
+    residual_dataset: str
+    source_datasets: tuple[str, ...]
+    train_chip_seed: int
+    cells_per_side: int
+    chip_px: int
+    residual_arms: tuple[str, ...]
+    excluded_index_ranges: tuple[tuple[int, int], ...]
+    block_a: tuple[int, int]
+    block_b: tuple[int, int]
+    block_b_size: int
+
+    def __post_init__(self) -> None:
+        """Validate every value, naming the key and the value on failure."""
+        for key in ("dataset", "residual_dataset"):
+            v = getattr(self, key)
+            if not isinstance(v, str) or not v or "/" in v:
+                raise ConfigError(f"{key} must be a non-empty folder name; got {v!r}")
+        if self.dataset == self.residual_dataset:
+            raise ConfigError(f"dataset and residual_dataset must differ; both are {self.dataset!r}")
+        if not self.source_datasets or not all(isinstance(s, str) and s for s in self.source_datasets):
+            raise ConfigError(f"source_datasets must be a non-empty list of names; got {self.source_datasets!r}")
+        for key in ("train_chip_seed", "cells_per_side", "chip_px", "block_b_size"):
+            v = getattr(self, key)
+            lo = 0 if key == "train_chip_seed" else 1
+            if isinstance(v, bool) or not isinstance(v, int) or v < lo:
+                raise ConfigError(f"{key} must be an integer >= {lo}; got {v!r}")
+        if not self.residual_arms or not all(isinstance(a, str) and a.isalnum() for a in self.residual_arms):
+            raise ConfigError(f"residual_arms must be a non-empty list of method variant names; "
+                              f"got {self.residual_arms!r}")
+        for key in ("block_a", "block_b"):
+            _check_range(key, getattr(self, key))
+        for r in self.excluded_index_ranges:
+            _check_range("excluded_index_ranges", r)
+        if self.block_a[1] > self.block_b[0]:
+            raise ConfigError(f"block_a {list(self.block_a)} must end at or before block_b {list(self.block_b)} starts")
+        for name in ("block_a", "block_b"):
+            lo, hi = getattr(self, name)
+            for e0, e1 in self.excluded_index_ranges:
+                if lo < e1 and e0 < hi:
+                    raise ConfigError(f"{name} {[lo, hi]} overlaps the excluded range {[e0, e1]}")
+
+
+def _check_range(key: str, r: Any) -> None:
+    """Refuse anything but a pair of integers ``0 <= start < stop``."""
+    if (not isinstance(r, (tuple, list)) or len(r) != 2 or any(isinstance(x, bool) or not isinstance(x, int) for x in r)
+            or not 0 <= r[0] < r[1]):
+        raise ConfigError(f"{key} must hold [start, stop) integer ranges with 0 <= start < stop; got {r!r}")
+
+
+def config_from_dict(d: Any) -> TrainChipConfig:
+    """Build and validate a ``TrainChipConfig`` from a mapping (a parsed YAML file).
+
+    Args:
+        d: The mapping.
+
+    Returns:
+        The validated config.
+
+    Raises:
+        ConfigError: on a non-mapping, a missing or unknown key, or a bad
+            value, naming each.
+    """
+    if not isinstance(d, dict):
+        raise ConfigError(f"the training chip config must be a mapping; got {type(d).__name__}")
+    names = [f.name for f in fields(TrainChipConfig)]
+    missing = [n for n in names if n not in d]
+    unknown = sorted(str(k) for k in d if k not in names)
+    if missing:
+        raise ConfigError(f"the training chip config is missing key(s) {missing}")
+    if unknown:
+        raise ConfigError(f"the training chip config has unknown key(s) {unknown}")
+    v = dict(d)
+    v["source_datasets"] = tuple(v["source_datasets"] or ())
+    v["residual_arms"] = tuple(v["residual_arms"] or ())
+    v["excluded_index_ranges"] = tuple(tuple(r) if isinstance(r, list) else r
+                                       for r in (v["excluded_index_ranges"] or ()))
+    for k in ("block_a", "block_b"):
+        v[k] = tuple(v[k]) if isinstance(v[k], list) else v[k]
+    return TrainChipConfig(**v)
+
+
+def load_config(path: str | Path) -> TrainChipConfig:
+    """Read and validate the config from a YAML file."""
+    with open(path) as fh:
+        return config_from_dict(yaml.safe_load(fh))
+
+
+def config_json(cfg: TrainChipConfig) -> str:
+    """The config as sorted JSON, as stored in each chip record's ``chip_config_json``."""
+    return json.dumps({f.name: getattr(cfg, f.name) for f in fields(cfg)}, sort_keys=True)
+
+
+def blocks(cfg: TrainChipConfig) -> list[tuple[str, int, int]]:
+    """The index ranges in chip order: ``("A", start, stop)`` then ``("B01", ...)`` and on, each ``[start, stop)``.
+
+    Block B is split into sub-ranges of ``block_b_size`` scenes, the last
+    one shorter if the size does not divide block B.
+    """
+    out = [("A", cfg.block_a[0], cfg.block_a[1])]
+    lo, hi = cfg.block_b
+    starts = range(lo, hi, cfg.block_b_size)
+    width = max(2, len(str(len(starts))))
+    for k, s in enumerate(starts, 1):
+        out.append((f"B{k:0{width}d}", s, min(s + cfg.block_b_size, hi)))
+    return out
+
+
+def block_range(cfg: TrainChipConfig, name: str) -> tuple[int, int]:
+    """``[start, stop)`` of the named index range; a name not in ``blocks`` raises."""
+    for n, lo, hi in blocks(cfg):
+        if n == name:
+            return lo, hi
+    raise ValueError(f"no index range named {name!r}; index ranges are {[b[0] for b in blocks(cfg)]}")
+
+
+def check_index(cfg: TrainChipConfig, idx: int) -> None:
+    """Refuse a scene that may give no chip, before any file of it is read.
+
+    A validation scene (0 to 599) or a test one (2400 to 2999) cut into
+    a training chip would put a scored scene in the training set (spec_0006
+    D2, the roadmap's split rule).
+
+    Raises:
+        ValueError: naming the index and the excluded range or the index ranges.
+    """
+    for e0, e1 in cfg.excluded_index_ranges:
+        if e0 <= idx < e1:
+            raise ValueError(f"scene {idx} lies in the excluded range [{e0}, {e1}) and gives no training chip")
+    if not any(lo <= idx < hi for _, lo, hi in blocks(cfg)):
+        raise ValueError(f"scene {idx} lies in no block (A {list(cfg.block_a)}, B {list(cfg.block_b)})")
+
+
+# ---------------------------------------------------------------------------
+# The cell rule
+# ---------------------------------------------------------------------------
+
+def scene_draw(train_chip_seed: int, idx: int) -> float:
+    """The one uniform number in ``[0, 1)`` a scene's cells are drawn from."""
+    if idx < 0:
+        raise ValueError(f"scene index must be >= 0; got {idx}")
+    return float(np.random.default_rng(np.random.SeedSequence([int(train_chip_seed), int(idx)])).random(N_DRAWS)[0])
+
+
+def plan_cells(cfg: TrainChipConfig, idx: int, scene_label: int, occupancy: np.ndarray) -> list[tuple[int, str, int]]:
+    """The cells a scene gives, in row-major order (spec_0006 D3, D4).
+
+    A pure function of its inputs, so the rule is tested without scenes.
+
+    Args:
+        cfg: The config.
+        idx: Scene index; refused by ``check_index`` if it may give no chip.
+        scene_label: 1 for a target-present scene, 0 for absent.
+        occupancy: ``(cells_per_side, cells_per_side)`` bool, axes
+            ``(cell row, cell col)``, from ``layered_chips.cell_occupancy``.
+
+    Returns:
+        ``[(flat cell index, branch, chip label), ...]`` in flat order.
+
+    Raises:
+        ValueError: on an excluded index, a bad label or occupancy, a
+            present scene with no occupied cell, or an absent one with any.
+    """
+    check_index(cfg, idx)
+    if scene_label not in (0, 1):
+        raise ValueError(f"scene label must be 0 or 1; got {scene_label!r}")
+    occ = np.asarray(occupancy, dtype=bool)
+    if occ.shape != (cfg.cells_per_side, cfg.cells_per_side):
+        raise ValueError(f"occupancy must be ({cfg.cells_per_side}, {cfg.cells_per_side}); got {occ.shape}")
+    flat = occ.ravel()
+    occupied = np.flatnonzero(flat)
+    u = scene_draw(cfg.train_chip_seed, idx)
+    if scene_label == 0:
+        if occupied.size:
+            raise ValueError(f"scene {idx} is absent but cells {occupied.tolist()} hold ground truth")
+        return [(C._pick(np.arange(flat.size), u), "absent_uniform", 0)]
+    if not occupied.size:
+        raise ValueError(f"scene {idx} is present but no cell holds a ground-truth voxel")
+    kept = [(int(c), "occupied", 1) for c in occupied]
+    empties = np.flatnonzero(~flat)
+    if empties.size:
+        kept.append((C._pick(empties, u), "empty_of_present", 0))
+    return sorted(kept)
+
+
+# ---------------------------------------------------------------------------
+# Cutting
+# ---------------------------------------------------------------------------
+
+def _scene_dataset(record: dict[str, np.ndarray]) -> str:
+    """The dataset name a scene record carries in its config."""
+    return str(json.loads(str(record["config_json"]))["dataset"])
+
+
+def _read_scene(cfg: TrainChipConfig, idx: int, scene_dir: Path) -> tuple[int, dict, np.ndarray, np.ndarray]:
+    """Label, record, occupancy and mask of one scene, refusing it before reading if it may give no chip.
+
+    Returns:
+        ``(label, record, occupancy, mask)``: occupancy bool
+        ``(cells_per_side, cells_per_side)``; mask uint8 ``(T, H, W)``.
+    """
+    check_index(cfg, idx)
+    label = C.source_label(scene_dir, idx)
+    _, msk_s, rec_s = L.scene_paths(scene_dir, idx, label)
+    record = L.load_scene_record(rec_s)
+    ds = _scene_dataset(record)
+    if ds not in cfg.source_datasets:
+        raise ConfigError(f"scene {idx} under {scene_dir} belongs to dataset {ds!r}; source_datasets is "
+                          f"{list(cfg.source_datasets)}")
+    mask = np.load(msk_s)
+    if mask.ndim != 3:
+        raise ValueError(f"scene {idx}: mask must be (T, H, W); got {mask.shape}")
+    return label, record, C.cell_occupancy(mask, cfg.cells_per_side, cfg.chip_px), mask
+
+
+def count_scene(job: tuple) -> tuple[int, int, bool]:
+    """The first pass of a cut: how many chips a scene gives, and whether it has a residual record.
+
+    Args:
+        job: ``(cfg, idx, scene_dir)`` or ``(cfg, idx, scene_dir,
+            residual_dir)``; ``residual_dir`` None (or left off) for a cut
+            without residuals, where every scene counts as having one.
+
+    Returns:
+        ``(idx, n_chips, has_residual_record)``: ``n_chips`` the chips the
+        cell rule plans for the scene, whether or not it is then left out.
+    """
+    cfg, idx, scene_dir = job[:3]
+    residual_dir = job[3] if len(job) > 3 else None
+    label, _, occ, _ = _read_scene(cfg, idx, Path(scene_dir))
+    has = residual_dir is None or residual_record_path(Path(residual_dir), f"vid{idx}_{label}").is_file()
+    return idx, len(plan_cells(cfg, idx, label, occ)), has
+
+
+def _chip_config(cfg: TrainChipConfig, source_dataset: str) -> C.ChipConfig:
+    """A ``layered_chips.ChipConfig`` for ``chip_record`` and ``check_grid``: this set's grid and seed.
+
+    ``followed_cell_probability`` belongs to spec_0003 D8's rule, which these
+    chips do not use; the record's ``chip_config_json`` is replaced by this
+    config's.
+    """
+    return C.ChipConfig(dataset=cfg.dataset, source_dataset=source_dataset, chip_seed=cfg.train_chip_seed,
+                        cells_per_side=cfg.cells_per_side, chip_px=cfg.chip_px, followed_cell_probability=0.0)
+
+
+def cut_scene(job: tuple) -> list[dict]:
+    """Cut and write every chip of one scene; return its rows of ``chip_index.csv``.
+
+    ``job`` is ``(cfg, idx, j_start, block, scene_dir, residual_dir,
+    chip_out, residual_out, commit)``, ``residual_dir`` and ``residual_out``
+    both None for a cut without residuals. For each kept cell, in flat order
+    and numbered from ``j_start``: the volume and mask crops and the pointing
+    file, then the residual chips with their record (with residuals only),
+    then the chip record, each through a temporary name, so a chip whose
+    record exists is complete. The chip set's files do not depend on whether
+    residuals are cut: nothing of the residual goes into them.
+
+    Raises:
+        ValueError: on an excluded index, a residual record without the
+            config's method variants, a residual whose shape is not its volume's, or a
+            chip whose mask disagrees with the label its cell was given.
+    """
+    cfg, idx, j_start, block, scene_dir, residual_dir, chip_out, residual_out, commit = job
+    with_residuals = residual_pair(residual_dir, residual_out)
+    scene_dir, chip_out = Path(scene_dir), Path(chip_out)
+    if with_residuals:
+        residual_dir, residual_out = Path(residual_dir), Path(residual_out)
+    label, record, occ, mask = _read_scene(cfg, idx, scene_dir)
+    vol_s, _, _ = L.scene_paths(scene_dir, idx, label)
+    pnt_s = L.pointing_path(scene_dir, idx, label)
+    volume = np.load(vol_s, mmap_mode="r")
+    if volume.shape != mask.shape:
+        raise ValueError(f"scene {idx}: volume {volume.shape} and mask {mask.shape} must be one (T, H, W)")
+    ccfg = _chip_config(cfg, _scene_dataset(record))
+    C.check_grid(ccfg, volume.shape[1], volume.shape[2])
+    fcell = C.followed_target_cell(record, cfg.cells_per_side, cfg.chip_px)
+    plan = plan_cells(cfg, idx, label, occ)
+    scene_stem = f"vid{idx}_{label}"
+    if with_residuals:
+        srec = rd.load_record(residual_dir, scene_stem)
+        arms = sorted(str(a) for a in np.atleast_1d(srec["arms"]))
+        if arms != sorted(cfg.residual_arms):
+            raise ValueError(f"scene {idx}: residual record holds method variants {arms}; the config asks for "
+                             f"{sorted(cfg.residual_arms)}")
+        if tuple(int(x) for x in srec["shape"]) != tuple(volume.shape):
+            raise ValueError(f"scene {idx}: residual shape {tuple(int(x) for x in srec['shape'])} is not its "
+                             f"volume's {tuple(volume.shape)}")
+        loaded = crc.load_scene_arms(residual_dir, scene_stem, srec)
+    rows = []
+    for k, (cell, branch, clabel) in enumerate(plan):
+        j = j_start + k
+        stem = f"vid{j}_{clabel}"
+        row, col = divmod(cell, cfg.cells_per_side)
+        rows_s = slice(row * cfg.chip_px, (row + 1) * cfg.chip_px)
+        cols_s = slice(col * cfg.chip_px, (col + 1) * cfg.chip_px)
+        vol_crop = np.ascontiguousarray(volume[:, rows_s, cols_s])
+        msk_crop = np.ascontiguousarray(mask[:, rows_s, cols_s])
+        if bool(np.any(msk_crop)) != bool(clabel):
+            raise ValueError(f"scene {idx} cell {cell} ({branch}): label {clabel} but the crop holds "
+                             f"{int(np.count_nonzero(msk_crop))} ground-truth voxels")
+        rec = C.chip_record(ccfg, idx, label, record, cell, branch, occ, fcell, msk_crop, scene_dir.name)
+        rec.update({
+            "idx": np.asarray(j, dtype=np.int64), "label": np.asarray(clabel, dtype=np.int64),
+            "j": np.asarray(j, dtype=np.int64), "scene_idx": np.asarray(idx, dtype=np.int64),
+            "scene_label": np.asarray(label, dtype=np.int64), "chip_stem": np.asarray(stem),
+            "block": np.asarray(block), "train_chip_seed": np.asarray(cfg.train_chip_seed, dtype=np.int64),
+            "chip_config_json": np.asarray(config_json(cfg))})
+        if with_residuals:
+            residuals, info = crc.crop_arms(loaded, rec)
+            rrec = crc.residual_chip_record(stem, srec, rec, info, commit, residual_dir.name, cfg.dataset)
+        vol_c, msk_c, rec_c = L.scene_paths(chip_out, j, clabel)
+        pnt_c = L.pointing_path(chip_out, j, clabel)
+        for p in (vol_c, msk_c, rec_c, pnt_c):
+            p.parent.mkdir(parents=True, exist_ok=True)
+        L._write_npy(vol_c, vol_crop)
+        L._write_npy(msk_c, msk_crop)
+        C._copy_file(pnt_s, pnt_c)
+        if with_residuals:
+            rd.write_scene(residual_out, stem, residuals, rrec)
+        tmp = rec_c.with_name(rec_c.name + ".tmp")
+        L.save_npz_deterministic(tmp, rec)
+        os.replace(tmp, rec_c)
+        rows.append({
+            "j": j, "stem": stem, "block": block, "scene_idx": idx, "scene_label": label,
+            "scene_stem": scene_stem, "scene_dataset": _scene_dataset(record), "cell_row": row, "cell_col": col,
+            "cell_flat": cell, "origin_row": int(rec["origin_row"]), "origin_col": int(rec["origin_col"]),
+            "label": clabel, "cell_branch": branch, "mode": str(rec["mode"]), "n_layers": int(rec["n_layers"]),
+            "n_truth_voxels": int(rec["n_truth_voxels"]), "n_visible_targets": int(rec["target_index"].size),
+            "holds_followed": int(bool(rec["holds_followed"])), "followed_target": int(rec["followed_target"]),
+            "n_occupied_cells": int(rec["n_occupied_cells"])})
+    return rows
+
+
+def _progress(what: str, n: int, total: int, t0: float, last: float) -> float:
+    """Log ``what n/total`` with the wall and the projected rest when ``PROGRESS_SECONDS`` passed or at the end.
+
+    Returns:
+        The time of the last line, for the next call.
+    """
+    now = time.perf_counter()
+    if now - last >= PROGRESS_SECONDS or n == total:
+        logger.info("%s %d/%d, wall %.0f s, eta %.0f s", what, n, total, now - t0, (now - t0) / n * (total - n))
+        return now
+    return last
+
+
+def cut_range(cfg: TrainChipConfig, indices: list[int], j_start: int, block: str, scene_dir: Path,
+              residual_dir: Path | None, chip_out: Path, residual_out: Path | None, commit: str,
+              workers: int = 1) -> list[dict]:
+    """Cut the chips of a list of scenes, numbered from ``j_start`` in index then cell order.
+
+    ``cut_scenes`` without the list of left-out scenes; see it for the
+    arguments.
+
+    Returns:
+        The rows of every chip, in ``j`` order, ``j`` running from
+        ``j_start`` with no gap.
+    """
+    return cut_scenes(cfg, indices, j_start, block, scene_dir, residual_dir, chip_out, residual_out, commit,
+                      workers)[0]
+
+
+def cut_scenes(cfg: TrainChipConfig, indices: list[int], j_start: int, block: str, scene_dir: Path,
+               residual_dir: Path | None, chip_out: Path, residual_out: Path | None, commit: str,
+               workers: int = 1) -> tuple[list[dict], list[int]]:
+    """Cut the chips of a list of scenes in index then cell order from ``j_start``; leave out scenes without residuals.
+
+    Two passes (module docstring): every scene's chips are counted, the
+    offsets are the running sum in index order over the scenes that are
+    cut, then each of those is cut at its offset. With residuals, a scene
+    whose residual record is absent (``residual_record_path``) is left out
+    of both passes, so ``j`` runs on over it with no gap, and one log line
+    names it. The files and rows do not depend on ``workers``.
+
+    Args:
+        cfg: The config.
+        indices: Scene indices; cut in ascending order.
+        j_start: ``j`` of the first chip.
+        block: The index range's name, stored in each record and row.
+        scene_dir: The scene set's folder.
+        residual_dir: The residual set of the same scenes; None for a cut
+            without residuals (then ``residual_out`` is None too).
+        chip_out: The chip set's folder.
+        residual_out: The residual chip set's folder, or None.
+        commit: Commit the chips are cut from.
+        workers: Worker processes, >= 1.
+
+    Returns:
+        ``(rows, left_out)``: the rows of every chip, in ``j`` order, ``j``
+        running from ``j_start`` with no gap; and the ascending indices of
+        the scenes left out for want of a residual record (empty without
+        residuals, where none is read).
+
+    Raises:
+        RuntimeError: when no scene of the list has a residual record, which
+            is a wrong ``residual_dir`` and not front-end refusals.
+    """
+    residual_pair(residual_dir, residual_out)
+    idxs = sorted(int(i) for i in indices)
+    if not idxs or len(set(idxs)) != len(idxs):
+        raise ValueError(f"scene indices must be a non-empty list without repeats; got {len(idxs)}")
+    for i in idxs:
+        check_index(cfg, i)
+    t0 = last = time.perf_counter()
+    with Pool(workers, maxtasksperchild=50) as pool:
+        counts: dict[int, int] = {}
+        has: dict[int, bool] = {}
+        for n, (i, c, h) in enumerate(pool.imap_unordered(count_scene, [(cfg, i, scene_dir, residual_dir)
+                                                                         for i in idxs]), 1):
+            counts[i], has[i] = c, h
+            last = _progress("counted the chips of scenes", n, len(idxs), t0, last)
+        left_out = [i for i in idxs if not has[i]]
+        kept = [i for i in idxs if has[i]]
+        for i in left_out:
+            logger.warning("scene %d: no residual record under %s; left out of the cut (its %d chips are not cut)",
+                           i, Path(residual_dir) / rd.RECORD_DIR, counts[i])
+        if not kept:
+            raise RuntimeError(f"none of the {len(idxs)} scenes {idxs[0]} to {idxs[-1]} has a residual record under "
+                               f"{Path(residual_dir) / rd.RECORD_DIR}: a wrong residual folder, not refused scenes")
+        logger.info("%d scenes give %d chips; %d scenes left out for want of a residual record%s%s", len(kept),
+                    sum(counts[i] for i in kept), len(left_out), ": " if left_out else "",
+                    ", ".join(str(i) for i in left_out))
+        offsets, j = {}, j_start
+        for i in kept:
+            offsets[i] = j
+            j += counts[i]
+        jobs = [(cfg, i, offsets[i], block, scene_dir, residual_dir, chip_out, residual_out, commit) for i in kept]
+        rows: list[dict] = []
+        t1 = last = time.perf_counter()
+        for n, r in enumerate(pool.imap_unordered(cut_scene, jobs), 1):
+            if r and len(r) != counts[r[0]["scene_idx"]]:
+                raise RuntimeError(f"scene {r[0]['scene_idx']} gave {len(r)} chips; it was counted at "
+                                   f"{counts[r[0]['scene_idx']]}")
+            rows.extend(r)
+            last = _progress(f"cut scenes ({len(rows)} chips)", n, len(jobs), t1, last)
+    rows.sort(key=lambda r: r["j"])
+    if [r["j"] for r in rows] != list(range(j_start, j_start + len(rows))):
+        raise RuntimeError(f"chip indices are not contiguous from {j_start}")
+    return rows, left_out
+
+
+# ---------------------------------------------------------------------------
+# Checking an index range (spec_0006 D7 checks 2 and 5)
+# ---------------------------------------------------------------------------
+
+def check_chip(job: tuple) -> dict:
+    """Compare one written chip with a direct slice of its scene's files, and its label with its mask.
+
+    The slice is taken here from the scene's volume, mask and residual files
+    (memory-mapped) and the residual record's valid mask, at the origin the
+    chip's own record holds, without the cutter's code, so a fault in the
+    cut shows. ``job`` is ``(row, scene_dir, residual_dir, chip_out,
+    residual_out)``, ``row`` a row of ``chip_index.csv``; ``residual_dir``
+    and ``residual_out`` both None for an index range cut without residuals, which
+    checks the chip set's files alone.
+
+    Returns:
+        The row's ``j`` and ``stem``; booleans ``volume``, ``mask``,
+        ``pointing``, ``record`` (both records name this chip, its scene,
+        its cell, branch and origin; the chip record alone without
+        residuals), ``label`` (1 exactly when the mask holds ground truth, and the
+        ground-truth count is the row's), and per method variant ``residual_<arm>`` and
+        ``valid_<arm>`` (with residuals only); ``ok`` all of them; and the
+        mask's ``truth_voxels`` (voxels > 0) and ``voxels``, the counts the
+        class balance is summed from.
+    """
+    row, scene_dir, residual_dir, chip_out, residual_out = job
+    with_residuals = residual_pair(residual_dir, residual_out)
+    scene_dir, chip_out = Path(scene_dir), Path(chip_out)
+    j, stem, clabel = int(row["j"]), str(row["stem"]), int(row["label"])
+    idx, slabel = int(row["scene_idx"]), int(row["scene_label"])
+    with np.load(chip_out / "scene_meta" / f"{stem}.npz", allow_pickle=False) as z:
+        rec = {k: z[k] for k in z.files}
+    cp = int(rec["chip_px"])
+    r0, c0 = int(rec["origin_row"]), int(rec["origin_col"])
+    checks: dict[str, bool] = {}
+    checks["record"] = (int(rec["j"]) == j and int(rec["idx"]) == j and int(rec["label"]) == clabel
+                        and int(rec["scene_idx"]) == idx and int(rec["scene_label"]) == slabel
+                        and str(rec["chip_stem"]) == stem and str(rec["cell_branch"]) == row["cell_branch"]
+                        and str(rec["block"]) == row["block"]
+                        and (r0, c0) == (int(row["origin_row"]), int(row["origin_col"]))
+                        and (r0, c0) == (int(rec["cell_row"]) * cp, int(rec["cell_col"]) * cp))
+    vol_s, msk_s, _ = L.scene_paths(scene_dir, idx, slabel)
+    truth = voxels = 0
+    for key, chip_p, scene_p in (("volume", chip_out / "data_all" / f"{stem}.npy", vol_s),
+                                 ("mask", chip_out / "label_msk" / f"{stem}_mask.npy", msk_s)):
+        chip = np.load(chip_p, allow_pickle=False)
+        crop = np.load(scene_p, mmap_mode="r")[:, r0:r0 + cp, c0:c0 + cp]
+        checks[key] = bool(chip.dtype == crop.dtype and chip.shape == crop.shape and np.array_equal(chip, crop))
+        if key == "mask":
+            truth, voxels = int(np.count_nonzero(chip > 0)), int(chip.size)
+            checks["label"] = (truth > 0) == bool(clabel) and truth == int(row["n_truth_voxels"])
+    checks["pointing"] = (L.pointing_path(chip_out, j, clabel).read_bytes()
+                          == L.pointing_path(scene_dir, idx, slabel).read_bytes())
+    if not with_residuals:
+        return {"j": j, "stem": stem, **checks, "ok": all(checks.values()), "truth_voxels": truth, "voxels": voxels}
+    residual_dir, residual_out = Path(residual_dir), Path(residual_out)
+    scene_stem = f"vid{idx}_{slabel}"
+    srec = rd.load_record(residual_dir, scene_stem)
+    shape = tuple(int(x) for x in srec["shape"])
+    orec = rd.load_record(residual_out, stem)
+    for arm in (str(a) for a in np.atleast_1d(srec["arms"])):
+        key = arm.lower()
+        scene = np.load(residual_dir / rd.arm_dir(arm) / f"{scene_stem}.npy", mmap_mode="r", allow_pickle=False)
+        chip = np.load(residual_out / rd.arm_dir(arm) / f"{stem}.npy", allow_pickle=False)
+        sv = rd.unpack_valid(srec[f"valid_{key}"], shape)[:, r0:r0 + cp, c0:c0 + cp]
+        cv = rd.unpack_valid(orec[f"valid_{key}"], (shape[0], cp, cp))
+        checks[f"residual_{key}"] = bool(chip.dtype == scene.dtype and chip.shape == (shape[0], cp, cp)
+                                         and np.array_equal(chip, scene[:, r0:r0 + cp, c0:c0 + cp]))
+        checks[f"valid_{key}"] = bool(np.array_equal(cv, sv))
+    checks["record"] = checks["record"] and (int(orec["chip_idx"]) == j and str(orec["stem"]) == stem
+                                             and str(orec["chip_source_stem"]) == scene_stem)
+    return {"j": j, "stem": stem, **checks, "ok": all(checks.values()), "truth_voxels": truth, "voxels": voxels}
+
+
+def class_balance(truth: int, total: int) -> dict:
+    """Voxels outside the ground truth over ground-truth voxels, the ratio spec_0005 D6 sets ``pos_weight`` to
+    (``pos_weight.class_balance``).
+
+    Args:
+        truth: Mask voxels > 0, summed over chips.
+        total: All mask voxels, summed over chips.
+
+    Returns:
+        ``truth``, ``total``, ``not_truth`` and ``not_truth_over_truth``
+        (None when no voxel is ground truth).
+    """
+    if not 0 <= truth <= total:
+        raise ValueError(f"need 0 <= truth <= total; got truth {truth}, total {total}")
+    nt = total - truth
+    return {"truth": truth, "total": total, "not_truth": nt, "not_truth_over_truth": (nt / truth) if truth else None}
+
+
+def run_check(cfg: TrainChipConfig, block: str, scene_dir: Path, residual_dir: Path | None, chip_out: Path,
+              residual_out: Path | None, state_dir: Path, workers: int = 1) -> dict:
+    """D7 checks 2 and 5 on one cut index range: every chip against its scene's files, labels, ``j`` and file lists.
+
+    Also checks that the output folders hold exactly the index range's chips (no
+    file the index does not name, apart from the index range's own
+    ``chip_index_<block>.csv`` and ``SHA256SUMS_<block>``), that ``j`` runs
+    from the index range's first with no gap, and that every chip's record
+    exists; and sums the class balance of the index range's masks as they are read.
+    ``residual_dir`` and ``residual_out`` both None check an index range cut
+    without residuals: the chip set alone.
+
+    Returns:
+        The report, also written as ``<state>/<block>/check.json``; it
+        carries the cut's ``residuals`` and ``scenes_left_out``.
+
+    Raises:
+        RuntimeError: when the index range was cut the other way (with residuals
+            and none are given, or without and they are).
+    """
+    with_residuals = residual_pair(residual_dir, residual_out)
+    bdir = state_dir / block
+    require_cut_mode(block, bdir, with_residuals)
+    cut = json.loads((bdir / CUT_FILE).read_text())
+    rows = read_index(bdir / INDEX_FILE)
+    t0 = time.perf_counter()
+    js = [int(r["j"]) for r in rows]
+    contiguous = js == list(range(int(cut["j_start"]), int(cut["j_start"]) + len(rows)))
+    want_c, want_r = ctc.set_files([r["stem"] for r in rows], list(cfg.residual_arms))
+    own = {block_index_name(block), block_list_name(block)}
+    listing = {}
+    for root, want in ((chip_out, want_c), (residual_out, want_r))[:2 if with_residuals else 1]:
+        have = {str(p.relative_to(root)) for p in root.rglob("*") if p.is_file()} - own
+        listing[str(root)] = {"files": len(have), "expected": len(want), "missing": sorted(want - have)[:20],
+                              "extra": sorted(have - want)[:20], "equal": have == want}
+    results, last = [], t0
+    with Pool(workers, maxtasksperchild=200) as pool:
+        jobs = [(r, scene_dir, residual_dir, chip_out, residual_out) for r in rows]
+        for n, r in enumerate(pool.imap_unordered(check_chip, jobs, chunksize=4), 1):
+            results.append(r)
+            last = _progress("checked chips", n, len(jobs), t0, last)
+    keys = sorted({k for r in results for k, v in r.items() if isinstance(v, bool) and k != "ok"})
+    counts = {k: sum(bool(r.get(k)) for r in results) for k in keys}
+    failing = sorted((r["stem"] for r in results if not r["ok"]), key=lambda s: int(s[3:].split("_")[0]))
+    labels = {"present": sum(int(r["label"]) == 1 for r in rows), "empty": sum(int(r["label"]) == 0 for r in rows)}
+    truth = sum(r["truth_voxels"] for r in results)
+    balance = class_balance(truth, sum(r["voxels"] for r in results))
+    index_truth = sum(int(r["n_truth_voxels"]) for r in rows)
+    how = ("each chip's volume, mask and pointing file compared with np.array_equal and bytes to a direct slice of "
+           "its scene's files at the origin its record holds; "
+           + ("each residual chip and valid mask to the slice of the scene residual file and the scene record's "
+              "packed mask; " if with_residuals else "no residual set (cut without residuals); ")
+           + "the label to whether the chip's mask holds truth")
+    rep = {"block": block, "how": how,
+           "chips": len(rows), "labels": labels, "equal_counts": counts, "failing_stems": failing[:50],
+           "n_failing": len(failing), "j_contiguous": contiguous, "file_lists": listing,
+           "mask_voxels": {**balance, "how": "voxels > 0 of every chip mask of the block, counted as each mask was "
+                                             "read for the check; absent and empty chips included"},
+           "index_truth_voxels": index_truth,
+           "all_ok": (bool(rows) and not failing and contiguous and all(v["equal"] for v in listing.values())
+                      and len(results) == len(rows) and index_truth == truth),
+           "residuals": with_residuals, "scenes_left_out": cut.get("scenes_left_out", []),
+           "wall_seconds": round(time.perf_counter() - t0, 1)}
+    (bdir / CHECK_FILE).write_text(json.dumps(rep, indent=1))
+    return rep
+
+
+# ---------------------------------------------------------------------------
+# Index file and index-range state
+# ---------------------------------------------------------------------------
+
+def write_index(rows: list[dict], path: Path) -> str:
+    """Write rows as ``chip_index.csv`` (``INDEX_COLUMNS``, ``\\n`` line ends) and return its sha256."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    with open(tmp, "w", newline="") as fh:
+        w = csv.DictWriter(fh, fieldnames=list(INDEX_COLUMNS), lineterminator="\n")
+        w.writeheader()
+        for r in rows:
+            w.writerow({k: r[k] for k in INDEX_COLUMNS})
+    os.replace(tmp, path)
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def read_index(path: Path) -> list[dict]:
+    """Rows of a ``chip_index.csv``, values as strings."""
+    return ctc.read_index(path)
+
+
+def j_start_of(cfg: TrainChipConfig, state_dir: Path, block: str) -> int:
+    """``j`` of an index range's first chip: the chips of every index range before it, from their state files.
+
+    Raises:
+        RuntimeError: when an index range before it has no state file, or the
+            ranges of ``j`` of those index ranges do not follow one another.
+    """
+    j = 0
+    for name, _, _ in blocks(cfg):
+        if name == block:
+            return j
+        p = state_dir / name / STATE_FILE
+        if not p.exists():
+            raise RuntimeError(f"block {block} needs block {name} done first; {p} does not exist")
+        st = json.loads(p.read_text())
+        if int(st["j_start"]) != j:
+            raise RuntimeError(f"index range {name} starts at j {st['j_start']}; the index ranges before it end at {j}")
+        j += int(st["n_chips"])
+    raise ValueError(f"no index range named {block!r}")
+
+
+def run_cut(cfg: TrainChipConfig, block: str, scene_dir: Path, residual_dir: Path | None, chip_out: Path,
+            residual_out: Path | None, state_dir: Path, commit: str, workers: int = 1,
+            smoke_indices: list[int] | None = None) -> dict:
+    """Cut one index range at the ``j`` its predecessors leave, and write its ``chip_index.csv`` and ``cut.json``.
+
+    Refuses an index range whose state file exists (it is promoted and checked),
+    and a real index range whose done predecessors were cut the other way (with
+    or without residuals), since one chip set's index ranges would then not all
+    have a residual set.
+
+    Args:
+        cfg, block, scene_dir, residual_dir, chip_out, residual_out, state_dir, commit, workers: as
+            ``cut_scenes``; ``state_dir`` holds one folder an index range;
+            ``residual_dir`` and ``residual_out`` both None to cut without
+            residuals.
+        smoke_indices: For a smoke run only: these scenes, numbered from
+            ``j`` 0 under the index-range name given, which must not be a real
+            index range's; None for a real index range.
+
+    Returns:
+        The ``cut.json`` mapping. Beside the index range and its chips it
+        records ``residuals`` (whether the residual set was cut; later
+        subcommands refuse the other mode), ``scenes`` (the scenes of the
+        range, left-out ones included), ``scenes_left_out`` (ascending
+        indices of the scenes left out for want of a residual record) and
+        ``n_scenes_left_out``. ``residual_dir`` and ``residual_out`` are
+        None without residuals.
+    """
+    with_residuals = residual_pair(residual_dir, residual_out)
+    bdir = state_dir / block
+    if (bdir / STATE_FILE).exists():
+        raise RuntimeError(f"index range {block} is done ({bdir / STATE_FILE}); it is not cut again")
+    if smoke_indices is None:
+        lo, hi = block_range(cfg, block)
+        idxs, j0 = list(range(lo, hi)), j_start_of(cfg, state_dir, block)
+        for name, _, _ in blocks(cfg):
+            if name == block:
+                break
+            require_cut_mode(name, state_dir / name, with_residuals)
+    else:
+        if block in [b[0] for b in blocks(cfg)]:
+            raise ValueError(f"a smoke run may not take the name of index range {block}")
+        idxs, j0 = sorted(smoke_indices), 0
+        lo, hi = idxs[0], idxs[-1] + 1
+    t0 = time.perf_counter()
+    rows, left_out = cut_scenes(cfg, idxs, j0, block, scene_dir, residual_dir, chip_out, residual_out, commit,
+                                workers)
+    sha = write_index(rows, bdir / INDEX_FILE)
+    info = {"block": block, "scene_start": lo, "scene_stop": hi, "scenes": len(idxs), "j_start": j0,
+            "n_chips": len(rows), "index_sha256": sha, "commit": commit, "scene_dir": str(scene_dir),
+            "residual_dir": str(residual_dir) if with_residuals else None, "chip_out": str(chip_out),
+            "residual_out": str(residual_out) if with_residuals else None,
+            "residuals": with_residuals, "scenes_left_out": left_out, "n_scenes_left_out": len(left_out),
+            "workers": workers, "wall_seconds": round(time.perf_counter() - t0, 1)}
+    (bdir / CUT_FILE).write_text(json.dumps(info, indent=1))
+    return info
+
+
+def _write_through_tmp(path: Path, data: bytes) -> None:
+    """Write bytes through a temporary name beside ``path`` so a partial file never carries the final name."""
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_bytes(data)
+    os.replace(tmp, path)
+
+
+def write_block_files(cfg: TrainChipConfig, block: str, state_dir: Path, chip_out: Path, residual_out: Path | None,
+                      workers: int = 1) -> dict:
+    """Put a checked index range's ``chip_index_<block>.csv`` and ``SHA256SUMS_<block>`` in each staged set's folder.
+
+    Each set's folder must hold exactly the index range's files (and, on a rerun,
+    these two). ``chip_index_<block>.csv`` is a byte copy of the index range's
+    ``chip_index.csv``; ``SHA256SUMS_<block>`` lists every file of the index range
+    in that set and the index range's index file, paths relative to the set's
+    folder, in ``sha256sum -c`` form, and not itself. A copy of each list
+    goes under ``<state>/<block>/lists/<set>/``, with ``readback.sums``, the
+    list and one line more for ``SHA256SUMS_<block>`` itself, which the
+    read-back of the canonical copy is run against. Without them a reader of
+    the canonical sets (a training host's replica of block A) could not check a copy of one
+    index range, and could not tell block A's files from block B's.
+
+    ``residual_out`` None lists the chip set alone, for an index range cut without
+    residuals.
+
+    Returns:
+        The mapping also written as ``<state>/<block>/block_files.json``:
+        per set the files listed, their bytes, and the sha256 of the list
+        and of the index file; and ``residuals``, the cut's mode.
+
+    Raises:
+        RuntimeError: when the index range's check has not passed, the index range was
+            cut the other way (with or without residuals), or a folder does
+            not hold exactly the index range's files.
+    """
+    bdir = state_dir / block
+    with_residuals = residual_out is not None
+    require_cut_mode(block, bdir, with_residuals)
+    rep = json.loads((bdir / CHECK_FILE).read_text())
+    if not rep.get("all_ok"):
+        raise RuntimeError(f"index range {block}: {CHECK_FILE} is not all_ok; no lists are written")
+    rows = read_index(bdir / INDEX_FILE)
+    want_c, want_r = ctc.set_files([r["stem"] for r in rows], list(cfg.residual_arms))
+    iname, lname = block_index_name(block), block_list_name(block)
+    index_bytes = (bdir / INDEX_FILE).read_bytes()
+    out: dict[str, Any] = {"block": block, "n_chips": len(rows), "index_file": iname, "list_file": lname,
+                           "index_sha256": hashlib.sha256(index_bytes).hexdigest(), "residuals": with_residuals,
+                           "sets": {}}
+    t0 = time.perf_counter()
+    sets = [(cfg.dataset, Path(chip_out), want_c)]
+    if with_residuals:
+        sets.append((cfg.residual_dataset, Path(residual_out), want_r))
+    for dataset, root, want in sets:
+        _write_through_tmp(root / iname, index_bytes)
+        have = {str(p.relative_to(root)) for p in root.rglob("*") if p.is_file()} - {lname}
+        listed = sorted(want | {iname})
+        if have != set(listed):
+            raise RuntimeError(f"index range {block}: {root} holds {len(have)} files, the index range {len(listed)}; missing "
+                               f"{sorted(set(listed) - have)[:5]}, extra {sorted(have - set(listed))[:5]}")
+        digests, last = [], time.perf_counter()
+        with Pool(workers) as pool:
+            for n, d in enumerate(pool.imap(ctc.sha256_file, [root / rel for rel in listed], chunksize=16), 1):
+                digests.append(d)
+                last = _progress(f"hashed {dataset} files", n, len(listed), t0, last)
+        sums = dict(zip(listed, digests))
+        text = ctc.format_sums(sums).encode()
+        ldir = bdir / "lists" / dataset
+        ldir.mkdir(parents=True, exist_ok=True)
+        _write_through_tmp(ldir / lname, text)
+        _write_through_tmp(root / lname, text)
+        readback = dict(sums)
+        readback[lname] = hashlib.sha256(text).hexdigest()
+        _write_through_tmp(ldir / READBACK_LIST, ctc.format_sums(readback).encode())
+        out["sets"][dataset] = {"root": str(root), "files_listed": len(sums), "readback_lines": len(readback),
+                                "bytes": sum((root / rel).stat().st_size for rel in listed),
+                                "list_sha256": readback[lname]}
+    out["wall_seconds"] = round(time.perf_counter() - t0, 1)
+    (bdir / BLOCK_FILES_FILE).write_text(json.dumps(out, indent=1))
+    return out
+
+
+def promotion_record(cfg: TrainChipConfig, block: str, state_dir: Path, residuals: bool | None = None) -> dict:
+    """Write ``promotion_<block>.json`` once the index range is checked, listed, copied and read back equal.
+
+    Requires, under ``<state>/<block>/``: ``check.json`` all_ok;
+    ``block_files.json``; for block A ``against_v2.json`` all_equal (D7
+    check 3); and for each set ``copy_check_<set>.json`` (the read-back of
+    the canonical copy with ``O_DIRECT`` against ``lists/<set>/readback.sums``)
+    with every line equal and none missing. The record holds the index range's
+    first ``j`` and its chip count (``N_A`` for block A), the counts of
+    ``check_training_chips.counts_of``, the class balance of its masks
+    (spec_0006 Note 1 item 4: voxels outside the ground truth over ground-truth voxels, read from the
+    masks by the check), the lists' sha256 and the read-back. Without it a
+    reader could not tell an index range that is safe to train on from one that is
+    still being copied. An index range cut without residuals has one set, the chip
+    set, and its record says so.
+
+    Args:
+        cfg: The config.
+        block: The index range's name.
+        state_dir: The index ranges' state folder.
+        residuals: True for an index range cut with residuals, False for one cut
+            without (``--no-residuals``), None to take the cut's mode from
+            its ``cut.json``. A value that is not the cut's raises.
+
+    Returns:
+        The record, with ``ok`` True, ``residuals`` the cut's mode and
+        ``scenes_left_out`` the scenes the cut left out for want of a
+        residual record.
+
+    Raises:
+        RuntimeError: naming the first requirement that is not met.
+    """
+    bdir = state_dir / block
+    if residuals is None:
+        residuals = cut_residuals(bdir)
+    require_cut_mode(block, bdir, residuals)
+    cut = json.loads((bdir / CUT_FILE).read_text())
+    check = json.loads((bdir / CHECK_FILE).read_text())
+    if not check.get("all_ok"):
+        raise RuntimeError(f"index range {block}: {CHECK_FILE} is not all_ok")
+    bf_path = bdir / BLOCK_FILES_FILE
+    if not bf_path.exists():
+        raise RuntimeError(f"index range {block}: {bf_path} does not exist; run block-files first")
+    bf = json.loads(bf_path.read_text())
+    record: dict[str, Any] = {"block": block, "ok": False}
+    if block == "A":
+        av = bdir / "against_v2.json"
+        if not av.exists() or not json.loads(av.read_text()).get("all_equal"):
+            raise RuntimeError(f"block A: {av} is missing or not all_equal (D7 check 3)")
+        record["against_v2"] = json.loads(av.read_text())["counts"]
+    readback = {}
+    for dataset in (cfg.dataset, cfg.residual_dataset)[:2 if residuals else 1]:
+        ldir = bdir / "lists" / dataset
+        want = ctc.read_sums(ldir / READBACK_LIST)
+        cc_path = bdir / copy_check_name(dataset)
+        if not cc_path.exists():
+            raise RuntimeError(f"index range {block}: {cc_path} does not exist; the canonical copy of {dataset} "
+                               "is not read back")
+        cc = json.loads(cc_path.read_text())
+        if Path(cc["sums"]).resolve() != (ldir / READBACK_LIST).resolve():
+            raise RuntimeError(f"index range {block}: {cc_path} was run against {cc['sums']}, not {ldir / READBACK_LIST}")
+        if not (cc["files"] == len(want) == cc["equal"] and not cc["differ"] and not cc["missing"]):
+            raise RuntimeError(f"index range {block}: the read-back of {dataset} is {cc['equal']} of {len(want)} equal, "
+                               f"{len(cc['differ'])} differ, {len(cc['missing'])} missing")
+        readback[dataset] = {"nfs_root": cc["root"], "files": cc["files"], "equal": cc["equal"],
+                             "bytes": cc["bytes"], "seconds": round(cc["seconds"], 1),
+                             "mean_rate_mb_s": round(cc["mean_rate_mb_s"], 1)}
+    rows = read_index(bdir / INDEX_FILE)
+    if hashlib.sha256((bdir / INDEX_FILE).read_bytes()).hexdigest() != cut["index_sha256"]:
+        raise RuntimeError(f"index range {block}: {INDEX_FILE} changed since the cut")
+    n = len(rows)
+    record.update({
+        "j_start": cut["j_start"], "j_stop": cut["j_start"] + n, "n_chips": n,
+        **({"N_A": n} if block == "A" else {}),
+        "scenes": [cut["scene_start"], cut["scene_stop"]], "commit": cut["commit"],
+        "files_in_each_set": {"index": block_index_name(block), "list": block_list_name(block)},
+        "lists_sha256": {d: bf["sets"][d]["list_sha256"] for d in bf["sets"]},
+        "index_sha256": bf["index_sha256"],
+        "class_balance": {**{k: check["mask_voxels"][k] for k in ("truth", "total", "not_truth",
+                                                                  "not_truth_over_truth")},
+                          "how": "not-truth over truth voxels of the block's masks (voxels > 0), every chip, "
+                                 "absent and empty chips included; summed by the block check as it read each "
+                                 "mask; the ratio spec_0005 D6 sets pos_weight to"},
+        "counts": ctc.counts_of(rows),
+        "readback": readback,
+        "residuals": residuals, "scenes_left_out": cut.get("scenes_left_out", []),
+        "written": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+        "ok": True})
+    (bdir / promotion_name(block)).write_text(json.dumps(record, indent=1))
+    return record
+
+
+def mark_done(cfg: TrainChipConfig, block: str, state_dir: Path, note: str) -> dict:
+    """Write an index range's state file once its promotion record exists: it is promoted and is not cut again.
+
+    Raises:
+        RuntimeError: when the index range has no promotion record with ``ok``,
+            or its index changed since the cut.
+    """
+    bdir = state_dir / block
+    prom = bdir / promotion_name(block)
+    if not prom.exists() or not json.loads(prom.read_text()).get("ok"):
+        raise RuntimeError(f"block {block}: {prom} is missing or not ok; the block is not marked done")
+    cut = json.loads((bdir / CUT_FILE).read_text())
+    sha = hashlib.sha256((bdir / INDEX_FILE).read_bytes()).hexdigest()
+    if sha != cut["index_sha256"]:
+        raise RuntimeError(f"index range {block}: {INDEX_FILE} changed since the cut")
+    st = {"block": block, "j_start": cut["j_start"], "n_chips": cut["n_chips"], "index_sha256": sha,
+          "scene_start": cut["scene_start"], "scene_stop": cut["scene_stop"], "note": note,
+          "done": time.strftime("%Y-%m-%dT%H:%M:%S%z")}
+    (bdir / STATE_FILE).write_text(json.dumps(st, indent=1))
+    return st
+
+
+def assemble(cfg: TrainChipConfig, state_dir: Path, out: Path, allow_partial: bool = False) -> dict:
+    """Join the done index ranges' index files, in index-range order, into one ``chip_index.csv``.
+
+    Args:
+        cfg: The config.
+        state_dir: The index ranges' state folder.
+        out: The file to write.
+        allow_partial: Join the leading done index ranges only, for a hand-over;
+            otherwise every index range must be done.
+
+    Returns:
+        ``{"blocks", "n_chips", "sha256"}``.
+    """
+    rows, names = [], []
+    for name, _, _ in blocks(cfg):
+        p = state_dir / name / STATE_FILE
+        if not p.exists():
+            if allow_partial:
+                break
+            raise RuntimeError(f"index range {name} is not done")
+        st = json.loads(p.read_text())
+        if hashlib.sha256((state_dir / name / INDEX_FILE).read_bytes()).hexdigest() != st["index_sha256"]:
+            raise RuntimeError(f"index range {name}: {INDEX_FILE} differs from the one its state file names")
+        part = read_index(state_dir / name / INDEX_FILE)
+        if part and int(part[0]["j"]) != len(rows):
+            raise RuntimeError(f"index range {name} starts at j {part[0]['j']}; the index ranges before it hold {len(rows)}")
+        rows.extend(part)
+        names.append(name)
+    if not rows or [int(r["j"]) for r in rows] != list(range(len(rows))):
+        raise RuntimeError("the joined index is empty or does not run from 0 with no gap")
+    sha = write_index(rows, out)
+    return {"blocks": names, "n_chips": len(rows), "sha256": sha}
+
+
+def close_lists(cfg: TrainChipConfig, state_dir: Path, out_dir: Path, residuals: bool | None = None) -> dict:
+    """The whole sets' ``chip_index.csv`` and ``SHA256SUMS``, from the done index ranges (D7 check 6).
+
+    Every index range must be done. ``<out>/<set>/chip_index.csv`` is the join of
+    the index files of the index ranges; ``<out>/<set>/SHA256SUMS`` is the union of the
+    index ranges' lists (each read back equal on shared storage when its index range was
+    promoted), one line for each index range's ``SHA256SUMS_<block>``, and one for
+    ``chip_index.csv``: every file of the set's folder but the list itself
+    and ``dataset_metadata.json``, which is written after it from it. Both
+    are copied to the canonical folders by the chain and read back there.
+
+    Every index range must have been cut the same way, with residuals or without;
+    without, only the chip set is listed.
+
+    Args:
+        cfg: The config.
+        state_dir: The index ranges' state folder.
+        out_dir: Where ``chip_index.csv``, ``<set>/`` and ``close.json`` go.
+        residuals: True for sets cut with residuals, False without
+            (``--no-residuals``), None to take the mode of the first done
+            index range's ``cut.json``. Every done index range's mode must equal it.
+
+    Returns:
+        Per set the files listed and the list's sha256, and the index's
+        summary from ``assemble``; ``residuals`` False is added for sets
+        cut without residuals (left out otherwise, so ``close.json`` of a
+        cut with residuals is what it was).
+
+    Raises:
+        RuntimeError: when an index range is not done, was cut the other way, two
+            index ranges list one path, or the union is not exactly the files the
+            index names.
+    """
+    out_dir = Path(out_dir)
+    names = [b[0] for b in blocks(cfg)]
+    # Only done index ranges are read for their mode; an index range that is not done is
+    # refused by ``assemble`` with its own message.
+    done = [b for b in names if (state_dir / b / STATE_FILE).exists()]
+    if residuals is None:
+        residuals = cut_residuals(state_dir / done[0]) if done else True
+    for b in done:
+        require_cut_mode(b, state_dir / b, residuals)
+    info: dict[str, Any] = {"index": assemble(cfg, state_dir, out_dir / INDEX_FILE), "sets": {}}
+    if not residuals:
+        info["residuals"] = False
+    rows = read_index(out_dir / INDEX_FILE)
+    want_c, want_r = ctc.set_files([r["stem"] for r in rows], list(cfg.residual_arms))
+    extra = {block_index_name(b) for b in names} | {block_list_name(b) for b in names} | {INDEX_FILE}
+    index_sha = ctc.sha256_file(out_dir / INDEX_FILE)
+    for dataset, want in ((cfg.dataset, want_c), (cfg.residual_dataset, want_r))[:2 if residuals else 1]:
+        sums: dict[str, str] = {}
+        for b in names:
+            lp = state_dir / b / "lists" / dataset / block_list_name(b)
+            part = ctc.read_sums(lp)
+            both = set(part) & set(sums)
+            if both:
+                raise RuntimeError(f"index range {b} lists {sorted(both)[:5]}, which an earlier index range lists")
+            sums.update(part)
+            sums[block_list_name(b)] = ctc.sha256_file(lp)
+        sums[INDEX_FILE] = index_sha
+        if set(sums) != want | extra:
+            raise RuntimeError(f"{dataset}: the lists name {len(sums)} files, the index {len(want | extra)}; "
+                               f"missing {sorted((want | extra) - set(sums))[:5]}, extra "
+                               f"{sorted(set(sums) - (want | extra))[:5]}")
+        sdir = out_dir / dataset
+        sdir.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(out_dir / INDEX_FILE, sdir / INDEX_FILE)
+        text = ctc.format_sums(sums).encode()
+        _write_through_tmp(sdir / "SHA256SUMS", text)
+        info["sets"][dataset] = {"files_listed": len(sums), "sha256sums_sha256": hashlib.sha256(text).hexdigest()}
+    (out_dir / "close.json").write_text(json.dumps(info, indent=1))
+    return info
+
+
+# ---------------------------------------------------------------------------
+# Command line
+# ---------------------------------------------------------------------------
+
+NO_RESIDUALS_HELP = ("Cut, check or list the chip set alone, for the raw arm: no residual set is read or written. "
+                     "Refused with --residual-dir or --residual-out, and refused on a block cut the other way.")
+"""Help of ``--no-residuals``, the same on every subcommand that takes it."""
+
+
+def _add_residual_args(s: argparse.ArgumentParser, residual_dir: bool, residual_out: bool) -> None:
+    """Add ``--residual-dir`` and or ``--residual-out`` (required unless ``--no-residuals``) and ``--no-residuals``.
+
+    They are not marked required to argparse, since ``--no-residuals``
+    replaces them; ``_residual_args`` refuses a call that gives neither or
+    both after parsing.
+    """
+    if residual_dir:
+        s.add_argument("--residual-dir", type=Path, default=None,
+                       help="The residual set of the scenes; required unless --no-residuals.")
+    if residual_out:
+        s.add_argument("--residual-out", type=Path, default=None,
+                       help="The residual chip set's folder; required unless --no-residuals.")
+    s.add_argument("--no-residuals", action="store_true", help=NO_RESIDUALS_HELP)
+
+
+def _residual_args(p: argparse.ArgumentParser, a: argparse.Namespace) -> bool:
+    """Whether the call is with residuals; exit with a usage error on a call that mixes the two ways.
+
+    Returns:
+        True with residuals (every residual argument the subcommand takes
+        given), False under ``--no-residuals`` (none given).
+    """
+    given = [f"--{k.replace('_', '-')}" for k in ("residual_dir", "residual_out")
+             if hasattr(a, k) and getattr(a, k) is not None]
+    absent = [f"--{k.replace('_', '-')}" for k in ("residual_dir", "residual_out")
+              if hasattr(a, k) and getattr(a, k) is None]
+    if a.no_residuals:
+        if given:
+            p.error(f"{a.cmd}: --no-residuals is refused with {' and '.join(given)}")
+        return False
+    if absent:
+        p.error(f"{a.cmd}: {' and '.join(absent)} required unless --no-residuals")
+    return True
+
+
+def _parser() -> argparse.ArgumentParser:
+    """The subcommands' arguments."""
+    p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    sub = p.add_subparsers(dest="cmd", required=True)
+    for name in ("cut", "check"):
+        s = sub.add_parser(name)
+        s.add_argument("--config", required=True)
+        s.add_argument("--block", required=True, help="A, B01, B02, ...")
+        s.add_argument("--scene-dir", required=True, type=Path)
+        s.add_argument("--chip-out", required=True, type=Path)
+        _add_residual_args(s, residual_dir=True, residual_out=True)
+        s.add_argument("--state-dir", required=True, type=Path)
+        s.add_argument("--workers", type=int, default=1)
+        if name == "cut":
+            s.add_argument("--commit", required=True)
+    s = sub.add_parser("block-files", help="chip_index_<block>.csv and SHA256SUMS_<block> in each staged set.")
+    s.add_argument("--config", required=True)
+    s.add_argument("--block", required=True)
+    s.add_argument("--chip-out", required=True, type=Path)
+    _add_residual_args(s, residual_dir=False, residual_out=True)
+    s.add_argument("--state-dir", required=True, type=Path)
+    s.add_argument("--workers", type=int, default=1)
+    for name in ("promote-record", "done"):
+        s = sub.add_parser(name)
+        s.add_argument("--config", required=True)
+        s.add_argument("--block", required=True)
+        s.add_argument("--state-dir", required=True, type=Path)
+        if name == "done":
+            s.add_argument("--note", default="")
+        else:
+            _add_residual_args(s, residual_dir=False, residual_out=False)
+    s = sub.add_parser("assemble")
+    s.add_argument("--config", required=True)
+    s.add_argument("--state-dir", required=True, type=Path)
+    s.add_argument("--out", required=True, type=Path)
+    s.add_argument("--allow-partial", action="store_true")
+    s = sub.add_parser("close", help="The whole sets' chip_index.csv and SHA256SUMS from the done index ranges.")
+    s.add_argument("--config", required=True)
+    s.add_argument("--state-dir", required=True, type=Path)
+    s.add_argument("--out", required=True, type=Path)
+    _add_residual_args(s, residual_dir=False, residual_out=False)
+    s = sub.add_parser("blocks")
+    s.add_argument("--config", required=True)
+    s = sub.add_parser("check-indices", help="Exit 1 unless every scene index may give a chip (before generating).")
+    s.add_argument("--config", required=True)
+    s.add_argument("--indices", required=True, help="Scene indices, e.g. 3000-3007.")
+    s = sub.add_parser("smoke", help="Cut, check and list a few scenes as index range 'smoke', j from 0 (P4.3 step 5).")
+    s.add_argument("--config", required=True)
+    s.add_argument("--indices", required=True, help="Scene indices, e.g. 3000-3007 or 3000,3001.")
+    s.add_argument("--scene-dir", required=True, type=Path)
+    _add_residual_args(s, residual_dir=True, residual_out=False)
+    s.add_argument("--stage", required=True, type=Path)
+    s.add_argument("--state-dir", required=True, type=Path)
+    s.add_argument("--commit", required=True)
+    s.add_argument("--workers", type=int, default=1)
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Run one subcommand; exit 1 when a check fails."""
+    p = _parser()
+    a = p.parse_args(argv)
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    with_residuals = _residual_args(p, a) if hasattr(a, "no_residuals") else True
+    cfg = load_config(a.config)
+    if a.cmd == "blocks":
+        for name, lo, hi in blocks(cfg):
+            print(name, lo, hi)
+        return 0
+    if a.cmd == "check-indices":
+        idxs = ctc.parse_indices(a.indices)
+        for i in idxs:
+            check_index(cfg, i)
+        logger.info("%d scene indices, %d to %d, each in an index range and in no excluded range", len(idxs), idxs[0],
+                    idxs[-1])
+        return 0
+    if hasattr(a, "workers"):
+        n_cpu = len(os.sched_getaffinity(0))
+        if not 1 <= a.workers <= n_cpu:
+            raise SystemExit(f"--workers must be in [1, {n_cpu}] (the CPUs in this process's affinity mask)")
+    if a.cmd == "cut":
+        info = run_cut(cfg, a.block, a.scene_dir, a.residual_dir, a.chip_out, a.residual_out, a.state_dir, a.commit,
+                       a.workers)
+        logger.info("index range %s: %d chips from j %d in %.0f s; residuals %s; %d scenes left out for want of a "
+                    "residual record", a.block, info["n_chips"], info["j_start"], info["wall_seconds"],
+                    info["residuals"], info["n_scenes_left_out"])
+        return 0
+    if a.cmd == "check":
+        rep = run_check(cfg, a.block, a.scene_dir, a.residual_dir, a.chip_out, a.residual_out, a.state_dir,
+                        a.workers)
+        logger.info("index range %s: all_ok %s, %d chips, %d failing, class balance %s", a.block, rep["all_ok"],
+                    rep["chips"], rep["n_failing"], rep["mask_voxels"]["not_truth_over_truth"])
+        return 0 if rep["all_ok"] else 1
+    if a.cmd == "block-files":
+        logger.info("%s", write_block_files(cfg, a.block, a.state_dir, a.chip_out, a.residual_out, a.workers))
+        return 0
+    if a.cmd == "smoke":
+        idxs = ctc.parse_indices(a.indices)
+        co = a.stage / cfg.dataset
+        ro = a.stage / cfg.residual_dataset if with_residuals else None
+        info = run_cut(cfg, "smoke", a.scene_dir, a.residual_dir, co, ro, a.state_dir, a.commit, a.workers, idxs)
+        rep = run_check(cfg, "smoke", a.scene_dir, a.residual_dir, co, ro, a.state_dir, a.workers)
+        bf = write_block_files(cfg, "smoke", a.state_dir, co, ro, a.workers) if rep["all_ok"] else None
+        logger.info("smoke: %d chips from %d scenes, cut %.0f s, check %.0f s, lists %s s, all_ok %s; residuals %s; "
+                    "%d scenes left out for want of a residual record%s%s", info["n_chips"], len(idxs),
+                    info["wall_seconds"], rep["wall_seconds"], bf["wall_seconds"] if bf else None, rep["all_ok"],
+                    info["residuals"], info["n_scenes_left_out"], ": " if info["scenes_left_out"] else "",
+                    ", ".join(str(i) for i in info["scenes_left_out"]))
+        return 0 if rep["all_ok"] else 1
+    if a.cmd == "promote-record":
+        rec = promotion_record(cfg, a.block, a.state_dir, with_residuals)
+        logger.info("index range %s promoted: %d chips from j %d, class balance %s", a.block, rec["n_chips"],
+                    rec["j_start"], rec["class_balance"]["not_truth_over_truth"])
+        return 0
+    if a.cmd == "done":
+        logger.info("%s", mark_done(cfg, a.block, a.state_dir, a.note))
+        return 0
+    if a.cmd == "close":
+        logger.info("%s", close_lists(cfg, a.state_dir, a.out, with_residuals))
+        return 0
+    info = assemble(cfg, a.state_dir, a.out, a.allow_partial)
+    logger.info("%s", info)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

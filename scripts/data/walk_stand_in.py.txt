@@ -1,0 +1,737 @@
+"""Run a stand-in scene set end to end, from its folder to scored Stage 3 smokes, step by step (brief_0019 section 4.3).
+
+The path a provided scene set takes to a trained and scored Stage 3 model is
+seven scripts long, and each takes its own arguments, names and roots. This
+driver runs them in order on one scene set, with every data, runs and
+checkpoint location under one output folder, and stops at the first step
+that fails, so what a set needs at each step is shown by running it and not
+by reading the scripts. It writes one JSON line a step into
+``<out>/walk.jsonl``: the step, the command, its exit code, its wall
+seconds, and which of its outputs exist. Each step's own output goes to
+``<out>/logs/<step>.log``. A smoke is a smoke test: the real command on a
+tiny input.
+
+The steps, after the configs are written:
+
+1. ``front_end``: the A1 and A3 residuals of the validation and training
+   scenes (``write_front_end_residuals.py --allow-refusals``). A scene the
+   front end refuses (its frames share too little ground after the pointing
+   path) gets no residuals and does not stop the end-to-end run; ``refusals`` records
+   which scenes were refused and why.
+2. ``cut_scene_chips``: one chip a validation scene
+   (``cut_layered_chips.py``, ``configs/data/stand_in_chips.yaml``).
+3. ``cut_residual_chips`` and ``check_residual_chips``: the residual chips
+   at those cells, and their read-back (``cut_residual_chips.py``); a
+   refused scene's chip is left out and counted.
+4. ``cut_training_chips_raw``: the training chips of every training scene
+   with no residual read, for the ``raw`` input configuration, whose model reads none
+   (``cut_training_chips.py smoke --no-residuals``, the training chip config
+   with ``RAW_TRAIN_SUFFIX`` added to its dataset name);
+   ``cut_training_chips``: the training chips with their residual chips,
+   for the 5-channel early-fusion input configuration (``raw_a3_a1``), which
+   leaves out a refused scene; ``kept_scenes`` records the training scenes
+   each input configuration keeps.
+   When a validation scene was refused, the early-fusion configuration's
+   ``dev_indices`` is cut to the longest run of validation scenes with
+   residuals (``longest_run``); the trainer takes one range and reads a
+   residual chip for each chip of it.
+5. ``pos_weight_<arm>``: the class balance of each input configuration's own
+   training chips, written into the end-to-end run's copy of that
+   configuration's smoke config (``pos_weight.py``).
+6. For each input configuration, ``raw`` and ``raw_a3_a1``: ``probe_<arm>``,
+   a diagnostic run of two steps and one validation pass, whose rate gives
+   the stated wall of
+   ``train_<arm>``, the smoke of ``configs/segmenter/stand_in_<arm>.yaml``
+   (``train_chips.py``); the line of ``train_<arm>`` holds the stated and
+   the measured wall and each interval's losses (the trainer's unit, which
+   it calls an epoch: ``epoch_chips`` chips of the training stream under
+   ``train_order: permutation_stream``).
+7. ``score_references``: the five non-learned baselines on the validation
+   chips that have residuals (the baselines read them); ``score_<arm>``: each smoke's
+   last weights on the same chips; ``summarize``: the three side by side
+   (``score_chips.py``). Then ``score_raw_every_dev_chip``: the ``raw``
+   smoke's last weights on every validation chip, those of refused scenes
+   included, with no common evaluation region and no regions, so the model is scored
+   over every voxel of each chip and reads no residual; and
+   ``summarize_raw_every_dev_chip``, its summary. Scored over the
+   baselines' common evaluation region, a chip of a refused scene is scored by
+   nothing, since that region needs the residuals the front end did not
+   write.
+8. ``chip_contents``: what the validation chips hold and that each is its
+   scene's crop (``score_layered_chips.py``).
+
+The configs. The end-to-end run writes into ``<out>/configs/`` a copy of each shipped
+stand-in config it runs: the two chip configs with ``source_dataset`` (or
+``source_datasets``) set to the dataset name the scene records carry and
+``cells_per_side`` set to the scene's side over ``chip_px``, and the two
+smoke configs as they are but for the ``raw`` input configuration's training chip set,
+which is the set of step 4 cut without residuals, and whose ``pos_weight``
+block step 5 rewrites. The shipped files are not written. The split comes from the configs: the
+validation scenes from the smoke configs' ``dev_indices``, the training
+scenes from the training chip config's Block A and Block B index ranges; no other scene is read
+(the test scenes are left alone).
+
+Usage:
+    python scripts/data/walk_stand_in.py --scene-dir <scratch>/stand_in_512x512x64 \\
+        --out-dir <scratch>/walk_512x512x64 --workers 8
+    python scripts/data/walk_stand_in.py --scene-dir <scratch>/stand_in_512x512x96 \\
+        --out-dir <scratch>/walk_512x512x96_skip7 --workers 8 --skip-training-scenes 7
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+import math
+import os
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import yaml
+
+REPO = Path(__file__).resolve().parents[2]
+"""The repository root: the shipped configs and scripts are read from it."""
+
+SHIPPED = {
+    "chips": REPO / "configs" / "data" / "stand_in_chips.yaml",
+    "train_chips": REPO / "configs" / "data" / "stand_in_train_chips.yaml",
+    "raw": REPO / "configs" / "segmenter" / "stand_in_raw.yaml",
+    "raw_a3_a1": REPO / "configs" / "segmenter" / "stand_in_raw_a3_a1.yaml",
+}
+"""The shipped configs the end-to-end run copies into its output folder."""
+
+ARMS: tuple[str, ...] = ("raw", "raw_a3_a1")
+"""The smoke's input configurations, in the order they run: the one that needs no residual first."""
+
+RESIDUAL_SCENES = "stand_in_residual"
+"""Folder name, under ``<out>/data``, of the front end's residuals of the scenes."""
+
+PROBE_STEPS = 2
+"""Training steps of each input configuration's diagnostic run: the first step also pays for allocation, so
+two."""
+
+WALL_FAIL_FACTOR = 1.5
+"""A training smoke past this many times its stated wall is marked as over it (conventions 4.3)."""
+
+RAW_TRAIN_SUFFIX = "_raw"
+"""Added to the training chip set's name for the ``raw`` input configuration's set, cut without residuals, so
+the two training sets of one end-to-end run sit side by side under its data folder."""
+
+RAW_EVERY_DEV = "smoke_raw_every_dev_chip"
+"""Folder name, under ``<out>/scores``, of the ``raw`` smoke scored on every validation chip with no
+common evaluation region (``raw_every_dev_chip_args``)."""
+
+RAW_TRAIN_CONFIG = "stand_in_train_chips_raw.yaml"
+"""The end-to-end run's config of the ``raw`` input configuration's training chip set (``raw_train_config``)."""
+
+
+def raw_train_config(train: dict) -> dict:
+    """The training chip config of the ``raw`` input configuration's set: the end-to-end run's training chip
+    config under another name.
+
+    The ``raw`` input configuration's model reads no residual, so its training chips are cut
+    with ``--no-residuals`` and keep every training scene, the ones the
+    front end refuses included. The cells, seed and grid are the other
+    set's, so a chip of a scene with residuals is the same chip in both.
+
+    Args:
+        train: The end-to-end run's training chip config (``resolve_chip_configs``).
+
+    Returns:
+        A copy with ``RAW_TRAIN_SUFFIX`` added to ``dataset``.
+    """
+    d = dict(train)
+    d["dataset"] = f"{train['dataset']}{RAW_TRAIN_SUFFIX}"
+    return d
+
+
+def point_raw_arm_at(config_text: str, raw_dataset: str) -> str:
+    """A ``raw`` smoke config's text with ``train_chip_dataset`` set to the ``raw`` input configuration's own
+    training set.
+
+    A line edit, not a YAML round trip, so the comments and the
+    ``pos_weight`` block that ``pos_weight.py`` rewrites stay as shipped.
+
+    Args:
+        config_text: The shipped ``stand_in_raw.yaml``.
+        raw_dataset: The name of the set ``raw_train_config`` describes.
+
+    Returns:
+        The text with that one line changed and a comment above it.
+
+    Raises:
+        ValueError: when the text does not hold exactly one ``train_chip_dataset:`` line.
+    """
+    lines = config_text.splitlines(keepends=True)
+    hits = [i for i, ln in enumerate(lines) if ln.startswith("train_chip_dataset:")]
+    if len(hits) != 1:
+        raise ValueError(f"expected one train_chip_dataset line in the raw smoke config; found {len(hits)}")
+    i = hits[0]
+    lines[i:i + 1] = ["# Set by scripts/data/walk_stand_in.py: the raw input configuration's training chips, "
+                      "cut without residuals.\n",
+                      f"train_chip_dataset: {raw_dataset}\n"]
+    return "".join(lines)
+
+
+def longest_run(indices: list[int]) -> tuple[int, int] | None:
+    """The longest run of consecutive indices, ``(lo, hi)`` inclusive; the first of equal runs; None when empty.
+
+    The chip trainer takes its validation chips as one inclusive range
+    (``dev_indices``), and an input configuration that reads residuals needs
+    a residual chip for every chip of that range. When the front end refused
+    a validation scene, the 5-channel early-fusion configuration's range is
+    cut to the longest run of validation scenes that have residuals.
+
+    Args:
+        indices: Scene indices, any order, no repeats needed.
+
+    Returns:
+        ``(lo, hi)`` inclusive, or None for no index.
+    """
+    s = sorted(set(int(i) for i in indices))
+    if not s:
+        return None
+    best = cur = (s[0], s[0])
+    for i in s[1:]:
+        cur = (cur[0], i) if i == cur[1] + 1 else (i, i)
+        if cur[1] - cur[0] > best[1] - best[0]:
+            best = cur
+    return best
+
+
+def set_dev_indices(config_text: str, lo: int, hi: int) -> str:
+    """A smoke config's text with ``dev_indices`` set to ``[lo, hi]``, by a line edit like ``point_raw_arm_at``.
+
+    Args:
+        config_text: A smoke config.
+        lo: First validation scene, inclusive.
+        hi: Last validation scene, inclusive.
+
+    Returns:
+        The text with that one line changed and a comment above it.
+
+    Raises:
+        ValueError: when the text does not hold exactly one ``dev_indices:`` line.
+    """
+    lines = config_text.splitlines(keepends=True)
+    hits = [i for i, ln in enumerate(lines) if ln.startswith("dev_indices:")]
+    if len(hits) != 1:
+        raise ValueError(f"expected one dev_indices line in the smoke config; found {len(hits)}")
+    i = hits[0]
+    lines[i:i + 1] = ["# Set by scripts/data/walk_stand_in.py: the longest run of validation scenes with residuals.\n",
+                      f"dev_indices: [{lo}, {hi}]\n"]
+    return "".join(lines)
+
+
+def refused_scenes(log: str | Path) -> dict[int, str]:
+    """The scenes the residual writer refused, read from its log: index -> reason.
+
+    Args:
+        log: The writer's ``--log`` (JSON lines, ``"refused": true`` on a refused scene).
+
+    Returns:
+        Index -> the writer's reason; empty when none was refused.
+    """
+    out = {}
+    for line in Path(log).read_text().splitlines():
+        r = json.loads(line)
+        if r.get("refused"):
+            out[int(r["idx"])] = str(r["reason"])
+    return out
+
+
+def chip_scenes(index_csv: str | Path) -> list[int]:
+    """The scenes a training chip set was cut from: the sorted distinct ``scene_idx`` of its index file."""
+    with open(index_csv) as fh:
+        return sorted({int(r["scene_idx"]) for r in csv.DictReader(fh)})
+
+
+def scene_facts(scene_dir: str | Path) -> dict:
+    """The facts of a scene set the end-to-end run's configs need: frames, size, dataset name, scene count.
+
+    Read from the first scene record and its volume; the other scenes are
+    the steps' to check.
+
+    Args:
+        scene_dir: The scene set folder (``data_all/``, ``label_msk/``,
+            ``pointing/``, ``scene_meta/``).
+
+    Returns:
+        ``{"n_frames", "height", "width", "dataset", "n_scenes"}``; sizes in
+        px, frames as a count.
+
+    Raises:
+        ValueError: when no record is found or the record carries no dataset name.
+    """
+    scene_dir = Path(scene_dir)
+    recs = sorted((scene_dir / "scene_meta").glob("vid*.npz"))
+    if not recs:
+        raise ValueError(f"no scene record under {scene_dir / 'scene_meta'}")
+    with np.load(recs[0], allow_pickle=False) as z:
+        if "config_json" not in z.files:
+            raise ValueError(f"{recs[0]} holds no config_json; the chip cutters read the dataset name from it")
+        dataset = str(json.loads(str(z["config_json"]))["dataset"])
+    vol = np.load(scene_dir / "data_all" / f"{recs[0].stem}.npy", mmap_mode="r")
+    if vol.ndim != 3:
+        raise ValueError(f"volume of {recs[0].stem} must be (T, H, W); got {vol.shape}")
+    return {"n_frames": int(vol.shape[0]), "height": int(vol.shape[1]), "width": int(vol.shape[2]),
+            "dataset": dataset, "n_scenes": len(recs)}
+
+
+def resolve_chip_configs(facts: dict, shipped: dict[str, Path] = SHIPPED) -> tuple[dict, dict]:
+    """The two chip configs with the scene set's dataset name and grid set; every other key as shipped.
+
+    Args:
+        facts: ``scene_facts`` of the set.
+        shipped: Paths of the shipped configs, keys ``chips`` and ``train_chips``.
+
+    Returns:
+        ``(chips, train_chips)`` mappings.
+
+    Raises:
+        ValueError: when the scene is not square or its side is not a
+            multiple of ``chip_px``.
+    """
+    chips = yaml.safe_load(Path(shipped["chips"]).read_text())
+    train = yaml.safe_load(Path(shipped["train_chips"]).read_text())
+    side = facts["height"]
+    if facts["width"] != side:
+        raise ValueError(f"scenes must be square for the chip grid; got {facts['height']} x {facts['width']}")
+    for d in (chips, train):
+        if side % d["chip_px"]:
+            raise ValueError(f"scene side {side} px is not a multiple of chip_px {d['chip_px']}")
+        d["cells_per_side"] = side // d["chip_px"]
+    chips["source_dataset"] = facts["dataset"]
+    train["source_datasets"] = [facts["dataset"]]
+    return chips, train
+
+
+def split_indices(train_cfg: dict, smoke_cfg: dict, skip_train: list[int] | None = None) -> dict:
+    """The end-to-end run's split: validation scenes from a smoke config, training scenes from the training
+    chip config.
+
+    Args:
+        train_cfg: The training chip config (``block_a``, ``block_b`` half-open).
+        smoke_cfg: A smoke config (``dev_indices`` inclusive).
+        skip_train: Training scenes to leave out (a scene a step refuses);
+            default None leaves none out.
+
+    Returns:
+        ``{"dev": [lo, hi] inclusive, "train": sorted scene indices, "skipped": sorted}``.
+
+    Raises:
+        ValueError: when a scene to skip is not a training scene, or no
+            training scene is left.
+    """
+    lo, hi = (int(x) for x in smoke_cfg["dev_indices"])
+    train = sorted(set(range(*train_cfg["block_a"])) | set(range(*train_cfg["block_b"])))
+    skip = sorted(set(skip_train or []))
+    bad = [i for i in skip if i not in train]
+    if bad:
+        raise ValueError(f"scenes {bad} are not training scenes {train}; only a training scene may be skipped")
+    kept = [i for i in train if i not in skip]
+    if not kept:
+        raise ValueError("no training scene is left")
+    return {"dev": [lo, hi], "train": kept, "skipped": skip}
+
+
+def scene_mode(scene_dir: str | Path, idx: int) -> str:
+    """A scene's ``mode`` from its record (``tracked`` or ``ground_stabilized``), for the end-to-end run's
+    counts only."""
+    recs = list((Path(scene_dir) / "scene_meta").glob(f"vid{idx}_*.npz"))
+    if len(recs) != 1:
+        raise ValueError(f"scene {idx}: expected one record under {Path(scene_dir) / 'scene_meta'}, found {len(recs)}")
+    with np.load(recs[0], allow_pickle=False) as z:
+        return str(z["mode"])
+
+
+def index_text(indices: list[int]) -> str:
+    """Indices as the scripts read them: ``"4-11"`` for a run, ``"4,6,9"`` otherwise."""
+    s = sorted(indices)
+    if s == list(range(s[0], s[-1] + 1)):
+        return f"{s[0]}-{s[-1]}"
+    return ",".join(str(i) for i in s)
+
+
+def expected_wall(probe: dict, probe_wall: float, num_epochs: int) -> float:
+    """A training smoke's stated wall from its diagnostic run, s.
+
+    ``startup + num_epochs * (steps_per_epoch * seconds_per_step +
+    dev_pass_seconds)``, where ``startup`` is what the diagnostic run's process
+    took beyond its steps and its validation pass (imports, the run record,
+    building the model and the sets).
+
+    Args:
+        probe: ``probe_result.json`` of ``train_chips.py --probe-steps
+            --probe-dev-pass``.
+        probe_wall: The wall of the diagnostic run's process, s.
+        num_epochs: Intervals of the smoke.
+
+    Returns:
+        Seconds.
+    """
+    rate = float(probe["seconds_per_step_mean"])
+    dev = float(probe.get("dev_pass_seconds", 0.0))
+    startup = max(0.0, probe_wall - rate * int(probe["steps"]) - dev)
+    return startup + num_epochs * (int(probe["steps_per_epoch"]) * rate + dev)
+
+
+def epoch_losses(history: Path) -> list[dict]:
+    """Each interval's training and validation loss from a run's ``history.jsonl``, and whether both are finite."""
+    out = []
+    for line in history.read_text().splitlines():
+        h = json.loads(line)
+        tr, dv = h["train"]["loss"], h["dev"]["loss"]
+        out.append({"epoch": h["epoch"], "lr": h.get("lr"), "train_loss": tr, "dev_loss": dv,
+                    "finite": tr is not None and dv is not None and math.isfinite(tr) and math.isfinite(dv)})
+    return out
+
+
+class Walk:
+    """Runs steps in order into one output folder and writes one JSON line a step.
+
+    Args:
+        out_dir: The end-to-end run's folder; ``walk.jsonl`` and ``logs/`` go in it.
+        env: The environment every step runs in.
+    """
+
+    def __init__(self, out_dir: Path, env: dict[str, str]) -> None:
+        """Open the end-to-end run's line file; see the class docstring for the arguments."""
+        self.out = out_dir
+        self.env = env
+        (out_dir / "logs").mkdir(parents=True, exist_ok=True)
+        self.lines = out_dir / "walk.jsonl"
+
+    def record(self, line: dict) -> None:
+        """Append one step's line to ``walk.jsonl``."""
+        with open(self.lines, "a") as fh:
+            fh.write(json.dumps(line) + "\n")
+
+    def run(self, step: str, cmd: list[str], outputs: list[Path], extra: dict | None = None) -> dict:
+        """Run one step's command, log its output, and record its line; raise when it fails.
+
+        Args:
+            step: The step's name.
+            cmd: The command, ``sys.executable`` first.
+            outputs: Files or folders the step must leave.
+            extra: More fields for the line.
+
+        Returns:
+            The line written.
+
+        Raises:
+            StepFailed: on a non-zero exit or a missing output.
+        """
+        log = self.out / "logs" / f"{step}.log"
+        t0 = time.perf_counter()
+        with open(log, "w") as fh:
+            rc = subprocess.run(cmd, stdout=fh, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, env=self.env,
+                                cwd=str(REPO)).returncode
+        wall = time.perf_counter() - t0
+        present = {str(p): p.exists() for p in outputs}
+        line = {"step": step, "command": cmd, "exit_code": rc, "wall_seconds": round(wall, 2),
+                "outputs_present": present, "log": str(log), **(extra or {})}
+        line["ok"] = rc == 0 and all(present.values())
+        self.record(line)
+        if not line["ok"]:
+            raise StepFailed(step, line)
+        return line
+
+
+class StepFailed(RuntimeError):
+    """A step exited non-zero or left an output missing; the end-to-end run stops."""
+
+    def __init__(self, step: str, line: dict) -> None:
+        """Keep the step's name and line; the message names the step, its exit code and its log."""
+        super().__init__(f"step {step} failed: exit {line['exit_code']}, outputs {line['outputs_present']}, "
+                         f"log {line['log']}")
+        self.step, self.line = step, line
+
+
+def raw_every_dev_chip_args(base: list[str], dev_all: list[int], checkpoint: Path, device: str,
+                            batch_size: int, out_dir: Path) -> list[str]:
+    """``score_chips.py`` arguments that score the ``raw`` model on every validation chip over the whole chip.
+
+    The baselines need the A1 and A3 residuals, so their common evaluation region does
+    not exist for a chip whose scene the front end refused, and a model
+    scored over that region scores such a chip not at all. The ``raw`` model
+    reads the chip alone, so with neither ``--common-region`` nor
+    ``--regions`` the scorer scores it over every voxel of every chip it is
+    given, refused scenes included, and reads no residual (brief_0019 Note 2
+    item 1). Its numbers are over the whole chip and are not set beside the
+    baselines', which are over their common evaluation region.
+
+    Args:
+        base: The scorer's data, chip, residual, scene, worker and scene-size
+            arguments, without ``--indices``.
+        dev_all: Every validation scene's index, refused or not.
+        checkpoint: The ``raw`` smoke's last weights.
+        device: ``cpu`` or ``cuda``.
+        batch_size: Chips a forward pass.
+        out_dir: The run folder the scorer writes.
+
+    Returns:
+        The argument list, after ``python scripts/segmenter/score_chips.py``.
+    """
+    return [*base, "--indices", index_text(dev_all), "--checkpoint", str(checkpoint), "--arm", "raw",
+            "--device", device, "--batch-size", str(batch_size), "--out-dir", str(out_dir)]
+
+
+def git_commit() -> str:
+    """``git rev-parse HEAD`` of the repository the end-to-end run executes from, or ``unknown`` without git."""
+    try:
+        r = subprocess.run(["git", "-C", str(REPO), "rev-parse", "HEAD"], capture_output=True, text=True)
+    except OSError:
+        return "unknown"
+    return r.stdout.strip() if r.returncode == 0 and r.stdout.strip() else "unknown"
+
+
+def walk(scene_dir: Path, out: Path, workers: int, device: str, commit: str,
+         skip_train: list[int] | None = None) -> int:
+    """Run every step in order; stop at the first failure.
+
+    Args:
+        scene_dir: The scene set folder.
+        out: The end-to-end run's folder (empty or new).
+        workers: Worker processes of the steps that take them.
+        device: ``cpu`` (the GPU is hidden from every step) or ``cuda``.
+        commit: Written as the residuals' and chips' commit.
+        skip_train: Training scenes to leave out, as ``split_indices``.
+
+    Returns:
+        0 when every step passed, 1 otherwise.
+    """
+    env = dict(os.environ)
+    if device == "cpu":
+        env["CUDA_VISIBLE_DEVICES"] = ""
+    w = Walk(out, env)
+    py = sys.executable
+    data, runs, scores, cfg_dir = out / "data", out / "runs", out / "scores", out / "configs"
+    try:
+        # Configs: written by the end-to-end run, recorded as a step of its own.
+        t0 = time.perf_counter()
+        facts = scene_facts(scene_dir)
+        chips, train = resolve_chip_configs(facts)
+        cfg_dir.mkdir(parents=True, exist_ok=True)
+        for name, d, src in (("stand_in_chips.yaml", chips, SHIPPED["chips"]),
+                             ("stand_in_train_chips.yaml", train, SHIPPED["train_chips"])):
+            head = (f"# Written by scripts/data/walk_stand_in.py from {src.relative_to(REPO)}: cells_per_side "
+                    "and the source dataset set from the scene set.\n")
+            (cfg_dir / name).write_text(head + yaml.safe_dump(d, sort_keys=False))
+        raw_train = raw_train_config(train)
+        (cfg_dir / RAW_TRAIN_CONFIG).write_text(
+            f"# Written by scripts/data/walk_stand_in.py from {SHIPPED['train_chips'].relative_to(REPO)}: the raw "
+            f"arm's training chips, cut without residuals; the dataset name ends in {RAW_TRAIN_SUFFIX}.\n"
+            + yaml.safe_dump(raw_train, sort_keys=False))
+        for arm in ARMS:
+            shutil.copyfile(SHIPPED[arm], cfg_dir / SHIPPED[arm].name)
+        raw_cfg = cfg_dir / SHIPPED["raw"].name
+        raw_cfg.write_text(point_raw_arm_at(raw_cfg.read_text(), raw_train["dataset"]))
+        smoke = {arm: yaml.safe_load((cfg_dir / SHIPPED[arm].name).read_text()) for arm in ARMS}
+        split = split_indices(train, smoke["raw"], skip_train)
+        d0, d1 = split["dev"]
+        w.record({"step": "configs", "command": "internal", "exit_code": 0,
+                  "wall_seconds": round(time.perf_counter() - t0, 2), "scene_facts": facts, "split": split,
+                  "commit": commit, "device": device,
+                  "outputs_present": {str(p): p.exists() for p in sorted(cfg_dir.iterdir())}, "ok": True})
+
+        res = data / RESIDUAL_SCENES
+        w.run("front_end", [py, "scripts/data/write_front_end_residuals.py", "--data-dir", str(scene_dir),
+                            "--indices", index_text(list(range(d0, d1 + 1)) + split["train"]),
+                            "--residual-out", str(res), "--residual-commit", commit, "--frozen-commit", commit,
+                            "--workers", str(workers), "--log", str(out / "logs" / "front_end.jsonl"),
+                            "--allow-refusals"],
+              [res / "data_a1", res / "data_a3", res / "front_end", out / "logs" / "front_end.jsonl"])
+        refused = refused_scenes(out / "logs" / "front_end.jsonl")
+        dev_all = list(range(d0, d1 + 1))
+        dev_scored = [i for i in dev_all if i not in refused]
+        # A residual input configuration's trainer reads a residual chip for every validation chip of its one
+        # range, so with a validation scene refused its range is cut to the longest run of scenes that have
+        # residuals.
+        dev_run = longest_run(dev_scored)
+        if dev_run is None:
+            raise StepFailed("refusals", {"exit_code": 1, "outputs_present": {},
+                                          "log": "every development scene was refused by the front end"})
+        dev_train = {"raw": [d0, d1]}
+        for arm in ARMS[1:]:
+            dev_train[arm] = list(dev_run)
+            if tuple(dev_run) != (d0, d1):
+                path = cfg_dir / SHIPPED[arm].name
+                path.write_text(set_dev_indices(path.read_text(), *dev_run))
+        w.record({"step": "refusals", "command": "internal", "exit_code": 0, "wall_seconds": 0.0,
+                  "refused": {str(i): r for i, r in sorted(refused.items())},
+                  "refused_development": [i for i in dev_all if i in refused],
+                  "refused_training": [i for i in split["train"] if i in refused],
+                  "development_scored": dev_scored, "development_in_training": dev_train,
+                  "outputs_present": {}, "ok": True})
+
+        sc = data / chips["dataset"]
+        w.run("cut_scene_chips", [py, "scripts/data/cut_layered_chips.py", "--config",
+                                  str(cfg_dir / "stand_in_chips.yaml"), "--source-dir", str(scene_dir),
+                                  "--out-dir", str(sc), "--start", str(d0), "--stop", str(d1 + 1),
+                                  "--workers", str(workers), "--run-dir", str(out / "logs" / "cut_scene_chips")],
+              [sc / "data_all", sc / "label_msk", sc / "pointing", sc / "scene_meta"])
+
+        rc_dir = data / smoke["raw"]["residual_dataset"]
+        w.run("cut_residual_chips", [py, "scripts/data/cut_residual_chips.py", "--scenes", str(res), "--chips",
+                                     str(sc), "--out", str(rc_dir), "--indices", f"{d0}-{d1}", "--commit", commit,
+                                     "--workers", str(workers), "--log", str(out / "logs" / "residual_chips.jsonl")],
+              [rc_dir / "data_a1", rc_dir / "data_a3", rc_dir / "front_end"])
+        w.run("check_residual_chips", [py, "scripts/data/cut_residual_chips.py", "--check", "--scenes", str(res),
+                                       "--chips", str(sc), "--out", str(rc_dir), "--indices", f"{d0}-{d1}",
+                                       "--workers", str(workers), "--report",
+                                       str(out / "logs" / "residual_chip_check.json")],
+              [out / "logs" / "residual_chip_check.json"])
+
+        tc, tr = data / train["dataset"], data / train["residual_dataset"]
+        tc_raw = data / raw_train["dataset"]
+        index_name = smoke["raw"]["train_index_file"]
+        w.run("cut_training_chips_raw", [py, "scripts/data/cut_training_chips.py", "smoke", "--config",
+                                         str(cfg_dir / RAW_TRAIN_CONFIG), "--indices", index_text(split["train"]),
+                                         "--scene-dir", str(scene_dir), "--no-residuals", "--stage", str(data),
+                                         "--state-dir", str(out / "state_raw"), "--commit", commit, "--workers",
+                                         str(workers)],
+              [tc_raw / index_name])
+        w.run("cut_training_chips", [py, "scripts/data/cut_training_chips.py", "smoke", "--config",
+                                     str(cfg_dir / "stand_in_train_chips.yaml"), "--indices",
+                                     index_text(split["train"]), "--scene-dir", str(scene_dir), "--residual-dir",
+                                     str(res), "--stage", str(data), "--state-dir", str(out / "state"), "--commit",
+                                     commit, "--workers", str(workers)],
+              [tc / index_name, tr / index_name])
+        # Each input configuration's training set and the scenes it keeps: raw every training scene, the
+        # 5-channel early-fusion configuration the training scenes the front end did not refuse.
+        sets = {"raw": (raw_train["dataset"], None), "raw_a3_a1": (train["dataset"], train["residual_dataset"])}
+        n_train, kept = {}, {}
+        for arm, (cd_name, _) in sets.items():
+            with open(data / cd_name / index_name) as fh:
+                n_train[arm] = sum(1 for _ in csv.DictReader(fh))
+            kept[arm] = chip_scenes(data / cd_name / index_name)
+        followed = [i for i in split["train"] if scene_mode(scene_dir, i) == "tracked"]
+        w.record({"step": "kept_scenes", "command": "internal", "exit_code": 0, "wall_seconds": 0.0,
+                  "training_scenes": split["train"], "followed_training_scenes": followed,
+                  "refused_training": [i for i in split["train"] if i in refused],
+                  "kept": kept, "kept_followed": {a: [i for i in v if i in followed] for a, v in kept.items()},
+                  "n_training_chips": n_train, "outputs_present": {}, "ok": True})
+
+        pw = {}
+        for arm, (cd_name, rd_name) in sets.items():
+            pw_out = out / f"pos_weight_{arm}.json"
+            res_args = ["--no-residuals"] if rd_name is None else ["--residuals", rd_name]
+            w.run(f"pos_weight_{arm}", [py, "scripts/segmenter/pos_weight.py", "--indices", f"0-{n_train[arm] - 1}",
+                                        "--chips", cd_name, *res_args, "--configs", str(cfg_dir / SHIPPED[arm].name),
+                                        "--out", str(pw_out), "--data-root", str(data)],
+                  [pw_out], {"n_training_chips": n_train[arm]})
+            pw[arm] = json.loads(pw_out.read_text())["every_voxel"]["pos_weight"]
+
+        last = {}
+        for arm in ARMS:
+            cfg_path = cfg_dir / SHIPPED[arm].name
+            roots = ["--data-root", str(data), "--runs-root", str(runs)]
+            pr = runs / f"probe_{arm}"
+            pl = w.run(f"probe_{arm}", [py, "scripts/segmenter/train_chips.py", "--config", str(cfg_path),
+                                        "--output-root", str(pr), "--probe-steps", str(PROBE_STEPS),
+                                        "--probe-dev-pass", *roots],
+                       [pr / "probe_result.json", pr / "probe_steps.jsonl"])
+            probe = json.loads((pr / "probe_result.json").read_text())
+            n_ep = int(smoke[arm]["num_epochs"])
+            stated = expected_wall(probe, pl["wall_seconds"], n_ep)
+            rr = runs / f"smoke_{arm}"
+            last[arm] = rr / "models" / f"ep{n_ep:03d}.pth"
+            # The stated wall is written before the smoke starts (conventions 4.3).
+            w.record({"step": f"stated_wall_{arm}", "command": "internal", "exit_code": 0, "wall_seconds": 0.0,
+                      "seconds_per_step": probe["seconds_per_step_mean"],
+                      "steps_per_epoch": probe["steps_per_epoch"], "dev_pass_seconds": probe.get("dev_pass_seconds"),
+                      "num_epochs": n_ep, "stated_wall_seconds": round(stated, 1),
+                      "fail_line_seconds": round(WALL_FAIL_FACTOR * stated, 1), "pos_weight": pw[arm],
+                      "outputs_present": {}, "ok": True})
+            tl = w.run(f"train_{arm}", [py, "scripts/segmenter/train_chips.py", "--config", str(cfg_path),
+                                        "--output-root", str(rr), *roots],
+                       [rr / "history.jsonl", last[arm], rr / "run_record.json"])
+            losses = epoch_losses(rr / "history.jsonl")
+            over = tl["wall_seconds"] > WALL_FAIL_FACTOR * stated
+            w.record({"step": f"losses_{arm}", "command": "internal", "exit_code": 0, "wall_seconds": 0.0,
+                      "epochs": losses, "all_finite": all(x["finite"] for x in losses) and len(losses) == n_ep,
+                      "stated_wall_seconds": round(stated, 1), "measured_wall_seconds": tl["wall_seconds"],
+                      "over_fail_line": over, "outputs_present": {}, "ok": all(x["finite"] for x in losses)})
+            if not all(x["finite"] for x in losses) or len(losses) != n_ep:
+                raise StepFailed(f"losses_{arm}", {"exit_code": 1, "outputs_present": {}, "log": str(rr)})
+
+        base = ["--data-root", str(data), "--chips-dir", chips["dataset"], "--residual-dir",
+                smoke["raw"]["residual_dataset"], "--scenes-dir", str(scene_dir), "--workers", str(workers),
+                "--scene-px", str(facts["height"])]
+        common = [*base, "--indices", index_text(dev_scored)]
+        ref = scores / "references"
+        w.run("score_references", [py, "scripts/segmenter/score_chips.py", *common, "--out-dir", str(ref)],
+              [ref / "per_chip.jsonl", ref / "common_region", ref / "regions"])
+        per_chip = [ref / "per_chip.jsonl"]
+        for arm in ARMS:
+            od = scores / f"smoke_{arm}"
+            w.run(f"score_{arm}", [py, "scripts/segmenter/score_chips.py", *common, "--checkpoint", str(last[arm]),
+                                   "--arm", arm, "--common-region", str(ref / "common_region"), "--regions",
+                                   str(ref / "regions"), "--device", device, "--batch-size",
+                                   str(smoke[arm]["batch_size"]), "--out-dir", str(od)],
+                  [od / "per_chip.jsonl", od / "model.json"])
+            per_chip.append(od / "per_chip.jsonl")
+        w.run("summarize", [py, "scripts/segmenter/score_chips.py", "--summarize", *map(str, per_chip), "--split",
+                            "development", "--out", str(scores / "summary_dev.json")],
+              [scores / "summary_dev.json", scores / "summary_dev.md"])
+        # The raw model on every validation chip, refused scenes included, over the whole chip.
+        od = scores / RAW_EVERY_DEV
+        w.run("score_raw_every_dev_chip",
+              [py, "scripts/segmenter/score_chips.py",
+               *raw_every_dev_chip_args(base, dev_all, last["raw"], device, smoke["raw"]["batch_size"], od)],
+              [od / "per_chip.jsonl", od / "model.json"], {"development_chips": dev_all})
+        w.run("summarize_raw_every_dev_chip",
+              [py, "scripts/segmenter/score_chips.py", "--summarize", str(od / "per_chip.jsonl"), "--split",
+               "development", "--out", str(scores / f"summary_{RAW_EVERY_DEV}.json")],
+              [scores / f"summary_{RAW_EVERY_DEV}.json", scores / f"summary_{RAW_EVERY_DEV}.md"])
+        w.run("chip_contents", [py, "scripts/data/score_layered_chips.py", "--chip-dir", str(sc), "--source-dir",
+                                str(scene_dir), "--out", str(scores / "chip_contents.json"), "--workers",
+                                str(workers)],
+              [scores / "chip_contents.json"])
+    except StepFailed as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    except (ValueError, OSError, KeyError) as exc:
+        # A failure of the end-to-end run's own reading (configs, facts) is a step too.
+        w.record({"step": "walk", "command": "internal", "exit_code": 1, "wall_seconds": 0.0,
+                  "error": f"{type(exc).__name__}: {exc}", "outputs_present": {}, "ok": False})
+        print(f"end-to-end run failed: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Parse the arguments, refuse a used output folder, and run the steps end to end."""
+    p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    p.add_argument("--scene-dir", required=True, type=Path, help="The scene set folder.")
+    p.add_argument("--out-dir", required=True, type=Path,
+                   help="The end-to-end run's folder, empty or new: data, runs, scores, configs, logs and "
+                        "walk.jsonl.")
+    p.add_argument("--workers", type=int, default=1, help="Worker processes; at most the CPUs of the affinity mask.")
+    p.add_argument("--device", choices=("cpu", "cuda"), default="cpu",
+                   help="cpu hides the GPU from every step; cuda leaves it to the trainer and scorer.")
+    p.add_argument("--commit", default=None, help="Commit recorded with the residuals and chips; default git HEAD.")
+    p.add_argument("--skip-training-scenes", default=None,
+                   help="Training scenes to leave out, e.g. 7 or 5,7: a scene a step refuses, so the rest of the "
+                        "path can run end to end; recorded in the configs line.")
+    a = p.parse_args(argv)
+    n_cpu = len(os.sched_getaffinity(0))
+    if not 1 <= a.workers <= n_cpu:
+        raise SystemExit(f"--workers must be in [1, {n_cpu}] (the CPUs in this process's affinity mask)")
+    out = a.out_dir.resolve()
+    if out.exists() and any(out.iterdir()):
+        raise SystemExit(f"{out} is not empty; an end-to-end run writes into an empty folder")
+    out.mkdir(parents=True, exist_ok=True)
+    skip = [int(x) for x in a.skip_training_scenes.split(",")] if a.skip_training_scenes else None
+    return walk(a.scene_dir.resolve(), out, a.workers, a.device, a.commit or git_commit(), skip)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

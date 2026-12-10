@@ -1,0 +1,163 @@
+"""The five method variants and their score (``localizer.gate.front_end_arms``).
+
+The variant table is brief_0013 section 4's; the score is the residual in sigma
+through the PSF's matched filter with unit gain on white noise (section 6);
+a method variant re-run on additive parts of a scene with its artifact correction, shifts
+and weights fixed gives residuals that add up to the scene's (section 6 item 6).
+"""
+
+from __future__ import annotations
+
+import dataclasses
+
+import numpy as np
+import pytest
+
+from localizer.gate import front_end_arms as fe
+from localizer.gate import one_frame_contrast as ofc
+from localizer.gate import registered_median as rgm
+from localizer.gate import scene_predictor as sp
+from localizer.gate import sensor_artifacts as sa
+from localizer.gate import terrain_alignment as ta
+
+from tests.synth.layered_helpers import REPO
+
+CFG = REPO / "configs" / "gate"
+SIGMA = 16.0
+
+
+def _pieces(n_samples: int = 4000) -> fe.PieceConfigs:
+    """The shipped component configs, shrunk for 96 px frames of 20 frames."""
+    return fe.PieceConfigs(
+        cleaning=sa.load_config(CFG / "sensor_artifacts.yaml"),
+        alignment=dataclasses.replace(ta.load_config(CFG / "terrain_alignment.yaml"), coarse_tile_px=32,
+                                      fine_tile_px=16, min_template_frames=4),
+        median=dataclasses.replace(rgm.load_config(CFG / "registered_median.yaml"), min_valid_frames=4),
+        predictor=dataclasses.replace(sp.load_config(CFG / "scene_predictor.yaml"), n_samples=n_samples,
+                                      chunk_samples=1000))
+
+
+def _parts(seed: int = 0, n_t: int = 20, size: int = 96) -> tuple[np.ndarray, np.ndarray]:
+    """Two additive float parts of a small scene: a jittered texture with a hot pixel, and read noise."""
+    rng = np.random.default_rng(seed)
+    big = 2 * size
+    f = np.fft.fftfreq(big)
+    g = np.exp(-0.5 * (np.hypot(f[:, None], f[None, :]) * 2 * np.pi * 2.0) ** 2)
+    tex = np.fft.ifft2(np.fft.fft2(rng.standard_normal((big, big))) * g).real
+    tex = 1600.0 + tex / tex.std() * 160.0
+    d = rng.uniform(-0.8, 0.8, (n_t, 2))
+    a = np.empty((n_t, size, size))
+    o = (big - size) // 2
+    for t in range(n_t):
+        ramp = np.exp(-2j * np.pi * (f[:, None] * d[t, 0] + f[None, :] * d[t, 1]))
+        a[t] = np.fft.ifft2(np.fft.fft2(tex) * ramp).real[o:o + size, o:o + size]
+    a[:, 40, 50] += 60 * SIGMA                      # a hot pixel, after the optics
+    return a, rng.normal(0.0, SIGMA, a.shape)
+
+
+def test_shipped_arm_table_is_the_briefs():
+    """A1 artifact-corrected, registered, median; A2 as the frames come, predictor 1/2; A3 to A5
+    artifact-corrected, registered, predictor 1/2, 2/4, 4/8."""
+    c = fe.load_config(CFG / "front_end_arms.yaml")
+    rows = {a.name: (a.clean, a.line_up, a.removal, a.gaps) for a in c.arms}
+    assert rows == {"A1": (True, True, "median", None), "A2": (False, False, "predictor", (1, 2)),
+                    "A3": (True, True, "predictor", (1, 2)), "A4": (True, True, "predictor", (2, 4)),
+                    "A5": (True, True, "predictor", (4, 8))}
+    assert c.psf_fwhm_px == 2.0 and c.read_noise_counts == SIGMA
+
+
+def test_matched_filter_unit_gain_on_white_noise():
+    """White noise of 1 sigma scores with standard deviation 1 within 0.01.
+
+    About 64 x 250 x 250 = 4e6 scores; the filter correlates neighbours over
+    about 10 px, so some 4e5 independent values and a standard error of the
+    standard deviation near 0.001; 0.01 is ten of those.
+    """
+    rng = np.random.default_rng(5)
+    r = rng.normal(0.0, SIGMA, (64, 256, 256))
+    s = fe.matched_filter_score(r, np.ones(r.shape, dtype=bool), 2.0, SIGMA, 3)
+    assert abs(float(np.nanstd(s)) - 1.0) < 0.01
+    assert abs(float(np.nanmean(s))) < 0.01
+
+
+def test_matched_filter_point_scores_its_matched_snr():
+    """A centred point of flux F counts scores ``(F / sigma) ||k||_2`` at its pixel, to float32 precision."""
+    k = ofc.psf_kernel(2.0 * ofc.FWHM_TO_SIGMA, 3)
+    r = np.zeros((1, 33, 33))
+    flux = 50.0 * SIGMA
+    r[0, 13:20, 13:20] = flux * k
+    s = fe.matched_filter_score(r, np.ones(r.shape, dtype=bool), 2.0, SIGMA, 3)
+    assert s[0, 16, 16] == pytest.approx(flux / SIGMA * float(np.sqrt(np.sum(k * k))), rel=1e-6)
+
+
+def test_matched_filter_undefined_footprint_is_nan():
+    """An invalid voxel makes its 7 x 7 neighbourhood NaN, and so is the 3 px frame border."""
+    r = np.zeros((1, 32, 32))
+    m = np.ones(r.shape, dtype=bool)
+    m[0, 16, 16] = False
+    s = fe.matched_filter_score(r, m, 2.0, SIGMA, 3)
+    expect = np.zeros((32, 32), dtype=bool)
+    expect[13:20, 13:20] = True
+    expect[:3] = expect[-3:] = True
+    expect[:, :3] = expect[:, -3:] = True
+    np.testing.assert_array_equal(np.isnan(s[0]), expect)
+
+
+def test_arms_run_and_frames_with_residual():
+    """Every variant returns a residual; a predictor variant with gaps (a, b) leaves T - 2 b frames;
+    registered predictor variants carry their shifts."""
+    a, n = _parts()
+    vol = np.rint(a + n)
+    cfg = fe.load_config(CFG / "front_end_arms.yaml")
+    out, state = fe.run_arms(vol, cfg.arms, _pieces())
+    n_t = vol.shape[0]
+    assert out["A1"].frames_with_residual == n_t and out["A1"].position_shifts is None
+    assert out["A2"].frames_with_residual == n_t - 4 and out["A2"].position_shifts is None
+    for name, b in (("A3", 2), ("A4", 4), ("A5", 8)):
+        assert out[name].frames_with_residual == n_t - 2 * b
+        np.testing.assert_array_equal(out[name].position_shifts, state.shifts)
+    assert state.cleaning.hot_pixels[40, 50]
+    # A1's residual away from the hot pixel is near the read noise (artifact-corrected, registered, median):
+    # within 1.3 sigma, the median's noise sqrt(1 + pi / (2 * 20)) = 1.04 plus spline error.
+    r = out["A1"].residual[out["A1"].valid] / SIGMA
+    assert float(np.sqrt(np.mean(r.astype(np.float64) ** 2))) < 1.3
+
+
+@pytest.mark.parametrize("name", ["A2", "A3", "A5"])
+def test_parts_add_up_to_the_scene(name):
+    """With the scene's replaced pixels, shifts and weights fixed, part residuals sum to the scene's.
+
+    The scene is the float sum of the two parts (not rounded), so the only
+    difference is float32 storage of the residuals: 1e-3 counts.
+    """
+    a, n = _parts()
+    vol = a + n
+    cfg = fe.load_config(CFG / "front_end_arms.yaml")
+    spec = cfg.arm(name)
+    pieces = _pieces()
+    out, state = fe.run_arms(vol, (spec,), pieces)
+    o = out[name]
+    ra, va = fe.apply_to_part(spec, a, o, state, pieces)
+    rn, vn = fe.apply_to_part(spec, n, o, state, pieces)
+    both = va & vn & o.valid
+    assert both.sum() > 0.5 * o.valid.sum()
+    np.testing.assert_allclose(ra[both] + rn[both], o.residual[both], atol=1e-3)
+
+
+def test_exact_shifts_are_used_when_given():
+    """Shifts passed in are the ones used for registration, and no alignment runs."""
+    a, n = _parts()
+    vol = np.rint(a + n)
+    cfg = fe.load_config(CFG / "front_end_arms.yaml")
+    d = np.zeros((vol.shape[0], 2))
+    out, state = fe.run_arms(vol, (cfg.arm("A3"),), _pieces(), shifts=d)
+    assert state.shifts_given and state.alignment is None
+    np.testing.assert_array_equal(out["A3"].position_shifts, d)
+
+
+def test_bad_arm_table_raises():
+    """A predictor variant without valid gaps, and a median variant with gaps, raise naming the variant."""
+    with pytest.raises(ValueError, match="A9"):
+        fe.ArmSpec("A9", True, True, "predictor", (2, 2))
+    with pytest.raises(ValueError, match="A8"):
+        fe.ArmSpec("A8", True, True, "median", (1, 2))

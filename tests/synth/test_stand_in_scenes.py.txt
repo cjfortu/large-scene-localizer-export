@@ -1,0 +1,193 @@
+"""The stand-in scene set's maker (``scripts/data/make_stand_in_scenes.py``, brief_0019 section 4.3).
+
+The stand-in must differ from the layered v2 sets in three ways: only the
+four kinds of file, every target straight and faster than 2.0 px/frame, and
+both modes (target-following, not target-following). These tests hold
+the shipped configs to that, make a small set twice to show it is
+byte-identical, and show the maker's check refuses a set that breaks a rule. The small set is 128 x 128 x
+16 so the suite stays in seconds; its field period holds a followed target:
+128 + 2 * 8 + (2.0 + 5.0) * 15 + 12 = 261 px < 288 px.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import sys
+
+import numpy as np
+import pytest
+import yaml
+
+from localizer.synth import layered as L
+from localizer.synth.layered_config import config_from_dict
+
+from tests.synth.layered_helpers import REPO
+
+SCRIPTS = REPO / "scripts" / "data"
+BASE = REPO / "configs" / "data" / "stand_in_512x512x64.yaml"
+VARIANTS = REPO / "configs" / "data" / "stand_in_variants.yaml"
+TRAIN_CHIPS = REPO / "configs" / "data" / "stand_in_train_chips.yaml"
+SPEED_FLOOR = 2.0
+"""The cap of configs/data/layered_512_v2.yaml, which every stand-in target must exceed (brief_0019 section 4.3)."""
+
+
+def _module(name: str):
+    """A script under ``scripts/data/`` as a module, registered under its name for worker processes."""
+    sys.path.insert(0, str(SCRIPTS))
+    if name in sys.modules:
+        return sys.modules[name]
+    spec = importlib.util.spec_from_file_location(name, SCRIPTS / f"{name}.py")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _small_dict(m, n_scenes: int = 4) -> dict:
+    """The shipped stand-in config cut to ``n_scenes`` scenes of 128 x 128 x 16, seeded so both modes occur.
+
+    The seed is the first from the shipped one up whose scenes hold a
+    target-following scene and one that is not, read from the tracking draws alone.
+    """
+    d = m.resolve_config_dict(BASE)
+    d.update({"dataset": "stand_in_test", "n_scenes": n_scenes, "n_frames": 16, "image_size": [128, 128]})
+    d["render"]["field_period_px"] = 288
+    d["targets"]["chip_size"] = 64
+    for seed in range(d["dataset_seed"], d["dataset_seed"] + 100):
+        d["dataset_seed"] = seed
+        t = m.tracked_draws(config_from_dict(d), list(range(n_scenes)))
+        if t.any() and not t.all():
+            return d
+    raise AssertionError("no seed in 100 gives both modes")
+
+
+def test_shipped_config_is_fast_straight_and_mixed():
+    """The base config: mean speeds above the cap, every path straight at constant speed, half the scenes target-following."""
+    m = _module("make_stand_in_scenes")
+    cfg = config_from_dict(m.resolve_config_dict(BASE))
+    assert cfg.targets.mean_speed_px_per_frame[0] > SPEED_FLOOR
+    assert cfg.targets.path_weights["straight"] == 1.0
+    assert cfg.targets.path_shapes.straight_speed_amplitude == (0.0, 0.0)
+    assert 0.0 < cfg.tracking.tracked_probability < 1.0
+    assert m.load_variants(VARIANTS)["speed_floor_px_per_frame"] == SPEED_FLOOR
+
+
+@pytest.mark.parametrize("name", ["384x384x64", "640x640x64", "512x512x48", "512x512x96"])
+def test_each_variant_resolves_and_changes_only_its_keys(name):
+    """A variant is the base with its dataset, size, frame count and field period, and nothing else changed."""
+    m = _module("make_stand_in_scenes")
+    base = m.resolve_config_dict(BASE)
+    d = m.resolve_config_dict(BASE, VARIANTS, name)
+    v = m.load_variants(VARIANTS)["variants"][name]
+    assert (d["dataset"], d["image_size"], d["n_frames"], d["render"]["field_period_px"]) == (
+        v["dataset"], v["image_size"], v["n_frames"], v["field_period_px"])
+    for k in base:
+        if k not in ("dataset", "image_size", "n_frames", "render"):
+            assert d[k] == base[k], k
+    assert {k: x for k, x in d["render"].items() if k != "field_period_px"} == \
+        {k: x for k, x in base["render"].items() if k != "field_period_px"}
+
+
+def test_unknown_variant_is_refused():
+    """A variant name the file does not hold is refused, naming the names it holds."""
+    m = _module("make_stand_in_scenes")
+    with pytest.raises(ValueError, match="no variant"):
+        m.resolve_config_dict(BASE, VARIANTS, "100x100x10")
+
+
+def test_shipped_seed_puts_both_modes_in_every_split():
+    """With the shipped seed, the validation, training and test scenes each hold target-following scenes and scenes that are not.
+
+    The split is the training chip config's: excluded ranges (validation,
+    test) and blocks A and B (training).
+    """
+    m = _module("make_stand_in_scenes")
+    cfg = config_from_dict(m.resolve_config_dict(BASE))
+    split = yaml.safe_load(TRAIN_CHIPS.read_text())
+    (d0, d1), (r0, r1) = split["excluded_index_ranges"]
+    train = list(range(*split["block_a"])) + list(range(*split["block_b"]))
+    assert sorted(list(range(d0, d1)) + train + list(range(r0, r1))) == list(range(cfg.n_scenes))
+    for idxs in (list(range(d0, d1)), train, list(range(r0, r1))):
+        t = m.tracked_draws(cfg, idxs)
+        assert t.any() and not t.all(), idxs
+
+
+def test_tracked_draws_match_the_generator():
+    """The modes read from the tracking draws alone are the modes the generator gives the scenes."""
+    m = _module("make_stand_in_scenes")
+    cfg = config_from_dict(_small_dict(m))
+    idxs = list(range(cfg.n_scenes))
+    assert m.tracked_draws(cfg, idxs).tolist() == [bool(L.build_scene(cfg, i).tracked) for i in idxs]
+
+
+def test_track_steps_on_hand_made_tracks():
+    """A straight track at constant speed has its speed every step and no turn; a turning track shows the turn."""
+    m = _module("make_stand_in_scenes")
+    t = np.arange(5, dtype=np.float64)
+    straight = np.stack([3.0 * t, 4.0 * t], axis=1)                    # 5 px/frame along (3, 4)
+    turning = np.stack([np.r_[0, 0, 0, 1, 2.0], np.r_[0, 1, 2, 2, 2.0]], axis=1)   # col, then row: 90 deg
+    speed, turn = m.track_steps({"target_pos_terrain": np.stack([straight, turning])})
+    assert speed.shape == turn.shape == (2, 4)
+    np.testing.assert_allclose(speed[0], 5.0, rtol=0, atol=1e-12)
+    np.testing.assert_allclose(turn[0], 0.0, rtol=0, atol=1e-9)
+    np.testing.assert_allclose(turn[1], [0.0, 0.0, 90.0, 90.0], rtol=0, atol=1e-9)
+
+
+@pytest.fixture(scope="module")
+def made(tmp_path_factory):
+    """A small stand-in made twice into two folders: ``(dir_1, dir_2, summary_1)``."""
+    m = _module("make_stand_in_scenes")
+    root = tmp_path_factory.mktemp("stand_in")
+    d = _small_dict(m)
+    s1 = m.make_scenes(d, root / "a" / "scenes", root / "a" / "run", 1, SPEED_FLOOR)
+    m.make_scenes(d, root / "b" / "scenes", root / "b" / "run", 1, SPEED_FLOOR)
+    return root / "a" / "scenes", root / "b" / "scenes", s1
+
+
+def test_same_seed_twice_gives_byte_identical_files(made):
+    """Every file of the set made twice is byte-identical (conventions section 5, determinism)."""
+    a, b, _ = made
+    fa = sorted(p.relative_to(a) for p in a.rglob("*") if p.is_file())
+    fb = sorted(p.relative_to(b) for p in b.rglob("*") if p.is_file())
+    assert fa == fb and len(fa) == 4 * 4
+    for rel in fa:
+        assert (a / rel).read_bytes() == (b / rel).read_bytes(), rel
+
+
+def test_made_set_is_fast_straight_mixed_and_four_kinds_only(made):
+    """The maker's check passes: only the four folders, every step above the floor and straight, both modes."""
+    a, _, s = made
+    assert s["ok"], s["problems"]
+    assert sorted(p.name for p in a.iterdir()) == ["data_all", "label_msk", "pointing", "scene_meta"]
+    assert s["speed_px_per_frame"]["min"] > SPEED_FLOOR
+    assert s["counts"]["followed"] >= 1 and s["counts"]["not_followed"] >= 1
+    for row in s["scenes"]:
+        if row["n_targets"]:
+            assert row["turn_max_deg"] <= 1e-6
+        if row["mode"] == "ground_stabilized":
+            assert row["los_extent_px"] == [0.0, 0.0]
+
+
+def test_check_refuses_an_extra_file_and_a_slow_floor(made, tmp_path):
+    """A file beside the four folders, or a floor above the targets' speed, is a problem the check names."""
+    m = _module("make_stand_in_scenes")
+    a, _, _ = made
+    s = m.summarize_set(a, 100.0)
+    assert not s["ok"] and any("not above" in p for p in s["problems"])
+    extra = a / "dataset_metadata.json"
+    extra.write_text("{}")
+    try:
+        s = m.summarize_set(a, SPEED_FLOOR)
+        assert not s["ok"] and any("dataset_metadata.json" in p for p in s["problems"])
+    finally:
+        extra.unlink()
+
+
+def test_maker_refuses_a_used_folder(made, tmp_path):
+    """A stand-in is made into an empty folder only, and its run folder may not lie inside it."""
+    m = _module("make_stand_in_scenes")
+    a, _, _ = made
+    with pytest.raises(ValueError, match="not empty"):
+        m.make_scenes(_small_dict(m), a, tmp_path / "run", 1, SPEED_FLOOR)
+    with pytest.raises(ValueError, match="inside the scene set"):
+        m.make_scenes(_small_dict(m), tmp_path / "new", tmp_path / "new" / "run", 1, SPEED_FLOOR)

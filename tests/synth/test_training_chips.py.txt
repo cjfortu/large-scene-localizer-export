@@ -1,0 +1,597 @@
+"""The training chip sets of spec_0006 (WS4 P4.3): the cell rule, the order, the files, the promotion, the checks.
+
+Tested on small scenes from the layered generator (64 x 64 x 16, a 2 x 2 grid
+of 32 px cells; ``tests/synth/layered_helpers.py``), a third of them
+target-following (rate-tracked pointing), with residual files written by
+``localizer.gate.residual_dataset``'s own writer. The residuals are random numbers, not the front end's: the cutter
+only slices them, and the front end's writer is shown equal to WS3 P3.4's
+files on the real scenes in the phase itself. The test config's index ranges are
+scenes 4 to 9 (A) and 12 to 19 in sub-ranges of 3 (B01 to B03), with 0 to 3
+excluded, so every branch of the code runs on a handful of scenes.
+
+Each index range goes the way the chain takes it: cut into a staging folder,
+checked, given its ``chip_index_<block>.csv`` and ``SHA256SUMS_<block>``,
+copied into the set's folder (a stand-in for the canonical copy), read back
+against its list (a stand-in for the ``O_DIRECT`` read-back of the home
+chain, which writes the same JSON), recorded, and marked done. A small
+"v2" chip set of scenes 4 to 9, cut by spec_0003 D8's rule, stands in for
+``layered_v2_128x128x64`` in D7 check 3.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import re
+import shutil
+import sys
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from localizer.gate import residual_dataset as rd
+from localizer.segmenter import chip_data as cd
+from localizer.synth import layered as L
+from localizer.synth import layered_chips as C
+from localizer.synth.layered_config import ConfigError, config_from_dict
+
+from tests.synth.layered_helpers import REPO, main_dict, small_dict
+
+SCRIPTS = REPO / "scripts" / "data"
+TRAIN_YAML = REPO / "configs" / "data" / "layered_v2_train_128.yaml"
+EXT_YAML = REPO / "configs" / "data" / "layered_512_v2_ext.yaml"
+READ_NOISE = 16.0
+ARMS = ("A1", "A3")
+COMMIT = "abc1234"
+SUMS_LINE = re.compile(r"^[0-9a-f]{64}  [^ ].*$")
+"""One line of ``sha256sum`` output, as ``sha256sum -c`` reads it: digest, two spaces, path."""
+
+
+def _module(name: str):
+    """A script under ``scripts/data/`` as a module, registered under its name.
+
+    Registered so that its dataclass can be built and its functions and
+    config pickled into worker processes, which look the module up by name.
+    """
+    sys.path.insert(0, str(SCRIPTS))
+    if name in sys.modules:
+        return sys.modules[name]
+    spec = importlib.util.spec_from_file_location(name, SCRIPTS / f"{name}.py")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+T = _module("cut_training_chips")
+K = _module("check_training_chips")
+CRC = _module("cut_residual_chips")
+
+
+def _cfg_dict(**over) -> dict:
+    """The small test config: 2 x 2 cells of 32 px, scenes 4 to 9 and 12 to 19, 0 to 3 excluded."""
+    d = {"dataset": "train_test", "residual_dataset": "train_test_residual", "source_datasets": ["layered_test"],
+         "train_chip_seed": 7, "cells_per_side": 2, "chip_px": 32, "residual_arms": list(ARMS),
+         "excluded_index_ranges": [[0, 4]], "block_a": [4, 10], "block_b": [12, 20], "block_b_size": 3}
+    d.update(over)
+    return d
+
+
+def _write_residuals(scene_dir: Path, res_dir: Path, idx: int) -> None:
+    """Random A1 and A3 residuals of one scene, with random valid masks, in the residual set's layout."""
+    stem = f"vid{idx}_{C.source_label(scene_dir, idx)}"
+    vol = np.load(scene_dir / "data_all" / f"{stem}.npy", mmap_mode="r")
+    shape = tuple(vol.shape)
+    rng = np.random.default_rng(1000 + idx)
+    residuals, info = {}, {}
+    for arm in ARMS:
+        valid = rng.random(shape) > 0.1
+        residuals[arm] = rd.encode_residual(rng.normal(0.0, READ_NOISE, shape), valid, READ_NOISE)
+        info[arm] = {"frame": rd.FRAME_SENSOR, "valid": valid}
+    rec = rd.scene_record(stem=stem, shifts_px=np.zeros((shape[0], 2)), reference_index=shape[0] // 2, arms=info,
+                          shape=shape, read_noise_counts=READ_NOISE, edge_margin_px={"alignment": 4},
+                          replaced_voxels=0, hot_pixels=0, hits=0, commit=COMMIT, frozen_commit="9716821")
+    rd.write_scene(res_dir, stem, residuals, rec)
+
+
+@pytest.fixture(scope="module")
+def scenes(tmp_path_factory) -> tuple[Path, Path]:
+    """Scenes 0 to 19 of a small set (a third target-following) and their random residuals: ``(scene_dir, residual_dir)``."""
+    root = tmp_path_factory.mktemp("train_chips")
+    scene_dir, res_dir = root / "layered_test", root / "layered_test_residual"
+    cfg = config_from_dict(small_dict(tracking__tracked_probability=1.0 / 3.0, render__field_period_px=192))
+    for i in range(20):
+        L.generate_scene_files(cfg, i, scene_dir)
+        _write_residuals(scene_dir, res_dir, i)
+    return scene_dir, res_dir
+
+
+@pytest.fixture(scope="module")
+def v2(scenes, tmp_path_factory) -> tuple[Path, Path]:
+    """A "v2" chip set of scenes 4 to 9 by spec_0003 D8's rule and its residual chips: ``(chips, residual)``."""
+    scene_dir, res_dir = scenes
+    root = tmp_path_factory.mktemp("v2")
+    ccfg = C.ChipConfig(dataset="v2_test", source_dataset="layered_test", chip_seed=3, cells_per_side=2, chip_px=32,
+                        followed_cell_probability=0.5)
+    for i in range(4, 10):
+        C.cut_chip(ccfg, i, scene_dir, root / "chips")
+        CRC.cut_one(res_dir, root / "chips", root / "res", i, COMMIT)
+    return root / "chips", root / "res"
+
+
+def _read_back(cfg, block: str, state: Path, roots: dict[str, Path]) -> None:
+    """Each set's copy hashed against ``lists/<set>/readback.sums``, written as the home chain's read-back writes it.
+
+    A stand-in for ``scripts/home/ws2_p2_2_check_copy.py``, which reads past
+    the page cache with ``O_DIRECT`` (not on every test host's temporary
+    file system) and writes the same members.
+    """
+    for dataset, root in roots.items():
+        sums_path = state / block / "lists" / dataset / T.READBACK_LIST
+        want = K.read_sums(sums_path)
+        differ = [rel for rel, d in want.items() if (root / rel).exists() and K.sha256_file(root / rel) != d]
+        missing = [rel for rel in want if not (root / rel).exists()]
+        n_bytes = sum((root / rel).stat().st_size for rel in want if (root / rel).exists())
+        rep = {"root": str(root), "sums": str(sums_path), "files": len(want), "checked": len(want) - len(missing),
+               "equal": len(want) - len(differ) - len(missing), "differ": differ, "missing": missing,
+               "bytes": n_bytes, "seconds": 1.0, "mean_rate_mb_s": n_bytes / 1e6, "rate_cap_mb_s": 0.0}
+        (state / block / T.copy_check_name(dataset)).write_text(json.dumps(rep))
+
+
+def _promote_blocks(cfg, scene_dir: Path, res_dir: Path, v2_dirs: tuple[Path, Path], out: Path,
+                    workers: int = 1) -> list[str]:
+    """Every index range through the chain's steps: cut, check, D7 check 3 for A, lists, copy, read-back, record, done.
+
+    ``out/chips`` and ``out/res`` stand for the two canonical set folders. Returns
+    the names of the index ranges.
+    """
+    names = []
+    state = out / "state"
+    roots = {cfg.dataset: out / "chips", cfg.residual_dataset: out / "res"}
+    for name, lo, hi in T.blocks(cfg):
+        st = out / "stage" / name
+        T.run_cut(cfg, name, scene_dir, res_dir, st / "chips", st / "res", state, COMMIT, workers)
+        rep = T.run_check(cfg, name, scene_dir, res_dir, st / "chips", st / "res", state, workers)
+        assert rep["all_ok"], rep
+        if name == "A":
+            av = K.against_v2(state / "A" / T.INDEX_FILE, st / "chips", st / "res", v2_dirs[0], v2_dirs[1],
+                              list(range(lo, hi)), cfg.block_a)
+            assert av["all_equal"], av
+            (state / "A" / "against_v2.json").write_text(json.dumps(av))
+        T.write_block_files(cfg, name, state, st / "chips", st / "res", workers)
+        for sub in ("chips", "res"):
+            shutil.copytree(st / sub, out / sub, dirs_exist_ok=True)
+        shutil.rmtree(st)
+        _read_back(cfg, name, state, roots)
+        T.promotion_record(cfg, name, state)
+        T.mark_done(cfg, name, state, "test")
+        names.append(name)
+    return names
+
+
+@pytest.fixture(scope="module")
+def cut(scenes, v2, tmp_path_factory):
+    """The small sets promoted one index range at a time: ``(cfg, out, rows)``, ``rows`` the joined index."""
+    scene_dir, res_dir = scenes
+    cfg = T.config_from_dict(_cfg_dict())
+    out = tmp_path_factory.mktemp("cut")
+    _promote_blocks(cfg, scene_dir, res_dir, v2, out)
+    T.assemble(cfg, out / "state", out / "chip_index.csv")
+    return cfg, out, T.read_index(out / "chip_index.csv")
+
+
+# ---------------------------------------------------------------------------
+# The cell rule
+# ---------------------------------------------------------------------------
+
+def test_present_scene_gives_every_occupied_cell_and_one_empty():
+    """Cells (spec_0006 D3): all occupied cells, one empty among the empties, row-major, labels by occupancy."""
+    cfg = T.config_from_dict(_cfg_dict(cells_per_side=4, chip_px=128, block_a=[600, 2400], block_b=[3000, 6000],
+                                       excluded_index_ranges=[[0, 600], [2400, 3000]], block_b_size=250))
+    occ = np.zeros((4, 4), dtype=bool)
+    occ.ravel()[[1, 5, 6, 14]] = True
+    plan = T.plan_cells(cfg, 700, 1, occ)
+    cells = [c for c, _, _ in plan]
+    assert cells == sorted(cells)
+    assert [c for c, b, lab in plan if b == "occupied" and lab == 1] == [1, 5, 6, 14]
+    empty = [(c, lab) for c, b, lab in plan if b == "empty_of_present"]
+    assert len(empty) == 1 and empty[0][1] == 0 and not occ.ravel()[empty[0][0]]
+    # The empty cell is floor(u * n) among the 12 empty cells in flat order.
+    u = float(np.random.default_rng(np.random.SeedSequence([cfg.train_chip_seed, 700])).random())
+    assert empty[0][0] == int(np.flatnonzero(~occ.ravel())[int(u * 12)])
+
+
+def test_all_cells_occupied_gives_no_empty_and_absent_gives_one():
+    """A present scene with all 16 cells occupied gives 16 chips and no empty; an absent scene gives one cell."""
+    cfg = T.load_config(TRAIN_YAML)
+    plan = T.plan_cells(cfg, 601, 1, np.ones((4, 4), dtype=bool))
+    assert [c for c, _, _ in plan] == list(range(16))
+    assert all(b == "occupied" and lab == 1 for _, b, lab in plan)
+    absent = T.plan_cells(cfg, 603, 0, np.zeros((4, 4), dtype=bool))
+    assert len(absent) == 1 and absent[0][1:] == ("absent_uniform", 0) and 0 <= absent[0][0] < 16
+    with pytest.raises(ValueError, match="absent but cells"):
+        T.plan_cells(cfg, 603, 0, np.eye(4, dtype=bool))
+    with pytest.raises(ValueError, match="present but no cell"):
+        T.plan_cells(cfg, 601, 1, np.zeros((4, 4), dtype=bool))
+
+
+def test_draws_depend_on_seed_and_index_only():
+    """The draw is a function of (train_chip_seed, idx); another seed or index moves it; the pick is near uniform."""
+    cfg = T.load_config(TRAIN_YAML)
+    occ = np.zeros((4, 4), dtype=bool)
+    occ.ravel()[[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]] = True   # three empty cells: 13, 14, 15
+    assert T.plan_cells(cfg, 900, 1, occ) == T.plan_cells(cfg, 900, 1, occ.copy())
+    assert T.scene_draw(cfg.train_chip_seed, 900) != T.scene_draw(cfg.train_chip_seed + 1, 900)
+    assert T.scene_draw(cfg.train_chip_seed, 900) != T.scene_draw(cfg.train_chip_seed, 901)
+    picks = np.array([[c for c, b, _ in T.plan_cells(cfg, i, 1, occ) if b == "empty_of_present"][0]
+                      for i in range(600, 2400)])
+    freq = np.bincount(picks - 13, minlength=3) / picks.size
+    # 1800 draws among 3 cells: each share's standard error is sqrt(1/3 * 2/3 / 1800) = 0.011; 0.05 is 4.5 of them.
+    assert np.all(np.abs(freq - 1.0 / 3.0) < 0.05), freq
+
+
+def test_development_and_reserved_scenes_are_refused():
+    """Fail loud: scenes 0 to 599 and 2400 to 2999, and scenes in no index range, raise and name the index."""
+    cfg = T.load_config(TRAIN_YAML)
+    assert cfg.excluded_index_ranges == ((0, 600), (2400, 3000))
+    assert cfg.block_a == (600, 2400) and cfg.block_b == (3000, 6000)
+    occ = np.ones((4, 4), dtype=bool)
+    for idx in (0, 599, 2400, 2999):
+        with pytest.raises(ValueError, match=f"scene {idx} lies in the excluded range"):
+            T.plan_cells(cfg, idx, 1, occ)
+    with pytest.raises(ValueError, match="scene 6000 lies in no block"):
+        T.check_index(cfg, 6000)
+    for idx in (600, 2399, 3000, 5999):
+        T.check_index(cfg, idx)
+    names = [b[0] for b in T.blocks(cfg)]
+    assert names[0] == "A" and names[1:] == [f"B{k:02d}" for k in range(1, 13)]
+    assert T.blocks(cfg)[-1] == ("B12", 5750, 6000)
+    with pytest.raises(ValueError, match="overlaps the excluded range"):
+        T.config_from_dict(_cfg_dict(block_a=[2, 10]))
+    # The chain's first smoke step refuses a scene of the test set before anything is generated.
+    assert T.main(["check-indices", "--config", str(TRAIN_YAML), "--indices", "3000-3007"]) == 0
+    with pytest.raises(ValueError, match="scene 2999 lies in the excluded range"):
+        T.main(["check-indices", "--config", str(TRAIN_YAML), "--indices", "2999-3000"])
+
+
+def test_config_without_seed_raises():
+    """Fail loud: a config without train_chip_seed names the key."""
+    d = _cfg_dict()
+    del d["train_chip_seed"]
+    with pytest.raises(ConfigError, match="train_chip_seed"):
+        T.config_from_dict(d)
+    with pytest.raises(ConfigError, match="train_chip_seed"):
+        T.config_from_dict(_cfg_dict(train_chip_seed=-1))
+
+
+def test_ext_config_differs_only_in_name_and_count(tmp_path):
+    """D5: layered_512_v2_ext.yaml is layered_512_v2.yaml with dataset and n_scenes changed, and refuses 6000 on."""
+    import yaml
+
+    base, ext = main_dict(), yaml.safe_load(EXT_YAML.read_text())
+    assert {k for k in base if base[k] != ext.get(k)} == {"dataset", "n_scenes"}
+    assert set(base) == set(ext)
+    assert ext["n_scenes"] == 6000 and ext["dataset_seed"] == base["dataset_seed"]
+    assert ext["dataset"] in T.load_config(TRAIN_YAML).source_datasets
+    # The generator refuses an index at or past n_scenes before it writes anything.
+    with pytest.raises(SystemExit, match="stop <= 6000"):
+        L.main(["--config", str(EXT_YAML), "--data-root", str(tmp_path), "--start", "6000", "--stop", "6001"])
+    assert not any(tmp_path.iterdir())
+
+
+# ---------------------------------------------------------------------------
+# Cutting, order, files
+# ---------------------------------------------------------------------------
+
+def test_index_runs_from_zero_in_scene_then_cell_order(cut, scenes):
+    """Index and order (D4): j contiguous from 0, scenes ascending, cells row-major within a scene."""
+    cfg, _, rows = cut
+    assert [int(r["j"]) for r in rows] == list(range(len(rows)))
+    key = [(int(r["scene_idx"]), int(r["cell_flat"])) for r in rows]
+    assert key == sorted(key) and len(set(key)) == len(key)
+    used = sorted({k[0] for k in key})
+    assert used == list(range(4, 10)) + list(range(12, 20))
+    # Each scene gives exactly the cells the rule plans for it.
+    scene_dir, _ = scenes
+    for i in used:
+        label, _, occ, _ = T._read_scene(cfg, i, scene_dir)
+        assert [k[1] for k in key if k[0] == i] == [c for c, _, _ in T.plan_cells(cfg, i, label, occ)]
+
+
+def test_labels_and_crops(cut, scenes):
+    """Labels: 1 exactly when the chip's mask holds ground truth. Crops: volume, mask, residual and valid mask are
+    slices."""
+    cfg, out, rows = cut
+    scene_dir, res_dir = scenes
+    kinds = {r["cell_branch"] for r in rows}
+    assert {"occupied", "empty_of_present", "absent_uniform"} <= kinds
+    for r in rows:
+        stem, i, sl = r["stem"], int(r["scene_idx"]), int(r["scene_label"])
+        m = np.load(out / "chips" / "label_msk" / f"{stem}_mask.npy")
+        assert (int(r["label"]) == 1) == bool(m.any()) and stem.endswith(f"_{r['label']}")
+        r0, c0 = int(r["origin_row"]), int(r["origin_col"])
+        sv = np.load(scene_dir / "data_all" / f"vid{i}_{sl}.npy")[:, r0:r0 + 32, c0:c0 + 32]
+        sm = np.load(scene_dir / "label_msk" / f"vid{i}_{sl}_mask.npy")[:, r0:r0 + 32, c0:c0 + 32]
+        cv = np.load(out / "chips" / "data_all" / f"{stem}.npy")
+        assert cv.dtype == sv.dtype and np.array_equal(cv, sv) and np.array_equal(m, sm)
+        srec = rd.load_record(res_dir, f"vid{i}_{sl}")
+        for arm in ARMS:
+            res, valid, _ = rd.load_residual(res_dir, arm, f"vid{i}_{sl}", srec)
+            cres, cvalid, frame = rd.load_residual(out / "res", arm, stem)
+            assert frame == rd.FRAME_SENSOR
+            assert np.array_equal(cres, res[:, r0:r0 + 32, c0:c0 + 32])
+            assert np.array_equal(cvalid, valid[:, r0:r0 + 32, c0:c0 + 32])
+        with np.load(out / "chips" / "scene_meta" / f"{stem}.npz") as z:
+            assert int(z["j"]) == int(r["j"]) == int(z["idx"]) and int(z["scene_idx"]) == i
+            assert str(z["source_stem"]) == f"vid{i}_{sl}" and str(z["cell_branch"]) == r["cell_branch"]
+            assert json.loads(str(z["chip_config_json"]))["train_chip_seed"] == cfg.train_chip_seed
+
+
+def test_blocks_equal_one_call_and_resume(cut, scenes, tmp_path):
+    """Resume: index ranges cut one after another (a stop between each) equal one uninterrupted call, files and
+    index."""
+    cfg, out, rows = cut
+    scene_dir, res_dir = scenes
+    idxs = list(range(4, 10)) + list(range(12, 20))
+    one = tmp_path / "one"
+    all_rows = T.cut_range(cfg, idxs, 0, "X", scene_dir, res_dir, one / "chips", one / "res", COMMIT, workers=2)
+    assert len(all_rows) == len(rows)
+    # The index range's name is stored in each record, so the records are compared member by member without it.
+    # The index and list files of each index range at the top of each set are the promotion's, not the cut's.
+    for sub in ("chips", "res"):
+        a = sorted(p.relative_to(out / sub) for p in (out / sub).rglob("*") if p.is_file() and p.parent != out / sub)
+        b = sorted(p.relative_to(one / sub) for p in (one / sub).rglob("*") if p.is_file())
+        assert a == b
+        for rel in a:
+            if rel.suffix == ".npz":
+                with np.load(out / sub / rel) as za, np.load(one / sub / rel) as zb:
+                    assert set(za.files) == set(zb.files)
+                    for k in za.files:
+                        if k != "block":
+                            assert np.array_equal(za[k], zb[k]), (rel, k)
+            else:
+                assert (out / sub / rel).read_bytes() == (one / sub / rel).read_bytes(), rel
+    for r, s in zip(rows, all_rows):
+        assert {k: v for k, v in r.items() if k != "block"} == {k: str(v) for k, v in s.items() if k != "block"}
+    # A done index range is not cut again, and an index range whose predecessor is not done does not start.
+    with pytest.raises(RuntimeError, match="is done"):
+        T.run_cut(cfg, "A", scene_dir, res_dir, out / "chips", out / "res", out / "state", COMMIT)
+    with pytest.raises(RuntimeError, match="needs block A done first"):
+        T.j_start_of(cfg, tmp_path / "empty_state", "B01")
+
+
+def test_loader_reads_every_arm(cut):
+    """The loader reads them: LayeredChipDataset gives the input of each input configuration, the ground truth and
+    the label of a chip."""
+    _, out, rows = cut
+    n = len(rows)
+    for arm in ("raw", "a1", "a3"):
+        ds = cd.LayeredChipDataset(out / "chips", out / "res", arm, (0, n - 1), READ_NOISE)
+        assert len(ds) == n
+        for i in (0, n // 2, n - 1):
+            item = ds[i]
+            stem = rows[i]["stem"]
+            mask = np.load(out / "chips" / "label_msk" / f"{stem}_mask.npy")
+            assert item["stem"] == stem and item["idx"] == i and item["label"] == int(rows[i]["label"])
+            assert item["input"].shape == (1, 16, 32, 32) and item["input"].dtype == np.float32
+            assert np.array_equal(item["truth"][0], (mask > 0).astype(np.float32))
+            if arm == "raw":
+                counts = np.load(out / "chips" / "data_all" / f"{stem}.npy")
+                assert np.array_equal(item["input"][0], cd.raw_input(counts, READ_NOISE))
+            else:
+                res, valid, _ = rd.load_residual(out / "res", arm.upper(), stem)
+                assert np.array_equal(item["valid"][0], valid)
+                assert np.array_equal(item["input"][0], np.where(valid, res.astype(np.float32), 0.0))
+
+
+def test_residual_shape_mismatch_raises(scenes, tmp_path):
+    """Fail loud: a residual whose shape is not its volume's raises and names the scene."""
+    cfg = T.config_from_dict(_cfg_dict())
+    scene_dir, res_dir = scenes
+    bad = tmp_path / "bad_res"
+    stem = f"vid5_{C.source_label(scene_dir, 5)}"
+    shape = (16, 64, 32)
+    valid = np.ones(shape, dtype=bool)
+    info = {a: {"frame": rd.FRAME_SENSOR, "valid": valid} for a in ARMS}
+    rec = rd.scene_record(stem=stem, shifts_px=np.zeros((16, 2)), reference_index=8, arms=info, shape=shape,
+                          read_noise_counts=READ_NOISE, edge_margin_px={}, replaced_voxels=0, hot_pixels=0, hits=0,
+                          commit="x", frozen_commit="y")
+    rd.write_scene(bad, stem, {a: np.zeros(shape, dtype=np.float16) for a in ARMS}, rec)
+    with pytest.raises(ValueError, match=r"scene 5: residual shape \(16, 64, 32\) is not its volume's"):
+        T.cut_scene((cfg, 5, 0, "A", scene_dir, bad, tmp_path / "c", tmp_path / "r", "x"))
+    with pytest.raises(ValueError, match="scene 2 lies in the excluded range"):
+        T.cut_scene((cfg, 2, 0, "A", scene_dir, res_dir, tmp_path / "c", tmp_path / "r", "x"))
+
+
+def test_check_finds_a_changed_voxel(cut, scenes, tmp_path):
+    """The check of an index range fails on one changed residual voxel and on a stray file, and passes on the cut
+    as written."""
+    cfg, out, _ = cut
+    scene_dir, res_dir = scenes
+    work = tmp_path / "w"
+    shutil.copytree(out, work)
+    rep = T.run_check(cfg, "B03", scene_dir, res_dir, work / "chips", work / "res", work / "state")
+    # Every chip of B03 equals its slice, but the other index ranges' files are in the same folders: "extra" files.
+    assert rep["n_failing"] == 0 and not rep["all_ok"]
+    assert all(not v["equal"] and v["extra"] for v in rep["file_lists"].values())
+    rows = T.read_index(work / "state" / "B03" / T.INDEX_FILE)
+    stem = rows[0]["stem"]
+    p = work / "res" / "data_a3" / f"{stem}.npy"
+    a = np.load(p)
+    a[0, 0, 0] = np.float16(a[0, 0, 0] + 1)
+    np.save(p, a)
+    res = T.check_chip((rows[0], scene_dir, res_dir, work / "chips", work / "res"))
+    assert res["residual_a3"] is False and res["residual_a1"] is True and res["ok"] is False
+
+
+# ---------------------------------------------------------------------------
+# Promotion: the per-block files, the record, the class balance (spec_0006 Note 1)
+# ---------------------------------------------------------------------------
+
+def test_block_lists_and_indexes_in_each_set(cut):
+    """Each set holds chip_index_<block>.csv (the index range's rows, j first, contiguous) and SHA256SUMS_<block>.
+
+    The list is in ``sha256sum -c`` form, paths relative to the set's folder,
+    names every file of the index range and its index file and not itself, its
+    digests are the files' own, and no two index ranges list one path.
+    """
+    cfg, out, rows = cut
+    seen: dict[str, set] = {"chips": set(), "res": set()}
+    for name, _, _ in T.blocks(cfg):
+        block_rows = [r for r in rows if r["block"] == name]
+        stems = [r["stem"] for r in block_rows]
+        want_c, want_r = K.set_files(stems, list(ARMS))
+        for sub, want in (("chips", want_c), ("res", want_r)):
+            idx_path = out / sub / T.block_index_name(name)
+            assert idx_path.read_bytes() == (out / "state" / name / T.INDEX_FILE).read_bytes()
+            first = idx_path.read_text().splitlines()[0].split(",")[0]
+            part = T.read_index(idx_path)
+            assert first == "j" and [int(r["j"]) for r in part] == [int(r["j"]) for r in block_rows]
+            js = [int(r["j"]) for r in part]
+            assert js == list(range(js[0], js[0] + len(js)))
+            text = (out / sub / T.block_list_name(name)).read_text()
+            assert all(SUMS_LINE.match(line) for line in text.splitlines())
+            sums = K.read_sums(out / sub / T.block_list_name(name))
+            assert set(sums) == want | {T.block_index_name(name)}
+            assert T.block_list_name(name) not in sums
+            for rel, digest in sums.items():
+                assert K.sha256_file(out / sub / rel) == digest, rel
+            assert not (set(sums) & seen[sub])
+            seen[sub] |= set(sums)
+    # j of a later index range starts where the earlier ones end: block B adds files of higher j only.
+    starts = [json.loads((out / "state" / n / T.STATE_FILE).read_text())["j_start"] for n, _, _ in T.blocks(cfg)]
+    assert starts == sorted(starts) and starts[0] == 0
+
+
+def test_promotion_record_holds_counts_and_class_balance(cut):
+    """Block A's record: N_A, the counts, and voxels outside the ground truth over ground-truth voxels, counted from
+    its masks."""
+    cfg, out, rows = cut
+    rec = json.loads((out / "state" / "A" / T.promotion_name("A")).read_text())
+    a_rows = [r for r in rows if r["block"] == "A"]
+    assert rec["ok"] and rec["block"] == "A" and rec["N_A"] == rec["n_chips"] == len(a_rows)
+    assert rec["j_start"] == 0 and rec["j_stop"] == len(a_rows)
+    truth = total = 0
+    for r in a_rows:
+        m = np.load(out / "chips" / "label_msk" / f"{r['stem']}_mask.npy")
+        truth += int(np.count_nonzero(m > 0))
+        total += int(m.size)
+    cb = rec["class_balance"]
+    assert cb["truth"] == truth and cb["total"] == total and cb["not_truth"] == total - truth
+    # The ratio is the integer counts' quotient, so it is exact to float64 rounding (relative 1e-12 is far above it).
+    assert cb["not_truth_over_truth"] == pytest.approx((total - truth) / truth, rel=1e-12)
+    assert rec["counts"]["chips"] == len(a_rows) and rec["counts"]["N_A"] == len(a_rows)
+    assert rec["counts"]["present"] + rec["counts"]["empty"] == len(a_rows)
+    assert rec["against_v2"]["present"] == rec["against_v2"]["found"] > 0
+    for dataset in (cfg.dataset, cfg.residual_dataset):
+        assert rec["readback"][dataset]["equal"] == rec["readback"][dataset]["files"]
+    assert "N_A" not in json.loads((out / "state" / "B01" / T.promotion_name("B01")).read_text())
+
+
+def test_promotion_refuses_a_failed_read_back_and_done_needs_the_record(cut, tmp_path):
+    """No record when the read-back found a differing file; no done marker without the record."""
+    cfg, out, _ = cut
+    state = tmp_path / "state"
+    shutil.copytree(out / "state" / "B02", state / "B02")
+    cc = state / "B02" / T.copy_check_name(cfg.residual_dataset)
+    rep = json.loads(cc.read_text())
+    rep["sums"] = str(state / "B02" / "lists" / cfg.residual_dataset / T.READBACK_LIST)
+    rep.update({"equal": rep["equal"] - 1, "differ": ["data_a3/vid0_1.npy"]})
+    cc.write_text(json.dumps(rep))
+    other = state / "B02" / T.copy_check_name(cfg.dataset)
+    rep2 = json.loads(other.read_text())
+    rep2["sums"] = str(state / "B02" / "lists" / cfg.dataset / T.READBACK_LIST)
+    other.write_text(json.dumps(rep2))
+    with pytest.raises(RuntimeError, match="read-back of train_test_residual is"):
+        T.promotion_record(cfg, "B02", state)
+    (state / "B02" / T.promotion_name("B02")).unlink()
+    with pytest.raises(RuntimeError, match="is missing or not ok; the block is not marked done"):
+        T.mark_done(cfg, "B02", state, "x")
+
+
+def test_against_v2_finds_a_changed_chip_and_refuses_other_indices(cut, v2, tmp_path):
+    """D7 check 3 passes on block A as cut, fails on one changed byte, and reads no chip outside block A."""
+    cfg, out, _ = cut
+    rep = K.against_v2(out / "state" / "A" / T.INDEX_FILE, out / "chips", out / "res", v2[0], v2[1],
+                       list(range(4, 10)), cfg.block_a)
+    assert rep["all_equal"] and rep["counts"]["present"] + rep["counts"]["absent_not_compared"] == 6
+    # The block A chip at the first present v2 chip's scene and cell, with one byte of its A1 residual changed.
+    i = next(i for i in range(4, 10) if K.stem_of(v2[0], i).endswith("_1"))
+    with np.load(v2[0] / "scene_meta" / f"{K.stem_of(v2[0], i)}.npz") as z:
+        cell = int(z["cell_flat"])
+    row = next(r for r in T.read_index(out / "state" / "A" / T.INDEX_FILE)
+               if int(r["scene_idx"]) == i and int(r["cell_flat"]) == cell)
+    work = tmp_path / "res"
+    shutil.copytree(out / "res", work)
+    p = work / "data_a1" / f"{row['stem']}.npy"
+    raw = bytearray(p.read_bytes())
+    raw[-1] ^= 1
+    p.write_bytes(bytes(raw))
+    bad = K.against_v2(out / "state" / "A" / T.INDEX_FILE, out / "chips", work, v2[0], v2[1],
+                       list(range(4, 10)), cfg.block_a)
+    assert not bad["all_equal"] and bad["n_failures"] == 1 and "a1 differs" in bad["failures"][0]
+    for outside in ([3, 4], [4, 10]):
+        with pytest.raises(ValueError, match="block A's scenes"):
+            K.against_v2(out / "state" / "A" / T.INDEX_FILE, out / "chips", out / "res", v2[0], v2[1], outside,
+                         cfg.block_a)
+
+
+def test_close_writes_whole_lists_index_and_metadata(cut, tmp_path):
+    """D7 checks 5 and 6: the joined index, a SHA256SUMS of every file of each set, and the metadata's counts."""
+    cfg, out, rows = cut
+    close = tmp_path / "close"
+    info = T.close_lists(cfg, out / "state", close)
+    assert info["index"]["n_chips"] == len(rows)
+    assert (close / T.INDEX_FILE).read_bytes() == (out / "chip_index.csv").read_bytes()
+    for dataset, sub in ((cfg.dataset, "chips"), (cfg.residual_dataset, "res")):
+        shutil.copyfile(close / dataset / T.INDEX_FILE, out / sub / T.INDEX_FILE)
+        sums = K.read_sums(close / dataset / "SHA256SUMS")
+        on_disk = {str(p.relative_to(out / sub)) for p in (out / sub).rglob("*") if p.is_file()}
+        assert set(sums) == on_disk
+        for rel, digest in sums.items():
+            assert K.sha256_file(out / sub / rel) == digest, rel
+        md = K.metadata("chips" if sub == "chips" else "residual", TRAIN_YAML, out / sub / T.INDEX_FILE,
+                        close / dataset / "SHA256SUMS", out / "state", {"note": "test"})
+        assert md["counts"]["chips"] == len(rows) == md["counts"]["N_A"] + md["counts"]["N_B"]
+        assert [b["block"] for b in md["blocks"]] == [n for n, _, _ in T.blocks(cfg)]
+        assert md["blocks"][0]["class_balance"]["truth"] > 0 and md["commits"] == [COMMIT]
+        assert md["files"] == len(sums) and md["note"] == "test"
+        (out / sub / T.INDEX_FILE).unlink()
+    rep = K.index_check(close / T.INDEX_FILE, out / "chips", out / "res", list(ARMS))
+    assert rep["all_ok"], rep
+
+
+def test_whole_set_checks(cut, scenes, tmp_path):
+    """D7 checks 4 and 5 and the hash comparison find what they should, and the counts add up."""
+    cfg, out, rows = cut
+    scene_dir, _ = scenes
+    rep = K.index_check(out / "chip_index.csv", out / "chips", out / "res", list(ARMS))
+    assert rep["all_ok"], rep
+    (out / "chips" / "data_all" / "vid99999_1.npy").write_bytes(b"x")
+    try:
+        assert not K.index_check(out / "chip_index.csv", out / "chips", out / "res", list(ARMS))["all_ok"]
+    finally:
+        (out / "chips" / "data_all" / "vid99999_1.npy").unlink()
+    # A second generation of three scenes is byte-equal (D7 check 4).
+    second = tmp_path / "second"
+    gcfg = config_from_dict(small_dict(tracking__tracked_probability=1.0 / 3.0, render__field_period_px=192))
+    for i in (4, 12, 15):
+        L.generate_scene_files(gcfg, i, second)
+    assert K.twice(scene_dir, second, [4, 12, 15])["all_equal"]
+    # A hash list made from the scene files matches them, and a changed entry is found.
+    sums = tmp_path / "SHA256SUMS"
+    lines = []
+    for i in (4, 12):
+        stem = K.stem_of(scene_dir, i)
+        for k in ("data_all", "label_msk", "pointing"):
+            rel = K.KIND_PATHS[k].format(stem=stem)
+            lines.append(f"{K.sha256_file(scene_dir / rel)}  {rel}")
+    sums.write_text("\n".join(lines) + "\n")
+    assert K.scene_hashes(scene_dir, sums, [4, 12], ["data_all", "label_msk", "pointing"])["all_equal"]
+    sums.write_text("\n".join(["0" * 64 + lines[0][64:]] + lines[1:]) + "\n")
+    assert not K.scene_hashes(scene_dir, sums, [4, 12], ["data_all", "label_msk", "pointing"])["all_equal"]
+    c = K.counts_of(T.read_index(out / "chip_index.csv"))
+    assert c["chips"] == len(rows) == c["N_A"] + c["N_B"] == c["present"] + c["empty"]
+    assert sum(v["chips"] for v in c["by_branch"].values()) == len(rows)
+    assert c["by_branch"]["absent_uniform"]["present"] == 0 and c["by_branch"]["occupied"]["empty"] == 0

@@ -1,15 +1,15 @@
 """Parity tests for the vectorized ``extract_proposals`` against the
 legacy per-component-loop implementation.
 
-The vectorized path was introduced to fix the Arm 3 epoch-1 hang during
-the v0.6 sweep: the legacy implementation was O(N_components × N_voxels)
-because each iteration materialized a ``labeled == comp_id`` boolean
-mask and walked it via ``argwhere``, blowing up to hours on a 1M-voxel
-volume when an untrained pure-Mamba model thresholded into tens of
-thousands of tiny components. The vectorized path computes all
-centroids / voxel-counts / scores in a constant number of full-array
-passes via ``scipy.ndimage.center_of_mass`` and
-``scipy.ndimage.sum_labels``.
+The vectorized path was introduced to fix the Variant 3 (the record's
+"arm") epoch-1 hang during the v0.6 sweep: the legacy implementation
+was O(N_components × N_voxels) because each iteration materialized a
+``labeled == comp_id`` boolean mask and walked it via ``argwhere``,
+blowing up to hours on a 1M-voxel volume when an untrained pure-Mamba
+model thresholded into tens of thousands of tiny components. The
+vectorized path computes all centroids / voxel-counts / scores in a
+constant number of full-array passes via
+``scipy.ndimage.center_of_mass`` and ``scipy.ndimage.sum_labels``.
 
 These tests verify that the vectorized path returns the same
 ``PatchProposal`` set as the legacy loop, within float tolerance on the
@@ -145,7 +145,7 @@ def test_single_global_positive():
 @pytest.mark.parametrize("seed", [0, 1, 2])
 def test_parity_under_random_noise(seed):
     """Random low-amplitude noise logits — components are tiny and many;
-    this is the exact pathology shape Arm 3's epoch-1 output had."""
+    this is the exact pathology shape Variant 3's epoch-1 output had."""
     rng = np.random.default_rng(seed)
     arr = rng.normal(0, 0.3, size=(8, 16, 16)).astype(np.float32)
     logits = torch.from_numpy(arr).unsqueeze(0)

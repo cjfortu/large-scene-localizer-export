@@ -1,0 +1,56 @@
+# One-registration baseline: global sub-pixel shift, median background,
+# residual (non-learned, spec_0002 D13).
+# Code: src/localizer/gate/registered_median.py.
+#
+# Per D14 every value here is argued from sensor facts only: the frame count
+# and size, the PSF width (FWHM 2.0 px), the read noise and the bit depth. No
+# value was read from or fitted to the dataset's scene statistics.
+
+# White Gaussian read noise, counts (1 sigma). Sensor fact. Sets the noise
+# floor sigma^2 * sum(taper^2) per DFT bin against which the per-frequency
+# signal-to-noise ratio, and so the coherence weight, is measured.
+read_noise_counts: 16.0
+
+# Reference frame: the middle one (T // 2). Every frame is measured against
+# it directly, not chained, so errors do not accumulate; the middle frame
+# halves the largest displacement a constant drift reaches over the scene.
+reference_frame: middle
+
+# Tukey taper parameter on each axis: the outer 12.5 percent of each edge
+# (64 px of a 512 px frame) is cosine-tapered. Read-noise-limited shift
+# precision scales with 1 / sqrt(sum(taper^2)); this taper keeps 0.71 of the
+# frame's noise-weighted pixel count against 0.47 at 0.5 and 0.14 for a Hann
+# window (1.0). A 64 px taper is 30x the PSF FWHM, so the window adds no
+# spatial frequency the PSF passes.
+taper_fraction: 0.25
+
+# DFT upsampling factor: the correlation peak is evaluated on a 0.01 px grid
+# over a 1.5 px square (151 x 151 points) and a parabola places it between
+# grid points. The algorithm's floor on noise-free test scenes is 0.002 to
+# 0.006 px, below the grid step, so a finer grid buys nothing; a coarser one
+# (10) would leave a 0.1 px grid step that the parabola must bridge on a
+# peak whose shape is set by the 2 px PSF.
+upsample_factor: 100
+
+# Cubic B-spline interpolation for every resampling. At FWHM 2 px the PSF
+# (times the pixel aperture) passes 37 percent of the amplitude at 0.25
+# cycles/px and 1.8 percent at Nyquist, so the scene is close to band-limited
+# and a cubic spline reproduces it to well under the read noise. Linear
+# interpolation (1) would scale the noise variance of a frame by
+# 1 - 2 f (1 - f) for a fractional shift f, down to 0.5 at f = 0.5, so the
+# residual noise would change from frame to frame with the jitter.
+spline_order: 3
+
+# A canvas pixel has a background only when at least 16 frames saw it. The
+# median of n Gaussian samples has a standard error of 1.2533 sigma /
+# sqrt(n), 0.31 sigma at n = 16, so the background adds at most 4.8 percent
+# to the residual's noise (sqrt(1 + 1.571 / 16) = 1.048). 16 is a quarter of
+# the 64 frames of a scene.
+min_valid_frames: 16
+
+# Frame edge margin, px. The cubic B-spline prefilter has its pole at
+# sqrt(3) - 2 = -0.268, so an error in the boundary extension (the mirror at
+# a frame edge, the nearest-value fill outside the defined background)
+# reaches k pixels inside attenuated by 0.268^k: 0.5 percent at k = 4,
+# 1.9 percent at k = 3.
+edge_margin_px: 4

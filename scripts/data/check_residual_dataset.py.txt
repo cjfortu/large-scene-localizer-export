@@ -1,0 +1,155 @@
+"""Hold residuals read back from a residual dataset to the scorer's per-scene RMS (brief_0013 section 16.3, check (b)).
+
+For each chosen scene and each method variant in its ``front_end`` record,
+the residual is read from its file and its RMS away from the ground truth is taken
+exactly as ``scripts/data/score_front_ends.py`` takes it: over the voxels
+where the method variant has a residual, outside the ground-truth mask grown by
+``--truth-guard-px``, the grown ground truth moved into reference coordinates for a
+method variant whose residual is there. That is compared with the
+``sumsq_away`` and ``n_away`` the scorer wrote for the same scene and method
+variant in its ``per_scene.jsonl``.
+
+Tolerance. A residual is stored as ``float16`` of ``r / sigma``; each value in
+float16's normal range is within ``u |x|`` of ``x``, ``u = 2**-11``, so by the
+triangle inequality of the 2-norm the file's RMS is within ``u`` times the
+scorer's, relative; a value in the subnormal range adds at most ``2**-25``
+absolute. The count of voxels must be equal. Without this check a residual
+written in the wrong frame, scaled by the wrong sigma, or zeroed where it is
+valid would pass unnoticed until a learned stage trained on it.
+
+Usage:
+    python scripts/data/check_residual_dataset.py --residual-dir <dataset> --source-dir <source set> \\
+        --per-scene <run>/score_dev/per_scene.jsonl --indices 0-599 --every 100 --out <json>
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+
+import numpy as np
+from scipy import ndimage
+
+from localizer.gate import residual_dataset as rd
+from localizer.gate import terrain_alignment as ta
+
+SUBNORMAL_ABS_PX = 2.0 ** -25   # largest float16 rounding error below its normal range, sigma
+
+
+def _indices(text: str) -> list[int]:
+    """``"0-599"`` or ``"0,5,8-10"`` -> sorted ints."""
+    out: set[int] = set()
+    for part in text.split(","):
+        part = part.strip()
+        if "-" in part:
+            lo, hi = part.split("-")
+            out.update(range(int(lo), int(hi) + 1))
+        elif part:
+            out.add(int(part))
+    return sorted(out)
+
+
+def near_truth_in_frame(mask: np.ndarray, guard_px: int, frame: str, shifts: np.ndarray) -> np.ndarray:
+    """The grown ground truth of a scene in the frame a residual is in.
+
+    Args:
+        mask: ``(T, H, W)`` ground-truth mask, nonzero on targets, in each frame's own
+            coordinates.
+        guard_px: Rows and columns the ground truth is grown by, px.
+        frame: ``rd.FRAME_SENSOR`` or ``rd.FRAME_LINED_UP``.
+        shifts: ``(T, 2)`` measured shifts, px (used for ``FRAME_LINED_UP``).
+
+    Returns:
+        bool ``(T, H, W)``; for ``FRAME_LINED_UP`` the grown ground truth resampled
+        linearly into reference coordinates with any overlap kept and every
+        voxel outside the resampled frame counted as near, as the scorer does.
+    """
+    grow = np.ones((1, 2 * guard_px + 1, 2 * guard_px + 1), dtype=bool)
+    near = ndimage.binary_dilation(mask > 0, structure=grow)
+    if frame == rd.FRAME_SENSOR:
+        return near
+    if frame != rd.FRAME_LINED_UP:
+        raise ValueError(f"unknown frame {frame!r}")
+    lined, ok = ta.line_up(near.astype(np.float64), shifts, 1, 0)
+    return ~ok | (np.nan_to_num(lined, nan=1.0) > 0)
+
+
+def check_scene(residual_dir: Path, source_dir: Path, stem: str, scored: dict, guard_px: int) -> dict:
+    """Check (b) on one scene: every method variant of its record against the scorer's per-scene sums.
+
+    Args:
+        residual_dir: The residual dataset's folder.
+        source_dir: The source set's folder (``label_msk/``, ``scene_meta/``).
+        stem: ``vid{idx}_{label}``.
+        scored: The scene's line of the scorer's ``per_scene.jsonl``.
+        guard_px: The scorer's ``--truth-guard-px``.
+
+    Returns:
+        Per method variant: the file's RMS, the scorer's, their relative
+        difference, the tolerance, both voxel counts and ``ok``.
+    """
+    rec = rd.load_record(residual_dir, stem)
+    mask = np.load(source_dir / "label_msk" / f"{stem}_mask.npy")
+    with np.load(source_dir / "scene_meta" / f"{stem}.npz", allow_pickle=False) as z:
+        src_sigma = float(z["read_noise_counts"])
+    # The file is in the front end's sigma, the scorer's sums in the record's.
+    scale = float(rec["read_noise_counts"]) / src_sigma
+    out = {}
+    for arm in (str(x) for x in np.atleast_1d(rec["arms"])):
+        res, valid, frame = rd.load_residual(residual_dir, arm, stem, rec)
+        near = near_truth_in_frame(mask, guard_px, frame, rec["shifts_px"])
+        s, n = rd.rms_sums_away(res, valid, near)
+        mine = float(np.sqrt(s / n)) * scale if n else float("nan")
+        sa = scored["arms"][arm]
+        theirs = float(np.sqrt(sa["sumsq_away"] / sa["n_away"])) if sa["n_away"] else float("nan")
+        tol = rd.FLOAT16_UNIT_ROUNDOFF * theirs + SUBNORMAL_ABS_PX * scale
+        diff = abs(mine - theirs)
+        out[arm] = {"frame": frame, "rms_file": mine, "rms_scorer": theirs,
+                    "relative_difference": diff / theirs if theirs else None, "tolerance_abs": tol,
+                    "n_file": n, "n_scorer": int(sa["n_away"]),
+                    "ok": bool(n == sa["n_away"] and diff <= tol)}
+    return out
+
+
+def main() -> None:
+    """Check every ``--every``-th scene of ``--indices`` and write one JSON."""
+    p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    p.add_argument("--residual-dir", required=True, type=Path)
+    p.add_argument("--source-dir", required=True, type=Path)
+    p.add_argument("--per-scene", required=True, type=Path, help="The scorer's per_scene.jsonl for these scenes.")
+    p.add_argument("--indices", required=True, help="Scene indices of the run, e.g. 0-599.")
+    p.add_argument("--every", type=int, default=100, help="Check the indices divisible by this (brief: every 100th).")
+    p.add_argument("--truth-guard-px", type=int, default=2, help="As the scorer's --truth-guard-px.")
+    p.add_argument("--out", required=True, type=Path)
+    a = p.parse_args()
+    scored = {}
+    for line in a.per_scene.read_text().splitlines():
+        try:
+            d = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        scored[int(d["idx"])] = d
+    rows = {}
+    for idx in (i for i in _indices(a.indices) if i % a.every == 0):
+        if idx not in scored:
+            raise SystemExit(f"scene {idx} is not in {a.per_scene}")
+        stem = f"vid{idx}_{scored[idx]['label']}"
+        rows[stem] = check_scene(a.residual_dir, a.source_dir, stem, scored[idx], a.truth_guard_px)
+        print(stem, {k: (round(v["rms_file"], 6), round(v["rms_scorer"], 6), v["ok"]) for k, v in rows[stem].items()},
+              flush=True)
+    rel = [v["relative_difference"] for r in rows.values() for v in r.values() if v["relative_difference"] is not None]
+    summary = {"residual_dir": str(a.residual_dir), "per_scene": str(a.per_scene), "every": a.every,
+               "scenes": len(rows), "arm_checks": sum(len(r) for r in rows.values()),
+               "all_ok": all(v["ok"] for r in rows.values() for v in r.values()),
+               "max_relative_difference": max(rel) if rel else None,
+               "unit_roundoff": rd.FLOAT16_UNIT_ROUNDOFF, "scenes_detail": rows}
+    a.out.parent.mkdir(parents=True, exist_ok=True)
+    a.out.write_text(json.dumps(summary, indent=1))
+    print("all_ok", summary["all_ok"], "max_relative_difference", summary["max_relative_difference"])
+    if not summary["all_ok"]:
+        raise SystemExit(1)
+
+
+if __name__ == "__main__":
+    main()

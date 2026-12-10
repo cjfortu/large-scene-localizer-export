@@ -1,5 +1,6 @@
-# 512 gate-precision ladder -- L3 (border + stem_stride=1 + cell-focal loss).
-# Spec: documents/history/specs/stage1_gate_precision_ladder_512_spec.md.
+# 512 precision ladder of the Stage 1 region-proposal model -- L3 (border +
+# stem_stride=1 + cell-focal loss).
+# Spec: Specs/history/stage1_gate_precision_ladder_512_spec.md.
 #
 # L3 = L2 PLUS the §4.3 loss reformulation bundle (attributed as ONE
 # lever): loss_target='cell_focal' = cell-level focal on the 8x8 grid
@@ -10,8 +11,9 @@
 # FN-preference is bracketed (§4.3): focal alpha defaults to (1-p) [recall
 # bias] by leaving cell_focal_alpha unset; the Tversky FN>FP term is held
 # at zero weight at launch (the §7 one-retune budget may raise it if the
-# arm under-recalls -- NOT cranked hot, to avoid the predict-everywhere
-# flood). target_positive_pixels_per_frame stays frozen at 91.
+# run under-recalls -- NOT cranked hot, to avoid predicting positive
+# everywhere, a high false-positive rate). target_positive_pixels_per_frame
+# stays frozen at 91.
 model_factory: "v0_7"
 arm: 2
 stem_stride: 1                     # carried from L2

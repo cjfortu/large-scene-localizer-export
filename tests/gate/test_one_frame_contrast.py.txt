@@ -1,0 +1,314 @@
+"""Tests for the one-frame local-contrast baseline (spec_0002 D13, section 6 "The rules").
+
+Scenes are small and built here: white read noise, a single pixel-integrated
+PSF point, a constant plus a linear ramp, and hand-written score arrays. Each
+numerical assertion states its tolerance and where it comes from; assertions
+on integer indices and booleans are exact.
+"""
+
+from __future__ import annotations
+
+import math
+from pathlib import Path
+
+import numpy as np
+import pytest
+from scipy import signal
+
+from localizer.gate.one_frame_contrast import (
+    OneFrameContrastConfig,
+    contrast_kernel,
+    contrast_score,
+    find_peaks,
+    load_config,
+    max_near,
+    psf_kernel,
+)
+
+_REPO = Path(__file__).resolve().parents[2]
+_CONFIG_YAML = _REPO / "configs" / "gate" / "one_frame_contrast.yaml"
+CFG = load_config(_CONFIG_YAML)
+SIGMA = CFG.read_noise_counts
+HALF = math.ceil(CFG.outer_radius_px)       # kernel half-size, px; the reflect border
+
+
+def _cfg(**over: object) -> dict:
+    """The shipped config as a mapping, with some fields replaced."""
+    base = {"psf_fwhm_px": 2.0, "read_noise_counts": 16.0, "inner_radius_px": 3.0,
+            "outer_radius_px": 6.0, "peak_radius_px": 2, "peak_floor": 5.0}
+    base.update(over)
+    return base
+
+
+def _score_autocorrelation_sum() -> float:
+    """Sum over lags of the squared autocorrelation of the score under white noise.
+
+    For a linear filter ``k`` of white noise, the score's autocorrelation is
+    ``rho = (k * k_flipped) / ||k||^2``, and the variance of a sample variance
+    over ``N`` pixels is ``2 sum(rho^2) / N`` (Bartlett), so ``N / sum(rho^2)``
+    is the effective number of independent pixels.
+    """
+    k = contrast_kernel(CFG)
+    acf = signal.correlate2d(k, k, mode="full") / np.sum(k * k)
+    return float(np.sum(acf ** 2))
+
+
+# ---------------------------------------------------------------------------
+# Config
+# ---------------------------------------------------------------------------
+
+def test_shipped_config_values() -> None:
+    """The shipped YAML loads and holds the sensor facts of spec_0002."""
+    assert CFG == OneFrameContrastConfig(**_cfg())
+    # sigma = FWHM / 2.3548; exact to float rounding (1e-12).
+    assert CFG.psf_sigma_px == pytest.approx(2.0 / 2.354820045, abs=1e-9)
+
+
+@pytest.mark.parametrize("over, needle", [
+    ({"inner_radius_px": -1.0}, "inner_radius_px"),
+    ({"outer_radius_px": -2.0}, "outer_radius_px"),
+    ({"inner_radius_px": 6.0}, "inner_radius_px must be < outer_radius_px"),
+    ({"inner_radius_px": 7.0}, "inner_radius_px must be < outer_radius_px"),
+    ({"peak_radius_px": -1}, "peak_radius_px"),
+    ({"peak_radius_px": 2.5}, "peak_radius_px"),
+    ({"psf_fwhm_px": 0.0}, "psf_fwhm_px"),
+    ({"read_noise_counts": float("nan")}, "read_noise_counts"),
+    ({"peak_floor": float("inf")}, "peak_floor"),
+    ({"peak_floor": True}, "peak_floor"),
+])
+def test_config_bad_value_raises_naming_it(over: dict, needle: str) -> None:
+    """A value outside its meaning raises and names the field."""
+    with pytest.raises(ValueError, match=needle):
+        OneFrameContrastConfig.from_mapping(_cfg(**over))
+
+
+def test_config_missing_and_unknown_keys_raise(tmp_path: Path) -> None:
+    """A missing or unknown key raises from the YAML loader and names the key."""
+    missing = _cfg()
+    del missing["peak_floor"]
+    with pytest.raises(ValueError, match=r"missing \['peak_floor'\]"):
+        OneFrameContrastConfig.from_mapping(missing)
+    path = tmp_path / "bad.yaml"
+    path.write_text("\n".join(f"{k}: {v}" for k, v in _cfg(extra_key=1).items()))
+    with pytest.raises(ValueError, match=r"unknown \['extra_key'\]"):
+        load_config(path)
+    path.write_text("- 1\n- 2\n")
+    with pytest.raises(ValueError, match="top level must be a mapping"):
+        load_config(path)
+
+
+# ---------------------------------------------------------------------------
+# Kernel and score
+# ---------------------------------------------------------------------------
+
+def test_kernel_cancels_constant_and_ramp() -> None:
+    """The kernel sums to 0, has no first moment, and its PSF part sums to 1.
+
+    Tolerance 1e-14: float64 rounding over 169 taps of magnitude <= 0.2.
+    """
+    k = contrast_kernel(CFG)
+    assert k.shape == (2 * HALF + 1, 2 * HALF + 1)
+    r = np.arange(-HALF, HALF + 1)
+    assert abs(k.sum()) < 1e-14
+    assert abs((k * r[:, None]).sum()) < 1e-14
+    assert abs((k * r[None, :]).sum()) < 1e-14
+    np.testing.assert_array_equal(k, k[::-1, ::-1])
+    psf = psf_kernel(CFG.psf_sigma_px, HALF)
+    assert abs(psf.sum() - 1.0) < 1e-14
+    # The centre tap of a pixel-integrated Gaussian of sigma 0.849 px is
+    # erf(0.5 / (sigma sqrt 2))^2 = 0.1971 of the flux (4 digits quoted).
+    assert psf[HALF, HALF] == pytest.approx(0.19708, abs=1e-4)
+
+
+def test_white_noise_scores_unit_std_zero_mean() -> None:
+    """Pure read noise gives a score with standard deviation 1 and mean 0.
+
+    Interior pixels only (at least the kernel half-size from every edge),
+    where the reflect boundary does not enter. Tolerances are 5 standard
+    errors of each estimate, with ``rho`` the score's autocorrelation over
+    lags: for the standard deviation ``sqrt(sum(rho^2) / (2 N))`` (Bartlett),
+    for the mean ``sqrt(sum(|rho|) / N)``, an upper bound on its standard
+    error ``sqrt(sum(rho) / N)``.
+    """
+    rng = np.random.default_rng(11)
+    vol = 3200.0 + rng.normal(0.0, SIGMA, size=(4, 160, 160))
+    score = contrast_score(vol, CFG)
+    inner = score[:, HALF:-HALF, HALF:-HALF].astype(np.float64)
+    n = inner.size
+    sum_rho2 = _score_autocorrelation_sum()
+    k = contrast_kernel(CFG)
+    acf = signal.correlate2d(k, k, mode="full") / np.sum(k * k)
+    tol_std = 5.0 * math.sqrt(sum_rho2 / (2.0 * n))
+    tol_mean = 5.0 * math.sqrt(np.sum(np.abs(acf)) / n)
+    assert abs(inner.std() - 1.0) < tol_std, (inner.std(), tol_std)
+    assert abs(inner.mean()) < tol_mean, (inner.mean(), tol_mean)
+
+
+def test_constant_plus_ramp_scores_zero() -> None:
+    """A constant offset plus a linear ramp scores 0 away from the border.
+
+    No noise. Tolerance 1e-6 sigma: the FFT convolution's float64 rounding is
+    about 1e-16 x the largest input (about 3.6e3 counts) x log2 of the padded
+    size, over the score scale 16 x 0.33 counts, about 1e-12; 1e-6 leaves room
+    for the float32 output.
+    """
+    y, x = np.mgrid[0:96, 0:112].astype(np.float64)
+    frame = 3200.0 + 2.5 * y - 1.75 * x
+    vol = np.stack([frame, frame + 40.0])
+    score = contrast_score(vol, CFG)
+    assert np.abs(score[:, HALF:-HALF, HALF:-HALF]).max() < 1e-6
+
+
+def test_point_source_found_at_its_pixel() -> None:
+    """A PSF point of known peak in read noise is the only peak, at its pixel.
+
+    The point has a centre-pixel value of 8 sigma. Its expected score is
+    ``8 sigma / psf_centre * <psf, k> / (sigma ||k||)``, about 12.1; the
+    measured score is within 4 (4 standard deviations of the unit-variance
+    noise). A noise peak above 5 elsewhere has probability about
+    ``3e-7 x 3 x 128^2 = 0.015`` for any seed, and none occurs for this one.
+    """
+    rng = np.random.default_rng(5)
+    vol = 3200.0 + rng.normal(0.0, SIGMA, size=(3, 128, 128))
+    psf = psf_kernel(CFG.psf_sigma_px, HALF)
+    peak_counts = 8.0 * SIGMA
+    flux = peak_counts / psf[HALF, HALF]
+    ty, tx = 40, 70
+    vol[1, ty - HALF:ty + HALF + 1, tx - HALF:tx + HALF + 1] += flux * psf
+    score = contrast_score(vol.round().astype(np.uint16), CFG)
+    peaks = find_peaks(score, CFG.peak_floor, CFG.peak_radius_px)
+    assert peaks["t"].tolist() == [1]
+    assert (peaks["y"][0], peaks["x"][0]) == (ty, tx)
+    k = contrast_kernel(CFG)
+    expected = flux * np.sum(psf * k) / (SIGMA * math.sqrt(np.sum(k * k)))
+    assert expected == pytest.approx(12.08, abs=0.01)   # 8 x 1.5107, from the kernel
+    assert abs(peaks["value"][0] - expected) < 4.0
+
+
+@pytest.mark.parametrize("shape", [(1, 16, 16), (3, 40, 57), (2, 13, 90)])
+def test_score_shape_dtype_and_finite(shape: tuple[int, int, int]) -> None:
+    """Score has the input's shape, float32, and no NaN, for any frame size."""
+    rng = np.random.default_rng(0)
+    vol = rng.integers(0, 4000, size=shape).astype(np.uint16)
+    score = contrast_score(vol, CFG)
+    assert score.shape == shape and score.dtype == np.float32
+    assert np.isfinite(score).all()
+
+
+def test_score_rejects_bad_volume() -> None:
+    """A non-3D, non-numeric or non-finite volume raises and says why."""
+    with pytest.raises(ValueError, match="3D"):
+        contrast_score(np.zeros((8, 8)), CFG)
+    with pytest.raises(ValueError, match="dtype"):
+        contrast_score(np.zeros((1, 8, 8), dtype=bool), CFG)
+    bad = np.zeros((1, 8, 8))
+    bad[0, 3, 3] = np.nan
+    with pytest.raises(ValueError, match="non-finite"):
+        contrast_score(bad, CFG)
+
+
+# ---------------------------------------------------------------------------
+# find_peaks
+# ---------------------------------------------------------------------------
+
+def test_find_peaks_window_floor_order_and_nan() -> None:
+    """Local maxima over the window, at or above the floor, sorted by (t, y, x)."""
+    s = np.zeros((2, 12, 12), dtype=np.float32)
+    s[1, 2, 3] = 9.0        # a peak
+    s[1, 3, 4] = 7.0        # inside the 5x5 window of the 9: suppressed
+    s[1, 8, 8] = 6.0        # a second peak in frame 1
+    s[0, 10, 1] = 5.0       # exactly at the floor: kept
+    s[0, 5, 5] = 4.9        # below the floor
+    s[0, 0, 11] = np.nan    # never a peak
+    s[0, 1, 11] = 5.5       # its NaN neighbour does not suppress it
+    out = find_peaks(s, floor=5.0, radius_px=2)
+    got = list(zip(out["t"].tolist(), out["y"].tolist(), out["x"].tolist()))
+    assert got == [(0, 1, 11), (0, 10, 1), (1, 2, 3), (1, 8, 8)]
+    np.testing.assert_array_equal(out["value"], [5.5, 5.0, 9.0, 6.0])
+    assert all(out[k].dtype == np.int64 for k in ("t", "y", "x"))
+    assert out["value"].dtype == np.float64
+    # Window radius 0: every pixel at or above the floor (9, 7, 6, 5.5, 5.0).
+    assert find_peaks(s, floor=5.0, radius_px=0)["t"].size == 5
+    # The frames are independent: the same value in another frame is its own peak.
+    s2 = np.stack([s[1], s[1]])
+    assert find_peaks(s2, floor=5.0, radius_px=2)["t"].tolist() == [0, 0, 1, 1]
+
+
+def test_find_peaks_rejects_bad_arguments() -> None:
+    """A bad radius, floor or shape raises and names it."""
+    s = np.zeros((1, 4, 4))
+    with pytest.raises(ValueError, match="radius_px"):
+        find_peaks(s, 1.0, -1)
+    with pytest.raises(ValueError, match="radius_px"):
+        find_peaks(s, 1.0, 1.5)
+    with pytest.raises(ValueError, match="floor"):
+        find_peaks(s, float("nan"), 1)
+    with pytest.raises(ValueError, match="3D"):
+        find_peaks(s[0], 1.0, 1)
+
+
+# ---------------------------------------------------------------------------
+# max_near
+# ---------------------------------------------------------------------------
+
+def _brute_max_near(score: np.ndarray, t: int, y: float, x: float, r: float) -> float:
+    """Reference: test every pixel centre of the frame against the disc."""
+    _, h, w = score.shape
+    yy, xx = np.mgrid[0:h, 0:w]
+    inside = (yy - y) ** 2 + (xx - x) ** 2 <= r * r
+    return float(score[t][inside].max()) if inside.any() else math.nan
+
+
+def test_max_near_known_array() -> None:
+    """Hand-checked values on a score whose maximum position is known.
+
+    Exact equality: the function returns one of the array's own values.
+    """
+    score = np.arange(2 * 6 * 7, dtype=np.float64).reshape(2, 6, 7)   # value = 42 t + 7 y + x
+    t = np.array([0, 1, 0, 0, 1])
+    y = np.array([2.0, 2.4, -0.6, -5.0, 5.3])
+    x = np.array([3.0, 3.0, 3.0, -5.0, 7.2])
+    out = max_near(score, t, y, x, radius_px=1.0)
+    # (2, 3) r 1 in frame 0: the plus pattern; its max is (3, 3) = 24.
+    assert out[0] == 24.0
+    # (2.4, 3) r 1 in frame 1: only (2, 3) at 0.4 and (3, 3) at 0.6 are inside
+    # ((2, 2) is at sqrt(0.16 + 1) > 1), so the max is (3, 3).
+    assert out[1] == 42.0 + 24.0
+    # (-0.6, 3) r 1: only row 0 is inside the frame; centres (0, 3) at 0.6.
+    assert out[2] == 3.0
+    # Far outside: no pixel centre in the disc.
+    assert math.isnan(out[3])
+    # (5.3, 7.2) r 1: the corner pixel (5, 6) is at sqrt(0.09 + 1.44) > 1, so
+    # no pixel inside the frame is within the disc.
+    assert math.isnan(out[4])
+    assert out.dtype == np.float64 and out.shape == (5,)
+
+
+def test_max_near_matches_brute_force() -> None:
+    """Random sub-pixel queries, including off-frame ones, match a brute-force scan."""
+    rng = np.random.default_rng(3)
+    score = rng.normal(size=(3, 20, 25)).astype(np.float32)
+    q = 400
+    t = rng.integers(0, 3, q)
+    y = rng.uniform(-4.0, 24.0, q)
+    x = rng.uniform(-4.0, 29.0, q)
+    for r in (0.0, 0.5, 1.0, 1.5, 2.7):
+        got = max_near(score, t, y, x, r)
+        want = np.array([_brute_max_near(score, ti, yi, xi, r) for ti, yi, xi in zip(t, y, x)])
+        np.testing.assert_array_equal(np.isnan(got), np.isnan(want))
+        ok = ~np.isnan(want)
+        np.testing.assert_array_equal(got[ok], want[ok])
+
+
+def test_max_near_rejects_bad_queries() -> None:
+    """A frame index outside the volume or a negative radius raises."""
+    score = np.zeros((2, 5, 5))
+    with pytest.raises(ValueError, match="frame indices"):
+        max_near(score, np.array([2]), np.array([1.0]), np.array([1.0]), 1.0)
+    with pytest.raises(ValueError, match="frame indices"):
+        max_near(score, np.array([0.5]), np.array([1.0]), np.array([1.0]), 1.0)
+    with pytest.raises(ValueError, match="radius_px"):
+        max_near(score, np.array([0]), np.array([1.0]), np.array([1.0]), -1.0)
+    with pytest.raises(ValueError, match="one length"):
+        max_near(score, np.array([0, 1]), np.array([1.0]), np.array([1.0]), 1.0)
+    assert max_near(score, np.array([], dtype=int), np.array([]), np.array([]), 1.0).size == 0

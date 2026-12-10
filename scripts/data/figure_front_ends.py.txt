@@ -1,0 +1,106 @@
+"""One frame of a layered scene four ways: the raw frame and the residuals of A1, A3 and A5.
+
+brief_0013 section 8, P3.1 step 6: for a present scene, one frame shown as it
+comes and as three front ends leave it, each panel on its own grey scale
+(stated in the panel title and written beside the figure), with the targets
+of that frame ringed at their positions in each panel's coordinates. The
+method variants are run in memory with the committed configs
+(``localizer.gate.front_end_arms``); no residual is written to disk. The
+ground truth is read from the scene record, to ring the targets only.
+
+A residual is a front end's output: the input frames minus its prediction of
+the background, in read-noise sigma. A1, A3 and A5 are method variants of the
+front end.
+
+Usage:
+    python scripts/data/figure_front_ends.py --data-dir $LSL_DATA_ROOT/layered_512x512x64 \\
+        --idx 4 --frame 32 --out <figures>/scene4.png
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from pathlib import Path
+
+for _var in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
+    os.environ.setdefault(_var, "1")
+
+import matplotlib  # noqa: E402
+
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt  # noqa: E402
+import numpy as np  # noqa: E402
+
+from localizer.gate import front_end_arms as fe  # noqa: E402
+from localizer.gate import registered_median as rgm  # noqa: E402
+from localizer.gate import scene_predictor as sp  # noqa: E402
+from localizer.gate import sensor_artifacts as sa  # noqa: E402
+from localizer.gate import terrain_alignment as ta  # noqa: E402
+from localizer.synth.layered import load_scene_record  # noqa: E402
+
+REPO = Path(__file__).resolve().parents[2]
+ARMS = ("A1", "A3", "A5")
+RING_PX = 6.0          # ring radius drawn around a target, px (three PSF FWHM, clear of its light)
+RESIDUAL_SPAN = 5.0    # residual panels run from -5 to +5 read-noise sigma
+RAW_PERCENTILES = (0.5, 99.5)  # raw panel from the frame's 0.5th to 99.5th percentile
+
+
+def main() -> None:
+    """Run the three method variants on one scene and draw one frame four ways."""
+    p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    p.add_argument("--data-dir", required=True)
+    p.add_argument("--idx", type=int, required=True)
+    p.add_argument("--frame", type=int, default=32)
+    p.add_argument("--out", required=True)
+    p.add_argument("--dpi", type=int, default=80)
+    a = p.parse_args()
+    d = Path(a.data_dir)
+    lab = int(next((d / "scene_meta").glob(f"vid{a.idx}_*.npz")).stem.split("_")[1])
+    vol = np.load(d / "data_all" / f"vid{a.idx}_{lab}.npy")
+    rec = load_scene_record(d / "scene_meta" / f"vid{a.idx}_{lab}.npz")
+    cfg = fe.load_config(REPO / "configs/gate/front_end_arms.yaml")
+    g = REPO / "configs/gate"
+    pieces = fe.PieceConfigs(cleaning=sa.load_config(g / "sensor_artifacts.yaml"),
+                             alignment=ta.load_config(g / "terrain_alignment.yaml"),
+                             median=rgm.load_config(g / "registered_median.yaml"),
+                             predictor=sp.load_config(g / "scene_predictor.yaml"))
+    out, _ = fe.run_arms(vol, tuple(cfg.arm(n) for n in ARMS), pieces)
+    t = a.frame
+    sig = cfg.read_noise_counts
+    tpos = np.asarray(rec["target_pos_image"], dtype=np.float64)[:, t]       # (N, 2)
+    vis = np.zeros(tpos.shape[0], dtype=bool)
+    sel = rec["truth_t"] == t
+    vis[np.unique(rec["truth_target"][sel]).astype(int)] = True
+
+    raw = vol[t].astype(np.float64) / sig
+    lo, hi = np.percentile(raw, RAW_PERCENTILES)
+    panels = [("raw frame", raw, (lo, hi), None)]
+    for n in ARMS:
+        o = out[n]
+        panels.append((f"{n} residual", o.residual[t] / sig, (-RESIDUAL_SPAN, RESIDUAL_SPAN), o.position_shifts))
+    fig, axes = plt.subplots(1, 4, figsize=(16, 4.8))
+    scales = {}
+    for ax, (title, img, (vmin, vmax), d_shift) in zip(axes, panels):
+        ax.imshow(np.nan_to_num(img, nan=vmin), cmap="gray", vmin=vmin, vmax=vmax, interpolation="nearest")
+        pos = tpos if d_shift is None else tpos - d_shift[t][None, :]
+        for (y, x), v in zip(pos, vis):
+            ax.add_patch(plt.Circle((x, y), RING_PX, fill=False, lw=0.9,
+                                    color="tab:orange" if v else "tab:blue", ls="-" if v else ":"))
+        ax.set_title(f"{title}\ngrey {vmin:.1f} to {vmax:.1f} sigma", fontsize=10)
+        ax.set_xticks([]); ax.set_yticks([])
+        scales[title] = [float(vmin), float(vmax)]
+    fig.suptitle(f"layered_512x512x64 scene {a.idx}, {int(rec['n_layers'])} cloud layers, frame {t}", fontsize=11)
+    fig.tight_layout(rect=(0.0, 0.0, 1.0, 0.92))
+    Path(a.out).parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(a.out, dpi=a.dpi)
+    meta = {"idx": a.idx, "frame": t, "n_layers": int(rec["n_layers"]), "grey_scale_sigma": scales,
+            "targets_in_frame": int(tpos.shape[0]), "targets_visible_in_frame": int(vis.sum()),
+            "ring_px": RING_PX, "rings": "orange solid: visible in this frame; blue dotted: not visible"}
+    Path(a.out).with_suffix(".json").write_text(json.dumps(meta, indent=1))
+    print(json.dumps(meta))
+
+
+if __name__ == "__main__":
+    main()

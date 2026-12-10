@@ -1,0 +1,154 @@
+# stand_in_512x512x64_fast -- the stand-in of stand_in_512x512x64.yaml with
+# targets at 8.0 to 10.0 px/frame, a speed at which the front end refuses most
+# target-following scenes (brief_0019 Note 1 item 7, the sixth stand-in).
+#
+# Why this speed. After the pointing path the front end lines the frames up
+# on the ground every frame shares, which along an axis is the frame's side
+# less the line of sight's travel along it, and it needs one 64 px seed tile
+# of it (pointed_front_end.common_ground, terrain_alignment.tile_grid). A
+# followed target at v px/frame heading at an angle theta from the nearer
+# axis moves the line of sight 63 * v * cos(theta) px along that axis over
+# 64 frames, so the scene is refused when that exceeds 512 - 64 = 448 px.
+# For headings drawn uniformly the share of target-following scenes refused is
+# arccos(448 / (63 v)) / (pi / 4): 0.61 at 8 px/frame, 0.84 at 9, 0.99 at 10,
+# about 0.83 over the range. Scenes that are not target-following are not
+# refused: their pointing path is zero.
+#
+# Every value is stand_in_512x512x64.yaml's, the seed included, but the
+# dataset name, the field period and the two target speeds, each marked
+# "Changed for the fast set". The comments below are that file's.
+# Units: brightness in multiples of the read-noise sigma ("sigma"), sizes in
+# pixels (px), speeds in px/frame, times in frames.
+
+# Changed for the fast set: its own name, so its records never pass for the base set's.
+dataset: stand_in_512x512x64_fast
+# Changed. The first seed counted up from 20261209 whose 16 scenes put both
+# modes (target-following, not target-following) in each of the three index
+# splits the end-to-end run uses (validation 0-3, training 4-11, test 12-15):
+# read from the tracking stream's first draw, before any scene was rendered.
+dataset_seed: 20261214
+# Changed. 16 scenes: 4 validation, 8 training, 4 test
+# (configs/data/stand_in_train_chips.yaml), enough that the training chips hold
+# present and absent chips and each split holds a target-present scene.
+n_scenes: 16
+absent_modulo: 4                # absent when idx % 4 == 3, layered_512_v2.yaml's rule
+n_frames: 64                    # layered_512_v2.yaml's
+image_size: [512, 512]          # (H, W) px, layered_512_v2.yaml's
+
+render:
+  # Changed. Fields are periodic over a square of this side, px, which must
+  # exceed what a scene sees of a field. A followed target moving at up to
+  # 5.0 px/frame slides the terrain 5.0 px/frame, and a cloud layer of up to
+  # 2.0 px/frame of its own moves up to 7.0 px/frame in the frame: 63 steps
+  # are 441 px on one axis. 512 + 2 * 8 (margin) + 441 + 12 (episode jitter)
+  # = 981 < 1024. 1024 = 2^10 keeps the FFT sizes powers of 2.
+  # Changed for the fast set: by the sum above with targets of up to
+  # 10.0 px/frame, a layer moves up to 12.0 px/frame in the frame, 63 steps
+  # are 756 px, and 512 + 16 + 756 + 12 = 1296 < 1536 = 2^9 * 3.
+  field_period_px: 1536
+  field_oversample: 4             # layered_512_v2.yaml's
+  render_oversample: 2            # layered_512_v2.yaml's
+  margin_px: 8                    # layered_512_v2.yaml's
+
+sensor:
+  # layered_512_v2.yaml's: the unit every input of the end-to-end run is in.
+  read_noise_counts: 16
+  terrain_mean_sigma: 200        # layered_512_v2.yaml's
+  bit_depth: 16                  # layered_512_v2.yaml's
+  psf_fwhm_choices_px: [2.0]     # layered_512_v2.yaml's
+
+# The residual motion of a ground-stabilized terrain, layered_512_v2.yaml's.
+motion:
+  drift_speed_px_per_frame: [0.0, 0.05]
+  steady_jitter_sigma_px: [0.02, 0.08]
+  episode_counts: [0, 1, 2]
+  episode_length_frames: [4, 12]
+  episode_jitter_sigma_px: [0.3, 1.0]
+
+# The terrain, layered_512_v2.yaml's.
+terrain:
+  contrast_sigma: [5.0, 20.0]
+  spectral_slope: [2.0, 3.5]
+  outer_scale_px: [64.0, 512.0]
+  region_share: [0.2, 0.6]
+  region_field_slope: 3.0
+  region_outer_scale_px: [24.0, 96.0]
+  region_bands_per_std: 2.0
+
+# Cloud layers, layered_512_v2.yaml's.
+cloud:
+  layer_count_probs: [0.2, 0.4, 0.4]
+  speed_px_per_frame: [0.0, 2.0]
+  min_velocity_difference: 0.25
+  coverage: [0.15, 0.5]
+  tau_p90: [3.0, 6.0]
+  spectral_slope: [3.0, 4.0]
+  outer_scale_px: [96.0, 384.0]
+  brightness_offset_sigma: [20.0, 80.0]
+  brightness_above_prob: 0.75
+  texture_rel_std: [0.03, 0.12]
+  band_limit_cyc_per_px: 0.25
+  max_velocity_draws: 1000
+
+targets:
+  # The start sampler, brightness and redraw budgets are layered_512_v2.yaml's.
+  chip_size: 128
+  grf_fraction_range: [0.1, 0.6666666666666666]
+  grf_fraction_beta: [2.0, 5.0]
+  grf_corr_length: [0.75, 0.75]
+  grf_count_range: [1, 10]
+  grf_count_noise_sigma: 1.0
+  grf_jitter: 0.000001
+  grf_square_edge: 2
+  peak_multiple_of_terrain_std: [0.9, 2.1]
+  peak_floor_sigma: 4.0
+  # Changed. Mean speed over the ground, U per target, px/frame: every target
+  # faster than the 2.0 px/frame cap of the layered v2 sets. A target at
+  # 3.0 to 5.0 px/frame crosses a 128 px chip in 26 to 43 of the 64 frames.
+  # Changed for the fast set: 8.0 to 10.0 px/frame (header). A target crosses
+  # a 128 px chip in 13 to 16 frames.
+  mean_speed_px_per_frame: [8.0, 10.0]
+  # Changed. The instantaneous cap equals the top of the mean range; with
+  # the straight path's swing set to zero below, no path breaks it.
+  # Changed for the fast set: the top of its mean range.
+  max_speed_px_per_frame: 10.0
+  # Changed. Every target on a straight path (the provided sets' targets
+  # maneuver much less than the v2 sets', brief_0019 section 1).
+  path_weights:
+    straight: 1.0
+    arc: 0.0
+    weave: 0.0
+    zigzag: 0.0
+    reversal: 0.0
+    loop: 0.0
+  min_track_span_px: 8.0           # layered_512_v2.yaml's
+  path_shapes:
+    # Changed. No swing of the speed: a straight path at constant speed.
+    straight_speed_amplitude: [0.0, 0.0]
+    # The rest are layered_512_v2.yaml's; no path of these kinds is drawn.
+    straight_speed_period_frames: [24.0, 96.0]
+    arc_turn_deg: [45.0, 180.0]
+    weave_amplitude_deg: [20.0, 60.0]
+    weave_period_frames: [16.0, 40.0]
+    zigzag_legs: [2, 5]
+    zigzag_turn_deg: [40.0, 140.0]
+    reversal_time_fraction: [0.3, 0.7]
+    reversal_width_frames: [2.0, 8.0]
+    loop_lead_fraction: [0.1, 0.4]
+    loop_length_fraction: [0.3, 0.6]
+  max_path_draws: 200              # layered_512_v2.yaml's
+  max_set_draws: 20                # layered_512_v2.yaml's
+
+# Hot pixels and single-frame hits, layered_512_v2.yaml's.
+sensor_artifacts:
+  hot_pixel_count: [10, 40]
+  hot_pixel_peak_sigma: [15.0, 60.0]
+  hit_rate_per_frame: [0.0, 1.5]
+  hit_peak_sigma: [15.0, 60.0]
+
+tracking:
+  # Changed. About half the scenes follow a target, so a set of 16 holds
+  # several of each mode (layered_512_v2.yaml: a third).
+  tracked_probability: 0.5
+
+truth_threshold_sigma: 1.0       # layered_512_v2.yaml's

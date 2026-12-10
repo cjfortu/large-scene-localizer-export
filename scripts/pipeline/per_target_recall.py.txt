@@ -1,4 +1,6 @@
-"""Gate -> classifier per-target(group) recall and loss decomposition (gate-miss vs classifier-reject).
+"""Stage 1 region-proposal model -> classifier per-target(group) recall and the
+breakdown of missed targets by stage (missed by the proposal model vs false
+negative at the classifier).
 
 Thin wrapper around ``localizer.pipeline.per_target_recall.main``; same as the console
 command ``lsl-per-target-recall``. Run with ``--help`` for the arguments.

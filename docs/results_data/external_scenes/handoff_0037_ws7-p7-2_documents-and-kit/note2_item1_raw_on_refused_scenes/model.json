@@ -1,0 +1,12 @@
+{
+ "file": "ep002.pth",
+ "sha256": "83efe9bedc0beac0b3f6836cbfa01050446006febb6e479afeb848f25840e599",
+ "format": "state_dict",
+ "epoch": 2,
+ "path_name": "ep002.pth",
+ "epoch_from": "file name",
+ "arm": "raw",
+ "name": "S3_raw",
+ "device": "cpu",
+ "indices": "0-3"
+}

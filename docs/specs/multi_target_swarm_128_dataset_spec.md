@@ -1,4 +1,6 @@
 > **Scrubbed copy.** Source: the originating repository's dataset spec at commit `a5c9c07`. Host names, storage paths and process notes from the originating compute environment were replaced with generic terms ("node 1-3", "shared storage", `$LSL_DATA_ROOT`); file paths were mapped to the current layout (`src/localizer/synth/swarm.py`, `configs/data/`, `scripts/data/generate.py`), but line-number references still point at the pre-reorganization files. The generation recipe, parameters, seeds and rationale are unchanged. Shell commands below are records of how the set was originally produced; for current, copy-pasteable commands see `docs/data.md`, which is authoritative where the two differ.
+>
+> **Names.** In this copy a *sampler grid cell* (also a *grid cell*, or a *cell*) is one square of the target sampler's grid over the scene, `chip_size` px on a side; in this set it is smaller than the crop of a scene that the other pages of `docs/` call a chip. The record calls it a *chip*, and the text below still does in places. A *target* is one generated moving object (a mover). *Present* and *absent* scenes are target-present and target-absent scenes: the positive and negative samples. *Step D* (the record's *Stage D*) is a step of the sampler `_sample_grf_cluster_targets`, not a stage of the cascade. A *smoke* run is a smoke test, as [the glossary](../glossary.md) defines it.
 
 # Multi-target swarm 128×128×64 dataset spec — controlled diagnostic at the v0.6-success scale
 
@@ -13,7 +15,7 @@ object geometry, motion regime, and background swarm density at their
 v0.6-success values** and changing **only the target distribution**
 from single-target to GRF-clustered multi-target.
 
-This dataset is designed to be paired with a four-arm training spec
+This dataset is designed to be paired with a four-condition training spec
 (1 hybrid control + 3 pure-Mamba variants) run afterwards.
 The dataset itself is hyperparameter-free with respect to architecture
 or supervision; it produces `.npy` frames and masks like every other
@@ -35,10 +37,10 @@ the only remaining axis for attribution is **scene complexity** — the
 single change from `slow_swarm` (single-target) to this dataset
 (GRF-clustered multi-target at 128²).
 
-### 0.2 Anchor on v0.6-success conditions
+### 0.2 The v0.6-success conditions as the reference configuration
 
 Every parameter not changed by §0.1 is **inherited unchanged from
-`slow_swarm.yaml`** (the v0.6 Arm 2 working dataset):
+`slow_swarm.yaml`** (the v0.6 condition 2 working dataset; the record's "Arm 2"):
 
 - Object geometry: 2×2 square (`shape: square, square_edge: 2`)
 - Background swarm: 30,000 swarm members at 128² (already a saturated,
@@ -49,7 +51,7 @@ Every parameter not changed by §0.1 is **inherited unchanged from
 
 The only inherited-from-v2 element is the **GRF-clustered multi-target
 sampler** itself (`target_sampler: grf_cluster`), with its parameters
-**rescaled to a 4×4 chip grid at 128²** per §3.2.
+**rescaled to a 4×4 sampler grid at 128²** per §3.2.
 
 ### 0.3 Implementation: zero generator code changes
 
@@ -65,9 +67,9 @@ a regression test against the slow_swarm and v1 chip-aware fixtures.
 
 The eventual v0.9 training spec that uses this dataset will need the
 v0.8 handoff §8 item 2 — `DetectionEpochAccumulator` multi-target
-per-target hit accounting — because `multi_target_swarm_128` is
+per-target true-positive accounting — because `multi_target_swarm_128` is
 multi-target by construction. `full_recall@K` against multiple true
-targets is not operationally meaningful under single-centroid hit
+targets is not operationally meaningful under single-centroid true-positive
 accounting. The dataset is fine to generate without this; the
 training-spec readiness gate is the metric extension. **This is
 flagged here so it doesn't surface as a surprise when training spec
@@ -86,7 +88,7 @@ drafting starts.**
 | Velocities | `[0.0625, 0.125, 0.25]` | slow_swarm_128 |
 | `samedir` | `true` | slow_swarm_128 |
 | Target sampler | `grf_cluster` | v2 (rescaled) |
-| Chip grid | 4 × 4 (chip_size = 32 px) | new (derived; §3.2.1) |
+| Sampler grid | 4 × 4 (chip_size = 32 px) | new (derived; §3.2.1) |
 | GRF correlation length | ℓ = 0.75 chips | new (derived; §3.2.2) |
 | GRF fraction range | `[1/10, 2/3]` | v2 (unchanged) |
 | GRF fraction Beta | `(2, 5)` | v2 (unchanged) |
@@ -106,7 +108,7 @@ should produce byte-identical `.npy` outputs (§5.2.5).
 
 | Dataset | Resolution | Targets/scene | Object | Sampler | Velocity | Use |
 |---|---|---|---|---|---|---|
-| `slow_swarm` (v0.6) | 128² | 1 | 2×2 sq | `single` | slow | working anchor (v0.6 Arm 2) |
+| `slow_swarm` (v0.6) | 128² | 1 | 2×2 sq | `single` | slow | working reference configuration (v0.6 condition 2) |
 | `multi_target_swarm_1024` (v1) | 1024² | 24–80, uniform-chip | 2×2 sq | `chip_aware` | v0 (fast) | superseded |
 | `multi_target_swarm_1024_v2` | 1024² | ~20–120, GRF-clustered | 2×2 sq | `grf_cluster` | v0 (fast) | production target |
 | **`multi_target_swarm_128`** (this) | **128²** | **~3–12, GRF-clustered** | **2×2 sq** | **`grf_cluster`** | **slow** | **diagnostic instrument** |
@@ -121,7 +123,7 @@ their combination is new.
 
 - Not a production dataset. The training spec that uses it should run
   cheap many-epoch experiments to settle attribution questions, then
-  inform the design of a 1024²-targeted v0.9 production arm.
+  inform the design of a 1024²-targeted v0.9 production run.
 - Not a downsampled rendering of 1024² scenes. The 128² scenes are
   generated natively at 128² with the same generative process, not by
   rasterizing 1024² outputs at lower resolution. Downsampling 2×2
@@ -181,7 +183,7 @@ scene scale, plus one parameter (count range) reduced to keep the
 per-pixel target density in a regime where targets do not saturate
 the 128² scene.
 
-#### 3.2.1 Chip grid: 4 × 4 (chip_size = 32 px)
+#### 3.2.1 Sampler grid: 4 × 4 (chip_size = 32 px)
 
 **Choice:** `chip_size = 32`, giving `n_chips_per_side = 128/32 = 4`
 and `T_chips = 16`.
@@ -245,11 +247,11 @@ recorded in `dataset_metadata.json` for reproducibility.
 (unchanged from v2).
 
 **Derivation:** v2 uses [1, 10] at 1024². On the 8×8 grid with
-typical k ≈ 17 non-empty chips and mean per-chip count ≈ 4, v2 gives
+typical k ≈ 17 non-empty grid cells and mean per-cell count ≈ 4, v2 gives
 ~68 targets per present scene. Per-pixel density: 68 targets in
 1,048,576 pixels = 6.5e-5 targets/pixel. At 128² preserving v2's
-[1, 10] per cell with k ≈ 3–4 non-empty chips of 16 (§3.2.4) and a
-mean per-chip count of ≈ 5 (due to gradient): ~17 targets per
+[1, 10] per cell with k ≈ 3–4 non-empty grid cells of 16 (§3.2.4) and a
+mean per-cell count of ≈ 5 (due to gradient): ~17 targets per
 present scene; per-pixel density 17 / 16384 = 1.0e-3 — **16× higher
 density per pixel than v2**. That would change the *difficulty
 character* of the problem (targets crowd the scene; many would
@@ -257,8 +259,8 @@ overlap or touch background-cluster cores) rather than just rescale.
 
 Reducing to [1, 3] gives mean per-chip count ≈ 2 (with gradient
 preserved by the linear-by-field-value mapping in
-`_sample_grf_cluster_targets` Stage D — see §3.2.5), so typical k=3
-non-empty chips × 2 targets ≈ 6 targets per present scene. Per-pixel
+`_sample_grf_cluster_targets` Step D — see §3.2.5), so typical k=3
+non-empty grid cells × 2 targets ≈ 6 targets per present scene. Per-pixel
 density 6 / 16384 = 3.7e-4 — within ~6× of v2 and consistent with
 "sparse with contiguous clusters" rather than "densely packed."
 
@@ -275,11 +277,11 @@ range bounds. (§6.4 verifies this with a test.)
 With Beta(2,5) on `[1/10, 2/3]` and T_chips = 16:
 
 - Beta(2,5) mode at u_mode = 1/5 → p = 1/10 + 0.2 · 0.567 = 0.213,
-  k = round(3.4) = 3 non-empty chips.
+  k = round(3.4) = 3 non-empty grid cells.
 - Beta(2,5) mean at u_mean = 2/7 ≈ 0.286 → p = 0.262,
-  k = round(4.19) = 4 non-empty chips.
-- Lower edge p = 1/10 → k = round(1.6) = 2 non-empty chips.
-- Upper edge p = 2/3 → k = round(10.67) = 11 non-empty chips.
+  k = round(4.19) = 4 non-empty grid cells.
+- Lower edge p = 1/10 → k = round(1.6) = 2 non-empty grid cells.
+- Upper edge p = 2/3 → k = round(10.67) = 11 non-empty grid cells.
 
 Per-chip count distribution (gradient by field-value rank, range 1-3,
 noise σ=1): mean ≈ 2, mode 2 with shoulders at 1 and 3.
@@ -305,7 +307,7 @@ scale.
 
 #### 3.2.5 Per-chip placement within a 32×32 chip
 
-`_sample_grf_cluster_targets` Stage D uniformly samples target start
+`_sample_grf_cluster_targets` Step D uniformly samples target start
 positions in the rectangle `[cx_lo, cx_hi) × [cy_lo, cy_hi)` where
 `cx_hi = chip_col · cs + cs - square_edge`. For cs=32 and
 square_edge=2 this gives a 30×30 placement window per chip. Multiple
@@ -397,7 +399,7 @@ of this dataset:
 - `chip_size = 32` divides `image_size = 128` cleanly: the divisibility
   assertion at `__init__` line ~144 passes.
 - `grf_count_range = (1, 3)`: the clip bounds in
-  `_sample_grf_cluster_targets` Stage D are read from `self.grf_count_range`
+  `_sample_grf_cluster_targets` Step D are read from `self.grf_count_range`
   with no implicit assumption that the upper bound is 10.
 - `grf_corr_length = [0.75, 0.75]`: the kernel `K = np.exp(-0.5 ·
   ((di/ly)² + (dj/lx)²))` in `_build_grf_cholesky` handles fractional
@@ -418,7 +420,7 @@ it via the existing two-fixture regression test.
 # grid.
 #
 # Purpose: controlled-isolation diagnostic instrument paired with a
-# four-arm training spec (1 hybrid + 3 pure-Mamba) to attribute the
+# four-condition training spec (1 hybrid + 3 pure-Mamba) to attribute the
 # v0.6→v0.8 performance collapse to scene complexity, architecture,
 # or scale. Holds resolution, object geometry, motion regime, and
 # background density at v0.6-success values; changes only the target
@@ -456,10 +458,10 @@ fps: 10
 # Multi-target sampler — grf_cluster per spec §3.2.
 target_sampler: grf_cluster
 
-# 4×4 chip grid at 128² (32-pixel cells).
+# 4×4 sampler grid at 128² (32-pixel cells).
 chip_size: 32
 
-# Per-scene non-empty-chip fraction p ~ Beta(α, β) scaled to [p_lo, p_hi].
+# Per-scene non-empty grid-cell fraction p ~ Beta(α, β) scaled to [p_lo, p_hi].
 grf_fraction_range: [0.10, 0.6667]
 grf_fraction_beta: [2.0, 5.0]
 
@@ -472,7 +474,7 @@ grf_corr_length: [0.75, 0.75]
 # plus Gaussian noise σ_count, clipped and rounded. Range reduced from
 # v2's [1, 10] to keep per-pixel target density commensurate with v2 at
 # 1024² (see spec §3.2.3). Core-to-edge gradient is preserved automatically
-# by the linear mapping in _sample_grf_cluster_targets Stage D.
+# by the linear mapping in _sample_grf_cluster_targets Step D.
 grf_count_range: [1, 3]
 grf_count_noise_sigma: 1.0
 
@@ -537,13 +539,13 @@ the test is the durable verification.
      background swarm flow.
    - Empty regions: typical scenes have ~12 of the 16 chips empty
      (per §3.2.4, typical non-empty k≈3-4 of 16). The visual signature
-     of correct GRF behavior is that the ~3-4 non-empty chips tend to
+     of correct GRF behavior is that the ~3-4 non-empty grid cells tend to
      be **spatially adjacent** (forming a contiguous cluster region)
-     rather than scattered across all four corners. If non-empty chips
+     rather than scattered across all four corners. If non-empty grid cells
      are consistently scattered (no contiguous cluster preference),
      the GRF is not doing its job and `grf_corr_length` is likely too
      small or `grf_jitter` is interfering with the field structure.
-   - Conversely, if non-empty chips fill nearly all 16 cells in
+   - Conversely, if non-empty grid cells fill nearly all 16 cells in
      typical scenes, the Beta(2,5) fraction draw is mis-tuned or
      `grf_fraction_range` is wrong; investigate.
    - If clusters look too soft (uniform-ish) or too tight (always
@@ -644,7 +646,7 @@ Sample 300 scenes from the YAML. Assert:
 ### 6.2 Test: `test_swarm_grf_128_fraction_distribution_shape`
 
 Sample 300 scenes. Extract the per-scene `p = k/16` (number of
-non-empty chips over 16). Assert the empirical distribution of `p`
+non-empty grid cells over 16). Assert the empirical distribution of `p`
 is consistent with `Beta(2, 5)` scaled to `[0.10, 0.6667]`
 (Kolmogorov-Smirnov D < 0.10, or equivalent — adapt v2 §6.2 test
 exactly).
@@ -654,7 +656,7 @@ exactly).
 Sample 300 present scenes. For each, extract the binary 4×4
 chip-occupancy map (which chips are non-empty). Compute the
 contiguity statistic (e.g., number of connected components of
-non-empty chips under 4-neighbor adjacency; or mean inter-non-empty
+non-empty grid cells under 4-neighbor adjacency; or mean inter-non-empty
 distance vs random expectation).
 
 **Threshold accommodation:** at 4×4 with typical k=3–4, the GRF
@@ -670,7 +672,7 @@ Sample 300 present scenes. For each, extract the per-chip GRF field
 value and the per-chip realized target count. Assert:
 
 - Spearman rank correlation between field value and target count
-  (across non-empty chips, pooled across scenes) is positive and
+  (across non-empty grid cells, pooled across scenes) is positive and
   significant (ρ > 0.3, p < 0.001).
 - This is the v2 §6.4 test exactly, retargeted at the new dataset.
 
@@ -711,8 +713,8 @@ tests). This spec's §4.1 zero-code-change property implies the v2
 grf_cluster path is untouched, so re-asserting it here would be
 duplicate coverage. If `data_generator.py` is edited concurrently
 with this spec landing in a way that touches the grf_cluster path,
-that change is responsible for re-running the v2 test suite as part
-of its merge gate.
+that change is responsible for re-running the v2
+test suite as part of its merge gate.
 
 ---
 
@@ -822,13 +824,13 @@ After §7.3 consolidation, run:
 ## 8. Things deliberately out of scope
 
 - **Architecture or training choices.** This spec is dataset-only.
-  The paired training spec will decide arms, hyperparameters,
+  The paired training spec will decide experimental conditions, hyperparameters,
   supervision-grid resolution, and metric accumulator extensions.
 - **Resolutions other than 128².** The argument for 128² is its
   status as the v0.6-success scale. A 256² version of this dataset
   would be a separate spec with separate rescaling derivations.
 - **Object geometries other than 2×2 square.** Switching to diamonds
-  or larger squares would move two variables from the v0.6 anchor
+  or larger squares would move two variables from the v0.6 reference configuration
   and defeat the purpose of the diagnostic.
 - **Velocity regimes other than slow (1/8 of v0).** Slow is the
   v0.6-success regime; varying velocity at 128² would be a different

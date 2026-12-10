@@ -8,8 +8,8 @@ Covered:
   128² input when loaded with the same weights (§3.3 validation).
 * ``Stage1V08Arm4PureMambaLowRes`` at gradient_checkpoint=False
   produces ``(B, 1, 32, 32, 32)`` at 128² input (resolution-invariant
-  head, bit-shape equivalent to v0.7 Arm 4 at 128²).
-* ``build_segmenter_v0_8`` factory dispatch + invalid-arm rejection.
+  head, bit-shape equivalent to v0.7 Variant 4 (the record's "arm") at 128²).
+* ``build_segmenter_v0_8`` factory dispatch + invalid-variant rejection.
 * Gaussian kernel: peak-1 (NOT mass-preserving) per §3.2; sum ≈ 15.7
   for σ=1.0; overlap-clip behavior preserves [0, 1] range.
 * ``MoverDataset`` with ``soft_target=False`` is bit-identical to
@@ -54,7 +54,7 @@ from localizer.common.data import (
 
 CUDA_REQUIRED = pytest.mark.skipif(
     not torch.cuda.is_available(),
-    reason="v0.8 arms use Mamba which requires CUDA",
+    reason="v0.8 variants use Mamba which requires CUDA",
 )
 
 
@@ -225,8 +225,8 @@ def test_mover_dataset_soft_target_with_full_resolution_rejected():
 
 @CUDA_REQUIRED
 def test_v08_arm2_grad_ckpt_off_matches_v07_at_128():
-    """v0.8 Arm 2 at gradient_checkpoint=False, 128² input, must be
-    bit-identical to v0.7 Arm 2 at stem_stride=1 when loaded with
+    """v0.8 Variant 2 at gradient_checkpoint=False, 128² input, must be
+    bit-identical to v0.7 Variant 2 at stem_stride=1 when loaded with
     the same weights."""
     torch.manual_seed(0)
     v07 = Stage1V07Arm2CnnMambaLowRes(nfeats=32, stem_stride=1).cuda()
@@ -248,7 +248,7 @@ def test_v08_arm2_grad_ckpt_off_matches_v07_at_128():
 
 @CUDA_REQUIRED
 def test_v08_arm2_grad_ckpt_on_shape_128():
-    """v0.8 Arm 2 with grad_ckpt=True at 128² still produces
+    """v0.8 Variant 2 with grad_ckpt=True at 128² still produces
     ``(B, 1, 32, 32, 32)`` and trains cleanly."""
     model = Stage1V08Arm2CnnMambaLowRes(
         nfeats=32, gradient_checkpoint=True,
@@ -269,8 +269,8 @@ def test_v08_arm2_grad_ckpt_on_shape_128():
 
 @CUDA_REQUIRED
 def test_v08_arm4_head_resolution_invariant_128_bit_identity():
-    """v0.8 Arm 4 at 128² input, gradient_checkpoint=False, produces
-    bit-identical output to v0.7 Arm 4 when loaded with the same weights
+    """v0.8 Variant 4 at 128² input, gradient_checkpoint=False, produces
+    bit-identical output to v0.7 Variant 4 when loaded with the same weights
     (the head's hardcoded (32, 32, 32) target shape coincides with the
     resolution-invariant value at 128²)."""
     torch.manual_seed(0)
@@ -293,7 +293,7 @@ def test_v08_arm4_head_resolution_invariant_128_bit_identity():
 
 @CUDA_REQUIRED
 def test_v08_arm4_grad_ckpt_on_shape_128():
-    """v0.8 Arm 4 with grad_ckpt=True at 128² still produces
+    """v0.8 Variant 4 with grad_ckpt=True at 128² still produces
     ``(B, 1, 32, 32, 32)`` and trains cleanly."""
     model = Stage1V08Arm4PureMambaLowRes(
         fusion="concat_proj", dt_init_std=0.001,
@@ -454,28 +454,28 @@ def test_v08_relative_plateau_does_not_crash_at_ep18():
 
 
 def test_v08_relative_plateau_safe_at_ep30_sparks_first_fire():
-    """The 128 GB-node arms use ``early_stop_min_epoch=30`` (H1, H2, M2 configs).
+    """The 128 GB-node runs use ``early_stop_min_epoch=30`` (H1, H2, M2 configs).
     At ep 30 the plateau check fires for the first time with
     len(dice_product)=30 — well past the len>=19 guard. The loop
     iterates i in [20, 29]; smallest ``i-5=15`` passes _median5's
-    idx>=4 requirement. This is the user's verification ask after the
-    M1 attempt-2 crash: confirm the guard isn't a patch against
+    idx>=4 requirement. The project owner asked for this check after the M1 attempt-2
+    crash, to confirm the guard isn't a patch against
     early_stop_min_epoch=15 specifically but a structural guard on
     the algorithm's parameters (10 sustained + 5 lookback + 4 median
     minimum-idx).
 
-    With a flat dice_product trajectory the plateau should fire at
-    ep 30 (10 consecutive median-stable epochs over the last window).
+    With a dice_product series that climbs and then stays flat, the plateau
+    should fire at ep 30 (10 consecutive median-stable epochs over the last
+    window).
     """
     cfg = _cfg_with_es(min_epoch=30, plateau_rel=0.005)
-    # Climb then 20 flat — same shape as the ep-25 climb-then-flat test
-    # but scaled to len=35 so the last-10 window at ep 30 is fully flat.
-    # Actually for first-fire at ep 30: len=30. Need flat through last 10
-    # iterations: i in [20, 29] all see med_now and med_prev both flat.
-    # Easiest: dprod = climb 1..10, then flat 0.1 for the rest. Climb
-    # is far enough back that med_prev at i=20 (idx 15) is in the flat.
+    # Climb for 5 epochs (0.01 to 0.05), then 25 flat at 0.10: len=30, the
+    # length at the first check, ep 30. The loop runs i in [20, 29]; the
+    # earliest median it reads, med_prev at i=20, covers indices 11 to 15,
+    # all inside the flat tail (which starts at index 5), so each of the 10
+    # iterations compares two flat medians.
     dprod = [0.01 * (i + 1) for i in range(5)] + [0.10] * 25
-    # No crash + plateau fires at ep 30 with 25 flat tail.
+    # No crash, and the plateau fires at ep 30 with a 25-epoch flat tail.
     assert _check_v08_relative_plateau(cfg, dprod, epoch=30) is True
 
 

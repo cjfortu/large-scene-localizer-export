@@ -1,0 +1,82 @@
+{
+ "regenerated": "scenes 0-7 regenerated on the x86-64 workstation that generated the set, new Tier 0 venv of the package, CPU",
+ "original": "layered_v2_512x512x64 as generated (x86-64)",
+ "tolerance": "float members rtol 1e-12, atol 0, NaN equal; others exact",
+ "n_records": 8,
+ "all_within_rtol_1e-12": true,
+ "all_bitwise_equal": true,
+ "records": [
+  {
+   "file": "vid0_1.npz",
+   "members": 68,
+   "same_members": true,
+   "bitwise_equal_members": 68,
+   "within_1e-12": true,
+   "max_rel_diff": 0.0,
+   "differing": []
+  },
+  {
+   "file": "vid1_1.npz",
+   "members": 68,
+   "same_members": true,
+   "bitwise_equal_members": 68,
+   "within_1e-12": true,
+   "max_rel_diff": 0.0,
+   "differing": []
+  },
+  {
+   "file": "vid2_1.npz",
+   "members": 68,
+   "same_members": true,
+   "bitwise_equal_members": 68,
+   "within_1e-12": true,
+   "max_rel_diff": 0.0,
+   "differing": []
+  },
+  {
+   "file": "vid3_0.npz",
+   "members": 68,
+   "same_members": true,
+   "bitwise_equal_members": 68,
+   "within_1e-12": true,
+   "max_rel_diff": 0.0,
+   "differing": []
+  },
+  {
+   "file": "vid4_1.npz",
+   "members": 68,
+   "same_members": true,
+   "bitwise_equal_members": 68,
+   "within_1e-12": true,
+   "max_rel_diff": 0.0,
+   "differing": []
+  },
+  {
+   "file": "vid5_1.npz",
+   "members": 68,
+   "same_members": true,
+   "bitwise_equal_members": 68,
+   "within_1e-12": true,
+   "max_rel_diff": 0.0,
+   "differing": []
+  },
+  {
+   "file": "vid6_1.npz",
+   "members": 68,
+   "same_members": true,
+   "bitwise_equal_members": 68,
+   "within_1e-12": true,
+   "max_rel_diff": 0.0,
+   "differing": []
+  },
+  {
+   "file": "vid7_0.npz",
+   "members": 68,
+   "same_members": true,
+   "bitwise_equal_members": 68,
+   "within_1e-12": true,
+   "max_rel_diff": 0.0,
+   "differing": []
+  }
+ ]
+}

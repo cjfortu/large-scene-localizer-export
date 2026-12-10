@@ -1,0 +1,706 @@
+"""Registered-residual region proposal: a non-learned baseline for the Stage 1 region-proposal model.
+
+The method registers the single background motion of a scene, builds a still
+background image in background coordinates, and marks as residual every lit
+voxel whose background pixel is dark. Background-subtracted voxels are then pooled into the
+proposal model's 64 px cells and the pipeline's 128 px chips, so the baseline can be
+scored beside Stage 1 model A by the same per-cell and system evaluations.
+
+It exists to measure what a register-and-subtract baseline reaches on the
+multi-target swarm data, where the background is one binary pattern under an
+integer translation per frame. Without it there is no non-learned baseline
+for the proposal model's numbers.
+
+Steps, for a binary scene volume of axis order ``(T, H, W)``:
+
+1. Per consecutive frame pair, the integer displacement ``(dy, dx)`` with
+   ``|dy|, |dx| <= max_shift_px`` that minimises the fraction of unequal pixels
+   over the two frames' overlap. Ties and near-ties are flagged, not hidden.
+2. Cumulative shifts, the running sum of the pair shifts, place every frame on
+   a canvas in background coordinates without interpolation.
+3. The background estimate at a canvas pixel is the minimum (logical AND) of
+   the frames that saw it. Frames are ``background OR movers``, so the AND can
+   be too lit (a mover sat on the pixel in every sighting) but never too dark.
+4. A voxel is a background-subtracted voxel if it is lit, its canvas pixel is dark in the estimate,
+   and the canvas pixel was seen in at least ``min_valid_frames`` frames.
+
+The method never receives the ground-truth mask, the scene label, or the dataset
+config. The helpers under "Evaluation helpers" take a ground-truth mask and exist
+only to score the method; the method does not call them.
+
+This module imports NumPy, SciPy and PyYAML and no torch, so the CPU test suite
+covers all of it.
+"""
+
+from __future__ import annotations
+
+import time
+from dataclasses import dataclass, fields
+from pathlib import Path
+
+import numpy as np
+import yaml
+from scipy import ndimage
+
+
+# ---------------------------------------------------------------------------
+# Configuration
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class RegisteredResidualConfig:
+    """Tunable values of the method, loaded from YAML.
+
+    Every field is required, so the YAML file is the only place a value is
+    set (``configs/gate/registered_residual.yaml`` carries the reasons).
+
+    Attributes:
+        max_shift_px: Largest per-pair background displacement searched on
+            each axis, in pixels per frame. The search covers
+            ``(2 * max_shift_px + 1) ** 2`` integer candidates.
+        min_valid_frames: A canvas pixel seen in fewer frames than this is
+            not scored and produces no residual, in frames.
+        tie_margin: A frame pair is near-tied when the second-best candidate's
+            mismatch fraction is within this margin of the best one. A
+            fraction of the overlap area in ``[0, 1)``; 0 flags exact ties
+            only.
+    """
+
+    max_shift_px: int
+    min_valid_frames: int
+    tie_margin: float
+
+    def __post_init__(self) -> None:
+        """Validate the values so a bad config fails at load, not mid-run."""
+        if not isinstance(self.max_shift_px, int) or isinstance(self.max_shift_px, bool) \
+                or self.max_shift_px < 0:
+            raise ValueError(
+                f"max_shift_px must be a non-negative int (pixels per frame); "
+                f"got {self.max_shift_px!r}")
+        if not isinstance(self.min_valid_frames, int) or isinstance(self.min_valid_frames, bool) \
+                or self.min_valid_frames < 1:
+            raise ValueError(
+                f"min_valid_frames must be an int >= 1 (frames); got {self.min_valid_frames!r}")
+        if not isinstance(self.tie_margin, (int, float)) or isinstance(self.tie_margin, bool) \
+                or not 0.0 <= float(self.tie_margin) < 1.0:
+            raise ValueError(
+                f"tie_margin must be a float in [0, 1) (fraction of overlap pixels); "
+                f"got {self.tie_margin!r}")
+
+    @classmethod
+    def from_mapping(cls, mapping: dict) -> "RegisteredResidualConfig":
+        """Build a config from a mapping with exactly the dataclass's keys.
+
+        Args:
+            mapping: Keys ``max_shift_px``, ``min_valid_frames``,
+                ``tie_margin``. A missing or unknown key raises.
+
+        Returns:
+            The validated config.
+        """
+        names = {f.name for f in fields(cls)}
+        given = set(mapping)
+        if given != names:
+            raise ValueError(
+                f"registered-residual config keys must be exactly {sorted(names)}; "
+                f"missing {sorted(names - given)}, unknown {sorted(given - names)}")
+        return cls(max_shift_px=mapping["max_shift_px"],
+                   min_valid_frames=mapping["min_valid_frames"],
+                   tie_margin=float(mapping["tie_margin"]))
+
+    @classmethod
+    def from_yaml(cls, path: str | Path) -> "RegisteredResidualConfig":
+        """Load the ``method`` block of a registered-residual YAML file.
+
+        Args:
+            path: YAML file with a top-level ``method`` mapping.
+
+        Returns:
+            The validated config.
+        """
+        doc = load_yaml(path)
+        if "method" not in doc or not isinstance(doc["method"], dict):
+            raise ValueError(f"{path}: expected a top-level 'method' mapping; got keys {sorted(doc)}")
+        return cls.from_mapping(doc["method"])
+
+
+@dataclass(frozen=True)
+class PerCellScoreConfig:
+    """Values of the per-cell score, loaded from the same YAML file.
+
+    Attributes:
+        cell_px: Side of a square scoring cell, in pixels. 64 makes the 8 x 8
+            grid of the proposal model's per-cell rescore on a 512 x 512 scene.
+        k_sweep: Thresholds for predicting a cell positive, in full-resolution
+            background-subtracted voxels summed over all frames of the cell.
+    """
+
+    cell_px: int
+    k_sweep: tuple[int, ...]
+
+    def __post_init__(self) -> None:
+        """Validate so that a bad threshold or cell size fails at load."""
+        if not isinstance(self.cell_px, int) or self.cell_px < 1:
+            raise ValueError(f"cell_px must be an int >= 1 (pixels); got {self.cell_px!r}")
+        if not self.k_sweep or any(not isinstance(k, int) or k < 1 for k in self.k_sweep):
+            raise ValueError(f"k_sweep must be a non-empty list of ints >= 1; got {self.k_sweep!r}")
+
+    @classmethod
+    def from_yaml(cls, path: str | Path) -> "PerCellScoreConfig":
+        """Load the ``percell_score`` block of a registered-residual YAML file.
+
+        Args:
+            path: YAML file with a top-level ``percell_score`` mapping holding
+                exactly ``cell_px`` and ``k_sweep``.
+
+        Returns:
+            The validated config.
+        """
+        doc = load_yaml(path)
+        block = doc.get("percell_score")
+        if not isinstance(block, dict) or set(block) != {"cell_px", "k_sweep"}:
+            raise ValueError(
+                f"{path}: expected a 'percell_score' mapping with keys cell_px and k_sweep; "
+                f"got {block!r}")
+        return cls(cell_px=block["cell_px"], k_sweep=tuple(block["k_sweep"]))
+
+
+def load_yaml(path: str | Path) -> dict:
+    """Read a YAML file whose top level is a mapping.
+
+    Args:
+        path: File to read.
+
+    Returns:
+        The parsed mapping.
+    """
+    with open(path) as f:
+        doc = yaml.safe_load(f)
+    if not isinstance(doc, dict):
+        raise ValueError(f"{path}: top level must be a mapping; got {type(doc).__name__}")
+    return doc
+
+
+# ---------------------------------------------------------------------------
+# Input validation
+# ---------------------------------------------------------------------------
+
+def as_binary_scene(volume: np.ndarray) -> np.ndarray:
+    """Check that a scene is a binary 3D volume and return it as bool.
+
+    The method's background estimate is a logical AND, which is exact only on
+    binary frames; a grey-level input would be silently thresholded without
+    this check.
+
+    Args:
+        volume: Scene, axis order ``(T, H, W)``, ``T >= 2``. Accepted forms are
+            ``bool``, any numeric dtype holding only ``{0, 1}`` (the dataset
+            loader's ``/255`` float form), or only ``{0, 255}`` (the uint8 form
+            on disk).
+
+    Returns:
+        Bool array ``(T, H, W)``, True where the pixel is lit.
+    """
+    arr = np.asarray(volume)
+    if arr.ndim != 3:
+        raise ValueError(f"scene must be 3D (T, H, W); got shape {arr.shape}")
+    if arr.shape[0] < 2:
+        raise ValueError(f"scene needs at least 2 frames to register; got shape {arr.shape}")
+    if arr.shape[1] < 1 or arr.shape[2] < 1:
+        raise ValueError(f"scene has an empty spatial axis; got shape {arr.shape}")
+    if arr.dtype == np.bool_:
+        return arr
+    if not (np.issubdtype(arr.dtype, np.integer) or np.issubdtype(arr.dtype, np.floating)):
+        raise ValueError(f"scene dtype must be bool or numeric; got {arr.dtype}")
+    zero = arr == 0
+    if np.all(zero | (arr == 1)) or np.all(zero | (arr == 255)):
+        return ~zero
+    found = np.unique(arr[~zero & (arr != 1) & (arr != 255)])[:8]
+    raise ValueError(
+        "scene must be binary, values in {0, 1} or in {0, 255}; "
+        f"got dtype {arr.dtype} with other values, first few {found.tolist()}")
+
+
+# ---------------------------------------------------------------------------
+# Step 1: background shift per frame pair
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class PairShifts:
+    """Per-pair background displacement estimate.
+
+    Attributes:
+        shifts: ``(T - 1, 2)`` int64, ``(dy, dx)`` per pair in pixels. For
+            pair ``t`` the background satisfies
+            ``frame[t + 1][y, x] == frame[t][y - dy, x - dx]``: content moves
+            by ``+dy`` rows and ``+dx`` columns from frame ``t`` to ``t + 1``.
+        mismatch_best: ``(T - 1,)`` float64, fraction of unequal overlap pixels
+            at the chosen shift.
+        mismatch_second: ``(T - 1,)`` float64, the same at the runner-up
+            candidate. Equal to ``mismatch_best`` when the search has a
+            single candidate.
+        tied: ``(T - 1,)`` bool, True when ``mismatch_second - mismatch_best``
+            is at most the config's ``tie_margin``. A tied pair keeps the
+            tie-broken shift; the flag is what reports it.
+    """
+
+    shifts: np.ndarray
+    mismatch_best: np.ndarray
+    mismatch_second: np.ndarray
+    tied: np.ndarray
+
+
+def candidate_shifts(max_shift_px: int) -> np.ndarray:
+    """All integer displacements of the search, in tie-break order.
+
+    Order: smallest L1 norm first, then smallest ``|dy|``, then ``dy``, then
+    ``dx``. ``estimate_pair_shifts`` takes the first minimum in this order, so
+    an exact tie resolves to the smallest displacement, deterministically.
+
+    Args:
+        max_shift_px: Search bound per axis, in pixels.
+
+    Returns:
+        ``(N, 2)`` int64 of ``(dy, dx)``, ``N = (2 * max_shift_px + 1) ** 2``.
+    """
+    r = range(-max_shift_px, max_shift_px + 1)
+    cands = sorted(((dy, dx) for dy in r for dx in r),
+                   key=lambda d: (abs(d[0]) + abs(d[1]), abs(d[0]), d[0], d[1]))
+    return np.asarray(cands, dtype=np.int64).reshape(-1, 2)
+
+
+def _overlap_slices(d: int, n: int) -> tuple[slice, slice]:
+    """Slices of the later and earlier frame that align under displacement ``d``.
+
+    With content moving by ``+d`` along an axis of length ``n``, later index
+    ``i`` matches earlier index ``i - d``; the overlap is
+    ``i in [max(d, 0), n + min(d, 0))``.
+
+    Returns:
+        ``(later_slice, earlier_slice)``, both of length ``n - |d|``.
+    """
+    return slice(max(d, 0), n + min(d, 0)), slice(max(-d, 0), n + min(-d, 0))
+
+
+def estimate_pair_shifts(frames: np.ndarray, max_shift_px: int, tie_margin: float) -> PairShifts:
+    """Estimate the background displacement between every consecutive frame pair.
+
+    For each candidate displacement the mismatch fraction (unequal pixels over
+    the overlap area) is computed for all ``T - 1`` pairs at once; the pair's
+    shift is the candidate with the lowest mismatch. Movers are a small
+    fraction of pixels, so the background dominates the score.
+
+    Args:
+        frames: Bool scene ``(T, H, W)`` from ``as_binary_scene``.
+        max_shift_px: Search bound per axis, in pixels per frame. Must be
+            smaller than both spatial sizes so every overlap is non-empty.
+        tie_margin: Near-tie margin, as a fraction of overlap pixels.
+
+    Returns:
+        The per-pair estimate, see ``PairShifts``.
+    """
+    t, h, w = frames.shape
+    if max_shift_px >= min(h, w):
+        raise ValueError(
+            f"max_shift_px={max_shift_px} must be smaller than the scene's spatial size {h}x{w}")
+    cands = candidate_shifts(max_shift_px)
+    later_all, earlier_all = frames[1:], frames[:-1]          # (T-1, H, W) views
+    mismatch = np.empty((cands.shape[0], t - 1), dtype=np.float64)
+    for j, (dy, dx) in enumerate(cands):
+        ly, ey = _overlap_slices(int(dy), h)
+        lx, ex = _overlap_slices(int(dx), w)
+        # XOR counts the pixels where the shifted earlier frame and the later
+        # frame disagree; dividing by the overlap area makes candidates with
+        # different overlaps comparable.
+        diff = np.logical_xor(later_all[:, ly, lx], earlier_all[:, ey, ex])
+        area = (h - abs(int(dy))) * (w - abs(int(dx)))
+        mismatch[j] = np.count_nonzero(diff, axis=(1, 2)) / area
+    best_j = np.argmin(mismatch, axis=0)                      # first minimum = tie-break order
+    pair = np.arange(t - 1)
+    best = mismatch[best_j, pair]
+    if cands.shape[0] > 1:
+        masked = mismatch.copy()
+        masked[best_j, pair] = np.inf
+        second = masked.min(axis=0)
+    else:
+        second = best.copy()
+    tied = (second - best) <= tie_margin if cands.shape[0] > 1 else np.zeros(t - 1, dtype=bool)
+    return PairShifts(shifts=cands[best_j].copy(), mismatch_best=best,
+                      mismatch_second=second, tied=np.asarray(tied, dtype=bool))
+
+
+def cumulative_shifts(pair_shifts: np.ndarray) -> np.ndarray:
+    """Running sum of per-pair shifts, with frame 0 at the origin.
+
+    Args:
+        pair_shifts: ``(T - 1, 2)`` int64 ``(dy, dx)`` per pair, pixels.
+
+    Returns:
+        ``(T, 2)`` int64. Row ``t`` is the displacement of frame ``t``'s
+        background from frame 0's: background point ``(u, v)`` of frame 0
+        appears at ``(u + C[t, 0], v + C[t, 1])`` in frame ``t``.
+    """
+    ps = np.asarray(pair_shifts, dtype=np.int64).reshape(-1, 2)
+    return np.concatenate([np.zeros((1, 2), dtype=np.int64), np.cumsum(ps, axis=0)], axis=0)
+
+
+# ---------------------------------------------------------------------------
+# Steps 2 to 4: canvas, background estimate, residual
+# ---------------------------------------------------------------------------
+
+def canvas_origins(cum: np.ndarray, h: int, w: int) -> tuple[np.ndarray, tuple[int, int]]:
+    """Where each frame sits on the background canvas.
+
+    Scene pixel ``(t, y, x)`` shows background point ``(y - C[t, 0], x - C[t, 1])``
+    in frame-0 coordinates. Shifting by ``max_t C`` makes every canvas index
+    non-negative, so frame ``t``'s top-left corner lands at
+    ``origin[t] = max_t C - C[t]``.
+
+    Args:
+        cum: ``(T, 2)`` cumulative shifts from ``cumulative_shifts``, pixels.
+        h, w: Scene height and width, pixels.
+
+    Returns:
+        ``(origins, (Hc, Wc))``: ``(T, 2)`` int64 canvas row and column of each
+        frame's top-left pixel, and the canvas size in pixels.
+    """
+    cmax = cum.max(axis=0)
+    cmin = cum.min(axis=0)
+    origins = cmax[None, :] - cum
+    return origins, (int(h + cmax[0] - cmin[0]), int(w + cmax[1] - cmin[1]))
+
+
+def _canvas_index(origins: np.ndarray, h: int, w: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Broadcast index arrays mapping scene voxels to canvas pixels.
+
+    Returns:
+        ``(t_idx, row_idx, col_idx)`` with shapes ``(T, 1, 1)``, ``(T, H, 1)``,
+        ``(T, 1, W)``; together they index a ``(T, Hc, Wc)`` stack or, without
+        ``t_idx``, an ``(Hc, Wc)`` canvas, at every scene voxel.
+    """
+    t = origins.shape[0]
+    t_idx = np.arange(t)[:, None, None]
+    rows = origins[:, 0][:, None, None] + np.arange(h)[None, :, None]
+    cols = origins[:, 1][:, None, None] + np.arange(w)[None, None, :]
+    return t_idx, rows, cols
+
+
+@dataclass(frozen=True)
+class RegisteredResidualResult:
+    """Everything the method produces for one scene.
+
+    Attributes:
+        residual: ``(T, H, W)`` bool, aligned with the input and with the
+            ground-truth mask: lit voxels over a dark, scored background pixel.
+        scored: ``(T, H, W)`` bool, True where the voxel's canvas pixel was
+            seen in at least ``min_valid_frames`` frames.
+        pair: Per-pair shift estimate.
+        cumulative: ``(T, 2)`` int64 cumulative shifts, pixels.
+        background_lit: ``(Hc, Wc)`` bool background estimate on the canvas.
+        n_observed: ``(Hc, Wc)`` int64 frames that saw each canvas pixel.
+        origins: ``(T, 2)`` int64 canvas position of each frame's top-left.
+    """
+
+    residual: np.ndarray
+    scored: np.ndarray
+    pair: PairShifts
+    cumulative: np.ndarray
+    background_lit: np.ndarray
+    n_observed: np.ndarray
+    origins: np.ndarray
+
+
+def background_estimate(frames: np.ndarray, origins: np.ndarray,
+                        canvas_hw: tuple[int, int]) -> tuple[np.ndarray, np.ndarray]:
+    """Minimum of the registered frames at every canvas pixel.
+
+    Each frame is written into its own layer of a ``(T, Hc, Wc)`` stack at its
+    canvas origin. Layers start lit, which is neutral for the AND, so a canvas
+    pixel's value is the AND over exactly the frames that saw it.
+
+    Args:
+        frames: Bool scene ``(T, H, W)``.
+        origins: ``(T, 2)`` canvas origins from ``canvas_origins``.
+        canvas_hw: Canvas size ``(Hc, Wc)`` in pixels.
+
+    Returns:
+        ``(background_lit, n_observed)``: ``(Hc, Wc)`` bool, lit where every
+        sighting was lit (also True where nothing saw the pixel), and
+        ``(Hc, Wc)`` int64 count of sightings.
+    """
+    t, h, w = frames.shape
+    hc, wc = canvas_hw
+    t_idx, rows, cols = _canvas_index(origins, h, w)
+    stack = np.ones((t, hc, wc), dtype=bool)
+    stack[t_idx, rows, cols] = frames
+    seen = np.zeros((t, hc, wc), dtype=bool)
+    seen[t_idx, rows, cols] = True
+    return stack.all(axis=0), seen.sum(axis=0, dtype=np.int64)
+
+
+def registered_residual(volume: np.ndarray, config: RegisteredResidualConfig) -> RegisteredResidualResult:
+    """Run the method on one scene.
+
+    Args:
+        volume: Binary scene, axis order ``(T, H, W)``; see ``as_binary_scene``.
+        config: Method config.
+
+    Returns:
+        The residual volume and the intermediate estimates, see
+        ``RegisteredResidualResult``.
+    """
+    frames = as_binary_scene(volume)
+    t, h, w = frames.shape
+    pair = estimate_pair_shifts(frames, config.max_shift_px, config.tie_margin)
+    cum = cumulative_shifts(pair.shifts)
+    origins, canvas_hw = canvas_origins(cum, h, w)
+    bg_lit, n_obs = background_estimate(frames, origins, canvas_hw)
+    # Gather the background estimate and the sighting count back to scene
+    # coordinates: voxel (t, y, x) reads canvas pixel origin[t] + (y, x).
+    _, rows, cols = _canvas_index(origins, h, w)
+    scored = n_obs[rows, cols] >= config.min_valid_frames      # (T, H, W)
+    residual = frames & ~bg_lit[rows, cols] & scored
+    return RegisteredResidualResult(residual=residual, scored=scored, pair=pair,
+                                    cumulative=cum, background_lit=bg_lit,
+                                    n_observed=n_obs, origins=origins)
+
+
+# ---------------------------------------------------------------------------
+# Pooling into cells and chips
+# ---------------------------------------------------------------------------
+
+def cell_counts(voxels: np.ndarray, cell_px: int) -> np.ndarray:
+    """Count True voxels per square spatial cell, summed over all frames.
+
+    Args:
+        voxels: Bool ``(T, H, W)``, for example the residual.
+        cell_px: Cell side in pixels; must divide ``H`` and ``W``.
+
+    Returns:
+        ``(H // cell_px, W // cell_px)`` int64 counts, in full-resolution
+        voxels.
+    """
+    arr = np.asarray(voxels)
+    if arr.ndim != 3:
+        raise ValueError(f"voxels must be 3D (T, H, W); got shape {arr.shape}")
+    t, h, w = arr.shape
+    if cell_px < 1 or h % cell_px or w % cell_px:
+        raise ValueError(f"cell_px={cell_px} must divide the spatial size {h}x{w}")
+    blocks = arr.reshape(t, h // cell_px, cell_px, w // cell_px, cell_px)
+    return np.count_nonzero(blocks, axis=(0, 2, 4)).astype(np.int64)
+
+
+def chip_flags(residual: np.ndarray, chip_px: int) -> np.ndarray:
+    """Chip proposals: a chip is proposed if it holds any background-subtracted voxel in any frame.
+
+    This is the rule ``gate_chip_flags`` applies to the proposal model's binarised
+    logits, so the two region-proposal methods feed the classifier on the same terms.
+
+    Args:
+        residual: Bool ``(T, H, W)``.
+        chip_px: Chip side in pixels; must divide ``H`` and ``W``.
+
+    Returns:
+        ``(H // chip_px, W // chip_px)`` bool.
+    """
+    return cell_counts(residual, chip_px) >= 1
+
+
+# ---------------------------------------------------------------------------
+# Evaluation helpers (take the ground-truth mask; the method never calls them)
+# ---------------------------------------------------------------------------
+
+def residual_vs_truth(result: RegisteredResidualResult, truth: np.ndarray) -> dict:
+    """Voxel counts that compare the residual with the ground-truth mask of one scene.
+
+    Args:
+        result: Output of ``registered_residual``.
+        truth: Ground-truth mask ``(T, H, W)``, any dtype; nonzero is a target voxel.
+
+    Returns:
+        Dict of int counts: ``voxels`` (scene voxels), ``residual``,
+        ``residual_in_truth``, ``truth``, ``unscored`` (scene voxels whose
+        canvas pixel is under-observed), ``truth_unscored``.
+    """
+    tr = np.asarray(truth) != 0
+    if tr.shape != result.residual.shape:
+        raise ValueError(f"truth shape {tr.shape} != residual shape {result.residual.shape}")
+    unscored = ~result.scored
+    return {
+        "voxels": int(tr.size),
+        "residual": int(np.count_nonzero(result.residual)),
+        "residual_in_truth": int(np.count_nonzero(result.residual & tr)),
+        "truth": int(np.count_nonzero(tr)),
+        "unscored": int(np.count_nonzero(unscored)),
+        "truth_unscored": int(np.count_nonzero(unscored & tr)),
+    }
+
+
+# 6-connectivity in (T, H, W): the group definition of
+# localizer.pipeline.per_target_recall, so group counts agree with the system
+# evaluation's.
+_GROUP_STRUCTURE = ndimage.generate_binary_structure(3, 1)
+
+
+def score_scene(volume: np.ndarray, truth: np.ndarray, label: int,
+                config: RegisteredResidualConfig, cell_px: int,
+                k_sweep: tuple[int, ...], chip_px: int) -> dict:
+    """Run the method on one scene and collect every per-scene number the scorer reports.
+
+    Args:
+        volume: Binary scene ``(T, H, W)``.
+        truth: Ground-truth mask ``(T, H, W)``; nonzero is a target voxel.
+        label: 1 for a target-present scene, 0 for target-absent.
+        config: Method config.
+        cell_px: Per-cell score cell side, pixels.
+        k_sweep: Thresholds for predicting a cell positive, full-resolution voxels.
+        chip_px: Chip side for the system proposal, pixels.
+
+    Returns:
+        JSON-ready dict: ``label``, ``method_seconds`` (wall time of
+        ``registered_residual`` plus the cell and chip pooling, seconds),
+        ``counts`` (``residual_vs_truth``), ``truth_cells`` and
+        ``flagged_cells`` per k (cell grids as nested lists of 0/1),
+        ``chip_flags`` (nested 0/1), ``pair_shifts`` (``(T - 1, 2)`` list),
+        ``tied_pairs``, ``min_gap`` and ``max_best_mismatch`` (fractions),
+        ``groups`` and ``groups_with_residual`` (3D 6-connected ground-truth groups).
+    """
+    t0 = time.perf_counter()
+    res = registered_residual(volume, config)
+    counts_res = cell_counts(res.residual, cell_px)
+    chips = chip_flags(res.residual, chip_px)
+    seconds = time.perf_counter() - t0
+
+    tr = np.asarray(truth) != 0
+    truth_cells = cell_counts(tr, cell_px) >= 1
+    labeled, n_groups = ndimage.label(tr, structure=_GROUP_STRUCTURE)
+    # A group shows if any of its voxels is a background-subtracted voxel: count the distinct
+    # labels under the residual.
+    hit = np.unique(labeled[res.residual & tr])
+    groups_hit = int(np.count_nonzero(hit))
+    gaps = res.pair.mismatch_second - res.pair.mismatch_best
+    return {
+        "label": int(label),
+        "method_seconds": seconds,
+        "counts": residual_vs_truth(res, tr),
+        "truth_cells": truth_cells.astype(int).tolist(),
+        "flagged_cells": {str(k): (counts_res >= k).astype(int).tolist() for k in k_sweep},
+        "chip_flags": chips.astype(int).tolist(),
+        "pair_shifts": res.pair.shifts.tolist(),
+        "tied_pairs": int(np.count_nonzero(res.pair.tied)),
+        "min_gap": float(gaps.min()),
+        "max_best_mismatch": float(res.pair.mismatch_best.max()),
+        "groups": int(n_groups),
+        "groups_with_residual": groups_hit,
+    }
+
+
+def _pstats(vals: list[float]) -> dict:
+    """mean / p50 / p95 / max, the summary of ``scripts/gate/rescore_percell.py``.
+
+    An empty list reads as a single 0, as there.
+    """
+    a = np.asarray(vals, dtype=np.float64) if len(vals) else np.array([0.0])
+    return dict(mean=float(a.mean()), p50=float(np.percentile(a, 50)),
+                p95=float(np.percentile(a, 95)), max=float(a.max()))
+
+
+def aggregate_scenes(scenes: list[dict], k_sweep: tuple[int, ...]) -> dict:
+    """Combine per-scene records into the per-cell score and the M1 reading.
+
+    The ``per_k`` block has the fields and definitions of
+    ``scripts/gate/rescore_percell.py``: scene-level recall (present scenes with a
+    cell both ground-truth positive and predicted positive), per-cell recall over present
+    scenes, predicted-positive cells on absent scenes, and predicted-positive
+    non-target cells on present scenes.
+
+    Args:
+        scenes: Records from ``score_scene``, in val-split order.
+        k_sweep: Thresholds the records were scored at.
+
+    Returns:
+        JSON-ready dict with ``n_present``, ``n_absent``,
+        ``present_truth_cells_total``, ``per_k``, ``m1`` and ``timing``.
+    """
+    n_present = n_absent = truth_tot = 0
+    caught = {k: 0 for k in k_sweep}
+    truthpred = {k: 0 for k in k_sweep}
+    nontarget = {k: [] for k in k_sweep}
+    absent_flag = {k: [] for k in k_sweep}
+    tied_per_scene, shifts = [], []
+    absent_res_total = absent_with_res = 0
+    pres = dict(residual=0, residual_in_truth=0, truth=0)
+    voxels = unscored = truth_unscored = truth_all = 0
+    groups = groups_hit = 0
+    min_gap, max_best = np.inf, 0.0
+    n_cells = None
+    for s in scenes:
+        tc = np.asarray(s["truth_cells"], dtype=bool)
+        n_cells = tc.size
+        c = s["counts"]
+        voxels += c["voxels"]; unscored += c["unscored"]
+        truth_unscored += c["truth_unscored"]; truth_all += c["truth"]
+        tied_per_scene.append(s["tied_pairs"])
+        shifts.extend(s["pair_shifts"])
+        min_gap = min(min_gap, s["min_gap"]); max_best = max(max_best, s["max_best_mismatch"])
+        if s["label"] == 1:
+            n_present += 1
+            truth_tot += int(tc.sum())
+            for key in pres:
+                pres[key] += c[key]
+            groups += s["groups"]; groups_hit += s["groups_with_residual"]
+        else:
+            n_absent += 1
+            absent_res_total += c["residual"]
+            absent_with_res += int(c["residual"] > 0)
+        for k in k_sweep:
+            fc = np.asarray(s["flagged_cells"][str(k)], dtype=bool)
+            if s["label"] == 1:
+                ov = tc & fc
+                caught[k] += int(ov.any())
+                truthpred[k] += int(ov.sum())
+                nontarget[k].append(int((fc & ~tc).sum()))
+            else:
+                absent_flag[k].append(int(fc.sum()))
+    per_k = {}
+    for k in k_sweep:
+        per_k[str(k)] = {
+            "caught_rate": caught[k] / max(n_present, 1),
+            "per_cell_recall_strict": truthpred[k] / max(truth_tot, 1),
+            "absent_cells_flagged": _pstats(absent_flag[k]),
+            "absent_cells_flagged_rate64": _pstats([v / float(n_cells or 1) for v in absent_flag[k]]),
+            "present_nontarget_cells_flagged": _pstats(nontarget[k]),
+        }
+    sh = np.asarray(shifts, dtype=np.int64).reshape(-1, 2)
+    pair_hist = {}
+    for (dy, dx), n in zip(*np.unique(sh, axis=0, return_counts=True)):
+        pair_hist[f"{int(dy)},{int(dx)}"] = int(n)
+    m1 = {
+        "pairs_total": int(sh.shape[0]),
+        "pairs_tied": int(sum(tied_per_scene)),
+        "scenes_with_tied_pair": int(sum(1 for v in tied_per_scene if v)),
+        "tied_pairs_per_scene_max": int(max(tied_per_scene) if tied_per_scene else 0),
+        "min_gap_second_minus_best": float(min_gap) if scenes else None,
+        "max_best_mismatch": float(max_best),
+        "pair_shift_hist_dy_dx": pair_hist,
+        "dy_values": sorted({int(v) for v in sh[:, 0]}),
+        "dx_values": sorted({int(v) for v in sh[:, 1]}),
+        "absent_residual_voxels_total": int(absent_res_total),
+        "absent_scenes_with_residual": int(absent_with_res),
+        "present_residual_voxels": pres["residual"],
+        "present_residual_in_truth": pres["residual_in_truth"],
+        "present_truth_voxels": pres["truth"],
+        "voxel_precision": pres["residual_in_truth"] / pres["residual"] if pres["residual"] else None,
+        "voxel_recall": pres["residual_in_truth"] / pres["truth"] if pres["truth"] else None,
+        "groups_total": int(groups),
+        "groups_with_residual": int(groups_hit),
+        "group_show_rate": groups_hit / groups if groups else None,
+        "unscored_scene_voxel_fraction": unscored / voxels if voxels else None,
+        "unscored_truth_voxel_fraction": truth_unscored / truth_all if truth_all else None,
+    }
+    return {
+        "n_present": n_present, "n_absent": n_absent,
+        "present_truth_cells_total": truth_tot,
+        "per_k": per_k, "m1": m1,
+        "timing": {"method_seconds_per_scene": _pstats([s["method_seconds"] for s in scenes])},
+    }

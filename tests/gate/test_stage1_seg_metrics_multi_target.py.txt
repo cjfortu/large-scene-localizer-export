@@ -1,7 +1,7 @@
-"""v0.9 §7.1 multi-target hit accounting tests.
+"""v0.9 §7.1 multi-target true-positive accounting tests.
 
 Verifies the per-target centroid extraction (``_target_centroids_hw``)
-and ``DetectionEpochAccumulator`` per-target hit accounting against
+and ``DetectionEpochAccumulator`` per-target true-positive accounting against
 the v0.9 design table (§7.1 (i)-(vi) plus the connectivity-choice
 behavior).
 """
@@ -105,7 +105,7 @@ def test_centroid_edge_touching_merged():
     assert len(centroids) == 1
 
 
-# ---------- DetectionEpochAccumulator multi-target hit accounting ----------
+# ---------- DetectionEpochAccumulator multi-target true-positive accounting ----------
 
 def _proposal_at(t, h, w, score=0.9, patch_h=128, patch_w=128, vox=10):
     """Make a synthetic PatchProposal centered at (h, w) covering 128x128."""
@@ -127,7 +127,7 @@ def test_acc_single_target_backward_compat():
     acc = DetectionEpochAccumulator(ks=(1, 3, 5))
     acc.update(logits.squeeze(0), mask.squeeze(0))
     out = acc.summarize()
-    # 1 target / 1 hit per K (the proposal patch is 128x128 ≈ full image)
+    # 1 target / 1 true positive per K (the proposal patch is 128x128 ≈ full image)
     assert out["n_present"] == 1
     assert out["recall@1"] == pytest.approx(1.0)
     assert out["recall@3"] == pytest.approx(1.0)
@@ -151,7 +151,7 @@ def test_acc_two_targets_both_hit():
     acc = DetectionEpochAccumulator(ks=(1, 3, 5, 15))
     acc.update(logits.squeeze(0), mask.squeeze(0))
     out = acc.summarize()
-    # 2 targets, both hit by the 2 produced patches.
+    # 2 targets, both covered by the 2 produced patches.
     assert out["n_present"] == 1
     assert out["recall@3"] == pytest.approx(1.0)
     assert out["recall@15"] == pytest.approx(1.0)

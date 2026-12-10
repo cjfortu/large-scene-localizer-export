@@ -27,6 +27,7 @@ EXPECTED_NAMES = {
     "gate_A_stem2_bs1_ep42",
     "classifier_baseline_30k_ep64",
     "segmenter_volseg_ep19",
+    "segmenter_m3_t10_c2_ep135",
 }
 REQUIRED_KEYS = {
     "name", "file", "role", "sha256", "bytes", "epoch", "selection_criterion",
@@ -44,7 +45,16 @@ def _load(path: Path) -> dict:
 
 
 def test_expected_manifests_present() -> None:
-    """Exactly the three shipped checkpoints have manifests."""
+    """Exactly the four shipped checkpoints have manifests.
+
+    They are the Stage 1 region-proposal model (``gate_A_stem2_bs1_ep42``),
+    the classifier (``classifier_baseline_30k_ep64``), the Stage 3 weights
+    Stage 3 uses (``segmenter_m3_t10_c2_ep135``: the checkpoint saved after
+    interval 135 of its run, an interval being 225 optimizer steps, so after
+    30 375 steps), and the earlier Stage 3 weights kept beside them
+    (``segmenter_volseg_ep19``). A manifest added or lost without this set
+    changing means a checkpoint shipped or vanished unnoticed.
+    """
     assert {p.stem for p in MANIFESTS} == EXPECTED_NAMES
 
 
@@ -73,11 +83,27 @@ def test_manifest_config_exists(path: Path) -> None:
 
 
 def test_gate_manifest_build_matches_shipped_gate() -> None:
-    """The gate manifest records the build used by the pipeline evaluation."""
+    """The Stage 1 manifest records the build used by the pipeline evaluation."""
     m = _load(MANIFEST_DIR / "gate_A_stem2_bs1_ep42.json")
     assert m["model_build"]["factory"] == "build_segmenter_v0_7"
     assert m["model_build"]["arm"] == 2 and m["model_build"]["stem_stride"] == 2
     assert m["epoch"] == 42
+
+
+def test_stage3_manifest_build_matches_arm() -> None:
+    """The Stage 3 manifest records the build its weights load into.
+
+    ``segmenter_m3_t10_c2_ep135`` is a ``VolumetricUNet`` of width ``nfeats``
+    32 given the five channels of the input configuration ``raw_a3_a1``: the
+    raw chip, the A3 and A1 residuals, and the two masks of where each
+    residual exists, as ``(B, 5, T, H, W)``. Weights loaded into any other
+    input configuration, width, or channel count fail ``strict`` loading or
+    read the wrong inputs, so a manifest that names another build is wrong.
+    """
+    m = _load(MANIFEST_DIR / "segmenter_m3_t10_c2_ep135.json")
+    assert m["arm"] == "raw_a3_a1"
+    assert m["in_channels"] == 5
+    assert m["nfeats"] == 32
 
 
 def _sha256(path: Path) -> str:

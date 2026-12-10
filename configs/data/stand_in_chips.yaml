@@ -1,0 +1,23 @@
+# stand_in_chips_128 -- one 128 px chip per scene of a stand-in scene set
+# (configs/data/stand_in_512x512x64.yaml), cut by localizer.synth.layered_chips
+# (scripts/data/cut_layered_chips.py) as layered_v2_128x128x64 is cut from its
+# scenes (configs/data/layered_128_v2.yaml). The validation chips of the
+# end-to-end run's training smoke test and the chips the scorer scores are these.
+#
+# scripts/data/walk_stand_in.py writes a copy of this file into its output
+# folder with two keys set from the scene set it runs over: source_dataset, the
+# dataset name the scenes' records carry, and cells_per_side, the scene's
+# side over chip_px (4 for 512 px, 3 for 384 px, 5 for 640 px). Every other
+# value is used as written here.
+
+# Folder name of the chip set under the end-to-end run's data folder.
+dataset: stand_in_chips_128
+source_dataset: stand_in_512x512x64   # set by the end-to-end run from the scenes' records
+# The cell draws come from SeedSequence([chip_seed, idx]); layered_128_v2.yaml's
+# seed, so a stand-in chip's cell is drawn as a v2 chip's is.
+chip_seed: 20261126
+cells_per_side: 4      # set by the end-to-end run: the scene's side over chip_px
+chip_px: 128           # the cell side every Stage 3 model here was trained on (layered_128_v2.yaml)
+# layered_128_v2.yaml's: a target-following scene's chip is the followed target's
+# cell half the time, so the chips hold followed targets as the v2 chips do.
+followed_cell_probability: 0.5

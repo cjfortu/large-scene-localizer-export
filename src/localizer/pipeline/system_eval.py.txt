@@ -1,27 +1,37 @@
-"""End-to-end Stage1(gate)->Stage2(classifier) system measurement (inference-only).
+"""End-to-end Stage1(region-proposal model)->Stage2(classifier) system measurement (inference-only).
 
-Tier 2 of the Stage-2 specificity / system diagnostic. No training, no backward,
+The end-to-end (system-level) evaluation, the record's Tier 2, of the Stage-2 specificity /
+system diagnostic. No training, no backward,
 no checkpoint/code mutation.
 
 Pipeline per 512x512x64 val scene:
-  1. Gate (v0.10 best_gate, A or B1) -> native low-res logits (32x128x128).
+  1. The proposal model (v0.10 best_gate, A or B1) -> native low-res logits (32x128x128).
   2. Partition the scene into a 4x4 grid of 128px chips (= cluster_chip_size 128,
-     the Stage-2 crop unit). A chip is a PROPOSAL if the gate flags any voxel in it
+     the Stage-2 crop unit). A chip is a PROPOSAL if the proposal model predicts any voxel in it positive
      (sigmoid>0.5, any frame). A chip is TARGET-OCCUPIED if mask_full has any target
      voxel in it (any frame).
   3. Each proposal chip's 128x128x64 input crop -> Stage 2 classifier -> pos/neg.
 
 Tallies:
-  - System recall (end-to-end coverage): target-occupied chips that are
-    (proposal AND Stage2-positive) / target-occupied chips. A target chip lost
-    either at the gate (not proposed) or at Stage 2 (proposed but classified neg)
-    counts against recall. >=0.95 => <=5% target loss.
+  - End-to-end chip-level recall (``system_recall``): target-occupied chips that are
+    (proposal AND Stage2-positive) / target-occupied chips. A target chip missed
+    either at Stage 1 (not proposed) or at Stage 2 (proposed but classified neg)
+    counts against recall. >=0.95 => <=5% of target chips missed.
   - System false-detections/scene: Stage2-positive proposal chips that are NOT
     target-occupied. mean / p50 / p95, on absent and present scenes.
-  - Reference: gate proposals/scene; Stage2 specificity ON gate hard-negatives
-    (fraction of flagged non-target chips Stage2 calls negative).
+  - Reference: Stage 1 proposals/scene; Stage2 specificity ON Stage 1 hard-negatives
+    (fraction of predicted-positive non-target chips Stage2 calls negative).
 
-Needs a CUDA GPU for practical speed (the gate's Mamba kernels); with the
+Region-proposal method. ``--proposer`` selects step 1. The default, ``gate``, is the path
+above. ``registered_residual`` takes the chip proposals from
+``localizer.gate.registered_residual`` (a chip is a proposal if it holds any
+background-subtracted voxel in any frame) and builds no proposal model; steps 2 and 3 and every tally
+are unchanged, so the two region-proposal methods are measured on the same terms. The output
+JSON names the region-proposal method in ``meta.proposer``. ``--chips-out`` also writes the
+per-scene chip arrays (proposed, target-occupied, classifier-positive) that
+``scripts/pipeline/paired_chips.py`` compares across two runs.
+
+Needs a CUDA GPU for practical speed (the proposal model's Mamba kernels); with the
 pure-PyTorch Mamba reference it also runs on CPU, slowly.
 """
 
@@ -43,6 +53,12 @@ from localizer.common.data import make_dataloaders as seg_loaders
 from localizer.classifier.model import Mover3DCNNTrans
 from localizer.common.checkpoint_io import load_weights
 from localizer.common.paths import add_root_args, resolve_under
+from localizer.gate.registered_residual import RegisteredResidualConfig
+from localizer.pipeline.proposers import (
+    DEFAULT_PROPOSER,
+    PROPOSER_CHOICES,
+    make_chip_proposer,
+)
 
 GATE_BUILD = dict(arm=2, nfeats=32, fusion="sum", stem_stride=2, dt_init_std=None)
 LOW_RES_POOL = (2, 4, 4)
@@ -81,10 +97,10 @@ def load_stage2(path, device):
 
 @torch.no_grad()
 def gate_chip_flags(gate, vol_t, device):
-    """(4,4) bool: gate flags any voxel in the chip (sigmoid>0.5, any frame)."""
+    """(4,4) bool: the proposal model predicts any voxel in the chip positive (sigmoid>0.5, any frame)."""
     logits = gate(vol_t.unsqueeze(0).to(device)).float()          # (1,1,32,128,128)
     pos = (torch.sigmoid(logits) > THR)[0, 0].cpu().numpy()       # (32,128,128)
-    # chip c spans low-res [32c:32c+32]; flag if any positive in 2D block over time
+    # chip c spans low-res [32c:32c+32]; proposed if any voxel of that 2D square is positive in any frame
     blk = pos.reshape(pos.shape[0], NCHIP, CHIP_LR, NCHIP, CHIP_LR)
     return blk.any(axis=(0, 2, 4))                                 # (4,4)
 
@@ -110,16 +126,38 @@ def pstats(vals):
                 p95=float(np.percentile(a, 95)), max=float(a.max()))
 
 
-def eval_gate(arm, gate, stage2, dataset, device):
+def eval_gate(arm, gate, stage2, dataset, device, propose=None, chip_records=None):
+    """Run the region-proposal -> classifier pipeline over a dataset and tally it.
+
+    Args:
+        arm: Label stored in the result (``"A"``, ``"registered_residual"``).
+        gate: The proposal model, used when ``propose`` is None; may be None otherwise.
+        stage2: Classifier; maps a ``(1, 1, 64, 128, 128)`` crop to a probability.
+        dataset: ``MoverDataset`` (low_res); items carry ``volume``
+            ``(1, 64, 512, 512)``, ``mask_full`` and ``label``.
+        device: Torch device for the proposal model and the classifier.
+        propose: Callable ``volume tensor -> (4, 4) bool`` chip proposals. None
+            means the Stage 1 path, ``gate_chip_flags(gate, ...)``, exactly as
+            before the option that selects the region-proposal method existed.
+        chip_records: If a list, one dict per scene is appended to it:
+            ``file_name``, ``label``, and ``flags``, ``occ``, ``s2pos`` as
+            ``(4, 4)`` nested 0/1 lists.
+
+    Returns:
+        Dict of the tallies described in the module docstring.
+    """
     n = len(dataset)
     tgt_total = tgt_covered = 0
     fp_present, fp_absent, prop_present, prop_absent = [], [], [], []
-    s2_hardneg_total = s2_hardneg_neg = 0     # Stage2 on flagged non-target chips
+    s2_hardneg_total = s2_hardneg_neg = 0     # Stage2 on predicted-positive non-target chips
     for i in range(n):
         s = dataset[i]
         label = int(s["label"])
         vol = torch.as_tensor(s["volume"])                       # (1,64,512,512)
-        flags = gate_chip_flags(gate, vol, device)               # (4,4)
+        if propose is None:
+            flags = gate_chip_flags(gate, vol, device)           # (4,4)
+        else:
+            flags = np.asarray(propose(vol), dtype=bool)         # (4,4)
         occ = target_chip_occ(s["mask_full"]) if label == 1 else np.zeros((NCHIP, NCHIP), bool)
         n_prop = int(flags.sum())
         (prop_present if label == 1 else prop_absent).append(n_prop)
@@ -132,12 +170,17 @@ def eval_gate(arm, gate, stage2, dataset, device):
                     continue
                 pos = classify_chip(stage2, vol, r, c, device)
                 s2pos[r, c] = pos
-                if not occ[r, c]:                                 # gate hard-negative chip
+                if not occ[r, c]:                                 # Stage 1 hard-negative chip
                     s2_hardneg_total += 1
                     if not pos:
                         s2_hardneg_neg += 1
                     elif pos:
                         fp += 1
+        if chip_records is not None:
+            chip_records.append({"file_name": s["file_name"], "label": label,
+                                 "flags": flags.astype(int).tolist(),
+                                 "occ": occ.astype(int).tolist(),
+                                 "s2pos": s2pos.astype(int).tolist()})
         if label == 1:
             tt = int(occ.sum()); tgt_total += tt
             tgt_covered += int((occ & flags & s2pos).sum())
@@ -158,6 +201,34 @@ def eval_gate(arm, gate, stage2, dataset, device):
     }
 
 
+def build_arg_parser():
+    """Command-line interface; see the module docstring.
+
+    Returns:
+        The ``argparse.ArgumentParser``. With no option given it selects the
+        Stage 1 as the region-proposal method and the default Stage 1 and classifier checkpoints.
+    """
+    p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    p.add_argument("--dataset", default=DEFAULT_DATASET,
+                   help="dataset name under the data root, or an absolute path")
+    p.add_argument("--gate-ckpt", action="append", default=None,
+                   help="Stage 1 region-proposal model checkpoint as LABEL=PATH or PATH "
+                        "(repeatable); relative paths resolve under the checkpoints root. Default: "
+                        + ", ".join(DEFAULT_GATE_CKPTS))
+    p.add_argument("--classifier-ckpt", default=DEFAULT_CLASSIFIER_CKPT,
+                   help="classifier checkpoint; relative paths resolve under the checkpoints root")
+    p.add_argument("--out", required=True, help="output JSON path")
+    p.add_argument("--proposer", choices=PROPOSER_CHOICES, default=DEFAULT_PROPOSER,
+                   help="chip-level region-proposal method: the Stage 1 region-proposal model (default) "
+                        "or the non-learned registered-residual method, which builds no proposal model")
+    p.add_argument("--rr-config", default=None,
+                   help="registered-residual YAML (required with --proposer registered_residual)")
+    p.add_argument("--chips-out", default=None,
+                   help="optional JSON of per-scene chip arrays (flags, occupancy, classifier verdicts)")
+    add_root_args(p, ("data", "ckpt"))
+    return p
+
+
 def main(argv=None):
     """Run the evaluation; see the module docstring.
 
@@ -167,21 +238,21 @@ def main(argv=None):
     Returns:
         Process exit code (0 on success).
     """
-    p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    p.add_argument("--dataset", default=DEFAULT_DATASET,
-                   help="dataset name under the data root, or an absolute path")
-    p.add_argument("--gate-ckpt", action="append", default=None,
-                   help="gate checkpoint as LABEL=PATH or PATH (repeatable); relative "
-                        "paths resolve under the checkpoints root. Default: "
-                        + ", ".join(DEFAULT_GATE_CKPTS))
-    p.add_argument("--classifier-ckpt", default=DEFAULT_CLASSIFIER_CKPT,
-                   help="classifier checkpoint; relative paths resolve under the checkpoints root")
-    p.add_argument("--out", required=True, help="output JSON path")
-    add_root_args(p, ("data", "ckpt"))
+    p = build_arg_parser()
     args = p.parse_args(argv)
+    if args.proposer == "registered_residual":
+        if args.rr_config is None:
+            p.error("--proposer registered_residual needs --rr-config")
+        if args.gate_ckpt:
+            p.error("--gate-ckpt does not apply to --proposer registered_residual")
+    elif args.rr_config is not None:
+        p.error("--rr-config applies only to --proposer registered_residual")
     data_dir = resolve_under("data", args.dataset, args.data_root_dir)
-    gate_ckpts = {k: resolve_under("ckpt", v, args.ckpt_root_dir)
-                  for k, v in _parse_gate_ckpts(args.gate_ckpt or DEFAULT_GATE_CKPTS).items()}
+    if args.proposer == "gate":
+        gate_ckpts = {k: resolve_under("ckpt", v, args.ckpt_root_dir)
+                      for k, v in _parse_gate_ckpts(args.gate_ckpt or DEFAULT_GATE_CKPTS).items()}
+    else:
+        gate_ckpts = {}
     s2_ckpt = resolve_under("ckpt", args.classifier_ckpt, args.ckpt_root_dir)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"device={device} host={socket.gethostname()}")
@@ -193,24 +264,55 @@ def main(argv=None):
     print(f"val scenes={len(dataset)} datshape={datshape}")
     stage2 = load_stage2(s2_ckpt, device)
     results = {}
-    for arm, gpath in gate_ckpts.items():
+    chip_records = {} if args.chips_out else None
+    if args.proposer == "gate":
+        runs = [(arm, gpath) for arm, gpath in gate_ckpts.items()]
+        rr_cfg = None
+    else:
+        rr_cfg = RegisteredResidualConfig.from_yaml(args.rr_config)
+        runs = [("registered_residual", None)]
+    for arm, gpath in runs:
         print(f"--- {arm} ---", flush=True)
-        gate = load_gate(gpath, device)
-        r = eval_gate(arm, gate, stage2, dataset, device)
+        recs = [] if chip_records is not None else None
+        if gpath is not None:
+            gate = load_gate(gpath, device)
+            r = eval_gate(arm, gate, stage2, dataset, device, chip_records=recs)
+        else:
+            propose = make_chip_proposer("registered_residual", n_chip=NCHIP,
+                                         chip_px=CHIP_IN, rr_config=rr_cfg)
+            r = eval_gate(arm, None, stage2, dataset, device, propose=propose,
+                          chip_records=recs)
         results[arm] = r
+        if recs is not None:
+            chip_records[arm] = recs
         print(f"  {arm}: system_recall={r['system_recall']:.4f} "
               f"FP/scene abs mean={r['fp_per_scene_absent']['mean']:.2f} p95={r['fp_per_scene_absent']['p95']:.1f} "
               f"pres mean={r['fp_per_scene_present']['mean']:.2f} p95={r['fp_per_scene_present']['p95']:.1f} | "
-              f"gate prop/scene abs={r['gate_proposals_per_scene_absent']['mean']:.2f} "
+              f"proposal-model prop/scene abs={r['gate_proposals_per_scene_absent']['mean']:.2f} "
               f"S2spec@hardneg={r['stage2_specificity_on_gate_hardnegs']:.3f}")
     payload = {"meta": {"threshold": THR, "chip_grid": f"{NCHIP}x{NCHIP}", "chip_px": CHIP_IN,
                         "stage2_ckpt": str(s2_ckpt), "gate_ckpts": {k: str(v) for k, v in gate_ckpts.items()},
                         "data_root": str(data_dir),
-                        "target_unit": "128px chip (cluster_chip_size=128)"},
+                        "target_unit": "128px chip (cluster_chip_size=128)",
+                        "proposer": args.proposer},
                "results": results}
+    if rr_cfg is not None:
+        payload["meta"]["rr_config"] = {"path": str(args.rr_config),
+                                        "max_shift_px": rr_cfg.max_shift_px,
+                                        "min_valid_frames": rr_cfg.min_valid_frames,
+                                        "tie_margin": rr_cfg.tie_margin}
+        payload["meta"]["key_map"] = ("keys named gate_* count the registered-residual "
+                                      "proposer's chips: gate_proposals_* = proposals per scene, "
+                                      "gate_hardneg_chips_total = proposed non-target chips, "
+                                      "stage2_specificity_on_gate_hardnegs = classifier "
+                                      "specificity on those chips")
     outp = Path(args.out); outp.parent.mkdir(parents=True, exist_ok=True)
     outp.write_text(json.dumps(payload, indent=2, default=str))
     print(f"wrote {outp}")
+    if chip_records is not None:
+        cp = Path(args.chips_out); cp.parent.mkdir(parents=True, exist_ok=True)
+        cp.write_text(json.dumps({"meta": payload["meta"], "chips": chip_records}))
+        print(f"wrote {cp}")
     return 0
 
 

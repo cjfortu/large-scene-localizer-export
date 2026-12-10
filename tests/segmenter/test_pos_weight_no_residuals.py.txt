@@ -1,0 +1,71 @@
+"""``pos_weight.py --no-residuals`` (brief_0019 section 4.4): a raw-only chip set needs no residual chips.
+
+The script read the A1 and A3 residual chips of every training chip whatever
+the input configuration, so a chip set with no residual chips failed although the value it
+writes is the every-voxel count. With ``--no-residuals`` it reads none. The
+default is held to the output the script wrote before the flag existed, on
+the hand-made set of ``chip_fixtures.make_sets`` (indices 0 to 7, chips of
+2 x 8 x 8), read from that run's JSON.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import shutil
+from pathlib import Path
+
+import pytest
+import yaml
+
+from tests.segmenter.chip_fixtures import make_sets
+
+REPO = Path(__file__).resolve().parents[2]
+
+BEFORE = {"indices": [0, 7], "chips_dir": "chips", "residuals_dir": "res",
+          "every_voxel": {"chips": 8, "truth": 84, "total": 1024, "not_truth": 940, "pos_weight": 11.19047619047619},
+          "present_chips": {"chips": 6, "truth": 84, "total": 768, "not_truth": 684, "pos_weight": 8.142857142857142},
+          "valid_voxels": {"a1": {"chips": 8, "truth": 70, "total": 640, "not_truth": 570,
+                                  "pos_weight": 8.142857142857142},
+                           "a3": {"chips": 8, "truth": 0, "total": 0, "not_truth": 0, "pos_weight": None}},
+          "used": "every_voxel"}
+"""The script's JSON on make_sets(indices 0-7, shape (2, 8, 8)) before ``--no-residuals`` existed, ``seconds`` left out."""
+
+
+def _load():
+    """The script as a module."""
+    spec = importlib.util.spec_from_file_location("pos_weight_script", REPO / "scripts/segmenter/pos_weight.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _run(pw, chips: Path, res: Path, out: Path, *extra: str) -> dict:
+    """Run the script's main and return its JSON without ``seconds``."""
+    pw.main(["--indices", "0-7", "--chips", str(chips), "--residuals", str(res), "--out", str(out), *extra])
+    d = json.loads(out.read_text())
+    d.pop("seconds")
+    return d
+
+
+def test_default_output_is_what_it_was(tmp_path):
+    """Without the flag the JSON equals the one written before the flag existed, key for key."""
+    pw = _load()
+    chips, res = make_sets(tmp_path / "data", list(range(8)), shape=(2, 8, 8))
+    assert _run(pw, chips, res, tmp_path / "pw.json") == BEFORE
+
+
+def test_no_residuals_reads_none_and_writes_the_same_value(tmp_path):
+    """With the residual set removed the flag gives the same every-voxel value and config block; without it, it fails."""
+    pw = _load()
+    chips, res = make_sets(tmp_path / "data", list(range(8)), shape=(2, 8, 8))
+    shutil.rmtree(res)
+    cfg = tmp_path / "c.yaml"
+    cfg.write_text("arm: raw\n# BEGIN pos_weight (x)\npos_weight: 1.0\n# END pos_weight\n")
+    d = _run(pw, chips, res, tmp_path / "pw.json", "--no-residuals", "--configs", str(cfg))
+    assert d["every_voxel"] == BEFORE["every_voxel"] and d["present_chips"] == BEFORE["present_chips"]
+    assert d["valid_voxels"] == {} and d["residuals_dir"] is None
+    assert yaml.safe_load(cfg.read_text())["pos_weight"] == BEFORE["every_voxel"]["pos_weight"]
+    # The default still reads the residual chips, so it fails without them.
+    with pytest.raises(OSError):
+        _run(pw, chips, res, tmp_path / "pw2.json")

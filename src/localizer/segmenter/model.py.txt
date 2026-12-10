@@ -3,7 +3,7 @@
 Architecture (extracted from cell [7] of ``Vol_Seg.ipynb``):
 
 * ``DoubleConv3D`` — two ``Conv3d 3x3x3 + BatchNorm3d + ReLU`` in series
-  (defined in ``localizer.common.blocks``; shared with the gate).
+  (defined in ``localizer.common.blocks``; shared with the Stage 1 region-proposal model).
 * ``Bottleneck`` — ``Conv3d 1x1x1`` patch-embed (256 -> 512), then 2 paired
   ``SwinTransformerBlock3d`` blocks (block 0 unshifted, block 1 shifted by
   half-window ``(1, 2, 2)``), 16 heads, mlp_ratio=4, drop_path linspace
@@ -13,6 +13,14 @@ Architecture (extracted from cell [7] of ``Vol_Seg.ipynb``):
   Bottleneck at the bottom, 4-stage decoder ``ConvTranspose3d 2 stride 2``
   upsampling with encoder-skip concat, ``Conv3d 1x1x1`` final head producing
   1 logit channel (no activation — ``BCEWithLogitsLoss`` handles sigmoid).
+
+The first convolution takes ``in_channels`` input channels, 1 by default
+(spec_0005 D17): an early-fusion model, given several inputs of the same chip as
+channels (the raw chip and its front-end residuals, with where each residual exists), widens
+that convolution alone, by 864 weights an added channel at ``nfeats`` 32
+(32 kernels of 3 x 3 x 3), and every other layer is the same. With the
+default the model, its ``state_dict`` keys and its initial tensors at a
+given seed are those of the model before the argument existed.
 """
 
 import torch
@@ -78,15 +86,27 @@ class Bottleneck(nn.Module):
 class VolumetricUNet(nn.Module):
     """4-stage encoder / Swin bottleneck / 4-stage decoder volumetric U-Net.
 
+    Input ``(B, in_channels, T, H, W)``, output ``(B, 1, T, H, W)`` logits;
+    ``T``, ``H`` and ``W`` must each be divisible by 16, so that the four
+    up-convolutions meet the four encoder skips.
+
     Args:
         nfeats: Number of initial kernels (output of stage 1). Subsequent
             stages double up to ``nfeats * 8`` at the bottleneck input,
             ``nfeats * 16`` inside the bottleneck.
+        in_channels: Input channels of the first convolution, an integer
+            >= 1; default 1, the single-channel model as shipped (spec_0005
+            D17). 3 for the ``raw_a3`` input configuration and 5 for ``raw_a3_a1`` (D15).
     """
 
-    def __init__(self, nfeats: int) -> None:
+    def __init__(self, nfeats: int, in_channels: int = 1) -> None:
         super().__init__()
-        self.down1 = DoubleConv3D(1, nfeats)
+        if isinstance(in_channels, bool) or not isinstance(in_channels, int) or in_channels < 1:
+            raise ValueError(f"in_channels must be an integer >= 1; got {in_channels!r}")
+        self.in_channels = in_channels
+        # The only layer that sees the input's channels. Built first, as before, so
+        # at the default it draws the same initial tensors from the seed.
+        self.down1 = DoubleConv3D(in_channels, nfeats)
         self.pool1 = nn.MaxPool3d(2)
         self.down2 = DoubleConv3D(nfeats, nfeats * 2)
         self.pool2 = nn.MaxPool3d(2)

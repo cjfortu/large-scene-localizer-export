@@ -1,0 +1,717 @@
+"""Configuration of the layered-scene generator, loaded and validated from YAML.
+
+The layered-scene generator (``localizer.synth.layered``) draws every scene
+from the values held here. Each section of the YAML file is one frozen
+dataclass; the loader refuses a missing key, an unknown key, and a value
+outside its meaning, and names the offending key, so a bad config fails at
+load and never midway through a dataset. Without this check a typo in a key
+would silently fall back to nothing, and a negative speed or a cloud coverage
+over one would produce scenes that do not mean what the config says.
+
+Conventions used in every field below: brightness in multiples of the
+read-noise sigma ("sigma"), sizes in pixels (px), speeds in px/frame, times
+in frames. A two-element list ``[lo, hi]`` is a uniform draw unless the field
+says otherwise.
+
+This module imports the standard library and PyYAML only.
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass, fields, is_dataclass
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+
+PATH_KINDS: tuple[str, ...] = ("straight", "arc", "weave", "zigzag", "reversal", "loop")
+"""The six kinds of target path over the ground, in the order their integer
+codes are stored in a scene record (code = index in this tuple)."""
+
+
+class ConfigError(ValueError):
+    """Raised when a layered-scene config is missing a key, has an unknown key,
+    or holds a value outside its meaning. The message names the key."""
+
+
+# ---------------------------------------------------------------------------
+# Value checks shared by the sections
+# ---------------------------------------------------------------------------
+
+def _is_number(v: Any) -> bool:
+    """True for an int or float that is not a bool and is finite."""
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+
+
+def _check_range(where: str, v: Any, lo_min: float | None = None,
+                 hi_max: float | None = None, integer: bool = False) -> tuple:
+    """Validate a ``[lo, hi]`` pair and return it as a tuple.
+
+    Args:
+        where: Dotted key name, used in the error message.
+        v: The value read from YAML; must be a list or tuple of two numbers
+            with ``lo <= hi``.
+        lo_min: Smallest allowed ``lo`` (inclusive), or None for no bound.
+        hi_max: Largest allowed ``hi`` (inclusive), or None for no bound.
+        integer: Require both ends to be ints.
+
+    Returns:
+        ``(lo, hi)`` as a tuple of the input's numbers.
+
+    Raises:
+        ConfigError: naming ``where`` and the value when any condition fails.
+    """
+    if not isinstance(v, (list, tuple)) or len(v) != 2 or not all(_is_number(x) for x in v):
+        raise ConfigError(f"{where} must be a list of two finite numbers [lo, hi]; got {v!r}")
+    if integer and not all(isinstance(x, int) for x in v):
+        raise ConfigError(f"{where} must hold two integers; got {v!r}")
+    lo, hi = v
+    if lo > hi:
+        raise ConfigError(f"{where} must have lo <= hi; got {v!r}")
+    if lo_min is not None and lo < lo_min:
+        raise ConfigError(f"{where} lower end must be >= {lo_min}; got {v!r}")
+    if hi_max is not None and hi > hi_max:
+        raise ConfigError(f"{where} upper end must be <= {hi_max}; got {v!r}")
+    return (lo, hi)
+
+
+def _check_number(where: str, v: Any, lo: float | None = None, hi: float | None = None,
+                  lo_open: bool = False, integer: bool = False) -> Any:
+    """Validate one number against optional bounds and return it.
+
+    Args:
+        where: Dotted key name, used in the error message.
+        v: The value read from YAML.
+        lo: Lower bound, or None.
+        hi: Upper bound (inclusive), or None.
+        lo_open: When True the lower bound is exclusive.
+        integer: Require an int.
+
+    Returns:
+        The value unchanged.
+
+    Raises:
+        ConfigError: naming ``where`` and the value when any condition fails.
+    """
+    if not _is_number(v) or (integer and not isinstance(v, int)):
+        kind = "an integer" if integer else "a finite number"
+        raise ConfigError(f"{where} must be {kind}; got {v!r}")
+    if lo is not None and (v <= lo if lo_open else v < lo):
+        raise ConfigError(f"{where} must be {'>' if lo_open else '>='} {lo}; got {v!r}")
+    if hi is not None and v > hi:
+        raise ConfigError(f"{where} must be <= {hi}; got {v!r}")
+    return v
+
+
+def _check_probs(where: str, v: Any) -> tuple[float, ...]:
+    """Validate a list of non-negative probabilities that sums to one.
+
+    Args:
+        where: Dotted key name, used in the error message.
+        v: The value read from YAML.
+
+    Returns:
+        The probabilities as a tuple of floats.
+
+    Raises:
+        ConfigError: when the list is empty, holds a negative or non-number
+            entry, or its sum is off one by more than 1e-9 (a sum written in
+            decimal in YAML is exact to that).
+    """
+    if not isinstance(v, (list, tuple)) or not v or not all(_is_number(x) for x in v):
+        raise ConfigError(f"{where} must be a non-empty list of numbers; got {v!r}")
+    if any(x < 0 for x in v):
+        raise ConfigError(f"{where} must hold no negative probability; got {v!r}")
+    if abs(sum(v) - 1.0) > 1e-9:
+        raise ConfigError(f"{where} must sum to 1; got {v!r} (sum {sum(v)!r})")
+    return tuple(float(x) for x in v)
+
+
+# ---------------------------------------------------------------------------
+# Sections
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class RenderConfig:
+    """How fields are defined and brought down to the pixel grid.
+
+    Attributes:
+        field_period_px: Side of the square over which every terrain and cloud
+            field is periodic, px. Must exceed what a scene sees of a field.
+        field_oversample: Definition grid of a field, samples per px.
+        render_oversample: Grid the frame is composited on before the PSF and
+            the pixel integration, samples per px. Divides
+            ``field_oversample``.
+        margin_px: Rows and columns rendered beyond the frame on each side, px.
+    """
+
+    field_period_px: int
+    field_oversample: int
+    render_oversample: int
+    margin_px: int
+
+    def __post_init__(self) -> None:
+        """Validate the values; see the class docstring for their meaning."""
+        _check_number("render.field_period_px", self.field_period_px, lo=1, integer=True)
+        _check_number("render.field_oversample", self.field_oversample, lo=1, integer=True)
+        _check_number("render.render_oversample", self.render_oversample, lo=1, integer=True)
+        _check_number("render.margin_px", self.margin_px, lo=0, integer=True)
+        if self.field_oversample % self.render_oversample != 0:
+            raise ConfigError(
+                f"render.render_oversample ({self.render_oversample}) must divide "
+                f"render.field_oversample ({self.field_oversample})")
+        if (self.field_period_px * self.render_oversample) % 2 != 0:
+            raise ConfigError(
+                "render.field_period_px * render.render_oversample must be even so the "
+                f"render grid has a Nyquist bin; got {self.field_period_px} * "
+                f"{self.render_oversample}")
+
+
+@dataclass(frozen=True)
+class SensorConfig:
+    """The sensor: noise, brightness scale, bit depth and PSF.
+
+    Attributes:
+        read_noise_counts: Read-noise standard deviation sigma, counts. Every
+            brightness of the config is a multiple of it.
+        terrain_mean_sigma: Mean terrain brightness, sigma (the pedestal that
+            keeps every voxel inside the range).
+        bit_depth: Bits per voxel; 16 (volumes are uint16).
+        psf_fwhm_choices_px: Gaussian PSF full widths at half maximum, px; one
+            is drawn per scene with equal probability.
+    """
+
+    read_noise_counts: float
+    terrain_mean_sigma: float
+    bit_depth: int
+    psf_fwhm_choices_px: tuple
+
+    def __post_init__(self) -> None:
+        """Validate the values; see the class docstring for their meaning."""
+        _check_number("sensor.read_noise_counts", self.read_noise_counts, lo=0, lo_open=True)
+        _check_number("sensor.terrain_mean_sigma", self.terrain_mean_sigma, lo=0, lo_open=True)
+        if self.bit_depth != 16 or isinstance(self.bit_depth, bool):
+            raise ConfigError(f"sensor.bit_depth must be 16 (uint16 volumes); got {self.bit_depth!r}")
+        v = self.psf_fwhm_choices_px
+        if not isinstance(v, (list, tuple)) or not v or not all(_is_number(x) and x > 0 for x in v):
+            raise ConfigError(
+                f"sensor.psf_fwhm_choices_px must be a non-empty list of positive numbers; got {v!r}")
+        object.__setattr__(self, "psf_fwhm_choices_px", tuple(float(x) for x in v))
+
+
+@dataclass(frozen=True)
+class MotionConfig:
+    """What is left of the terrain's motion after the sensor's own state is removed (spec D5).
+
+    The sensor knows its state vector and orientation, so the frames arrive
+    corrected for most of the motion over the ground. What remains is a slow
+    drift, a small jitter in every frame, and a few episodes of larger
+    jitter. Terrain and cloud share the jitter; the drift is the terrain's.
+
+    Attributes:
+        drift_speed_px_per_frame: ``[lo, hi]`` of the terrain's constant
+            drift speed, px/frame, drawn per scene; the direction is uniform.
+        steady_jitter_sigma_px: ``[lo, hi]`` of the per-scene standard
+            deviation of the jitter per axis outside episodes, px.
+        episode_counts: The numbers of episodes a scene may have; one is
+            drawn per scene with equal probability.
+        episode_length_frames: ``[lo, hi]`` (integers, inclusive) of an
+            episode's length, frames; each length equally likely, and the
+            start is uniform over the starts that keep the episode inside the
+            scene.
+        episode_jitter_sigma_px: ``[lo, hi]`` of the jitter standard
+            deviation per axis inside an episode, px, drawn per episode.
+            Where episodes overlap the larger value holds.
+    """
+
+    drift_speed_px_per_frame: tuple
+    steady_jitter_sigma_px: tuple
+    episode_counts: tuple
+    episode_length_frames: tuple
+    episode_jitter_sigma_px: tuple
+
+    def __post_init__(self) -> None:
+        """Validate the values; see the class docstring for their meaning."""
+        s = object.__setattr__
+        p = "motion."
+        s(self, "drift_speed_px_per_frame",
+          _check_range(p + "drift_speed_px_per_frame", self.drift_speed_px_per_frame, lo_min=0))
+        s(self, "steady_jitter_sigma_px",
+          _check_range(p + "steady_jitter_sigma_px", self.steady_jitter_sigma_px, lo_min=0))
+        v = self.episode_counts
+        if not isinstance(v, (list, tuple)) or not v or not all(
+                isinstance(x, int) and not isinstance(x, bool) and x >= 0 for x in v):
+            raise ConfigError(f"{p}episode_counts must be a non-empty list of integers >= 0; got {v!r}")
+        s(self, "episode_counts", tuple(v))
+        s(self, "episode_length_frames",
+          _check_range(p + "episode_length_frames", self.episode_length_frames, lo_min=1, integer=True))
+        s(self, "episode_jitter_sigma_px",
+          _check_range(p + "episode_jitter_sigma_px", self.episode_jitter_sigma_px, lo_min=0))
+
+
+@dataclass(frozen=True)
+class TerrainConfig:
+    """The terrain: a power-law random field plus a map of sharp-edged regions.
+
+    Attributes:
+        contrast_sigma: ``[lo, hi]`` of the terrain field's standard
+            deviation, sigma.
+        spectral_slope: ``[lo, hi]`` of b in the power spectrum
+            ``(k^2 + k0^2)^(-b/2)``.
+        outer_scale_px: ``[lo, hi]`` of 1/k0, px.
+        region_share: ``[lo, hi]`` of the share of terrain variance in the
+            sharp-edged regions, in [0, 1].
+        region_field_slope: b of the smooth field the region map is cut from.
+        region_outer_scale_px: ``[lo, hi]`` of that field's 1/k0, px.
+        region_bands_per_std: Region bands per standard deviation of that
+            field; more bands make smaller regions.
+
+    How the terrain moves is ``MotionConfig``.
+    """
+
+    contrast_sigma: tuple
+    spectral_slope: tuple
+    outer_scale_px: tuple
+    region_share: tuple
+    region_field_slope: float
+    region_outer_scale_px: tuple
+    region_bands_per_std: float
+
+    def __post_init__(self) -> None:
+        """Validate the values; see the class docstring for their meaning."""
+        s = object.__setattr__
+        s(self, "contrast_sigma", _check_range("terrain.contrast_sigma", self.contrast_sigma, lo_min=0))
+        s(self, "spectral_slope", _check_range("terrain.spectral_slope", self.spectral_slope, lo_min=0))
+        s(self, "outer_scale_px", _check_range("terrain.outer_scale_px", self.outer_scale_px, lo_min=1e-9))
+        s(self, "region_share", _check_range("terrain.region_share", self.region_share, lo_min=0, hi_max=1))
+        _check_number("terrain.region_field_slope", self.region_field_slope, lo=0)
+        s(self, "region_outer_scale_px",
+          _check_range("terrain.region_outer_scale_px", self.region_outer_scale_px, lo_min=1e-9))
+        _check_number("terrain.region_bands_per_std", self.region_bands_per_std, lo=0, lo_open=True)
+
+
+@dataclass(frozen=True)
+class CloudConfig:
+    """Cloud layers: count, motion, coverage, optical depth, spectrum, brightness.
+
+    Attributes:
+        layer_count_probs: P(0 layers), P(1 layer), ... per scene.
+        speed_px_per_frame: ``[lo, hi]`` of a layer's speed, px/frame; the
+            direction is uniform.
+        min_velocity_difference: Smallest velocity difference between any two
+            cloud layers of a scene, px/frame. None is required against the
+            terrain's drift (spec D6, Amendment 2).
+        coverage: ``[lo, hi]`` of the share of the field under a layer.
+        tau_p90: ``[lo, hi]`` of the optical depth at the 90th percentile of
+            a layer's covered area.
+        spectral_slope: ``[lo, hi]`` of b of a layer's fields.
+        outer_scale_px: ``[lo, hi]`` of 1/k0 of a layer's fields, px.
+        brightness_offset_sigma: ``[lo, hi]`` of a layer's brightness against
+            the terrain mean, sigma.
+        brightness_above_prob: Probability that a layer is brighter than the
+            terrain mean (else darker).
+        texture_rel_std: ``[lo, hi]`` of the standard deviation of a layer's
+            brightness over its mean.
+        band_limit_cyc_per_px: Highest frequency in a cloud field, cycles/px.
+        max_velocity_draws: Draws of one layer's velocity before the scene is
+            refused for breaking ``min_velocity_difference``.
+    """
+
+    layer_count_probs: tuple
+    speed_px_per_frame: tuple
+    min_velocity_difference: float
+    coverage: tuple
+    tau_p90: tuple
+    spectral_slope: tuple
+    outer_scale_px: tuple
+    brightness_offset_sigma: tuple
+    brightness_above_prob: float
+    texture_rel_std: tuple
+    band_limit_cyc_per_px: float
+    max_velocity_draws: int
+
+    def __post_init__(self) -> None:
+        """Validate the values; see the class docstring for their meaning."""
+        s = object.__setattr__
+        s(self, "layer_count_probs", _check_probs("cloud.layer_count_probs", self.layer_count_probs))
+        s(self, "speed_px_per_frame",
+          _check_range("cloud.speed_px_per_frame", self.speed_px_per_frame, lo_min=0))
+        _check_number("cloud.min_velocity_difference", self.min_velocity_difference, lo=0)
+        s(self, "coverage", _check_range("cloud.coverage", self.coverage, lo_min=1e-9, hi_max=1))
+        s(self, "tau_p90", _check_range("cloud.tau_p90", self.tau_p90, lo_min=1e-9))
+        s(self, "spectral_slope", _check_range("cloud.spectral_slope", self.spectral_slope, lo_min=0))
+        s(self, "outer_scale_px", _check_range("cloud.outer_scale_px", self.outer_scale_px, lo_min=1e-9))
+        s(self, "brightness_offset_sigma",
+          _check_range("cloud.brightness_offset_sigma", self.brightness_offset_sigma, lo_min=0))
+        _check_number("cloud.brightness_above_prob", self.brightness_above_prob, lo=0, hi=1)
+        s(self, "texture_rel_std", _check_range("cloud.texture_rel_std", self.texture_rel_std, lo_min=0))
+        _check_number("cloud.band_limit_cyc_per_px", self.band_limit_cyc_per_px, lo=0, hi=0.5,
+                      lo_open=True)
+        _check_number("cloud.max_velocity_draws", self.max_velocity_draws, lo=1, integer=True)
+
+
+@dataclass(frozen=True)
+class PathShapeConfig:
+    """Shapes of the six target path kinds (spec_0002 section 9 open item).
+
+    Attributes:
+        straight_speed_amplitude: ``[lo, hi]`` of a, the relative speed swing
+            of a straight path, ``speed = mean * (1 + a cos(...))``.
+        straight_speed_period_frames: ``[lo, hi]`` of the swing's period.
+        arc_turn_deg: ``[lo, hi]`` of an arc's total heading change, degrees.
+        weave_amplitude_deg: ``[lo, hi]`` of a weave's heading swing, degrees.
+        weave_period_frames: ``[lo, hi]`` of a weave's period.
+        zigzag_legs: ``[lo, hi]`` (integers, inclusive) of a zigzag's legs.
+        zigzag_turn_deg: ``[lo, hi]`` of the angle between zigzag legs,
+            degrees.
+        reversal_time_fraction: ``[lo, hi]`` of where along the track a
+            reversal happens, as a share of the track's steps.
+        reversal_width_frames: ``[lo, hi]`` of how many frames the speed takes
+            to pass through zero at a reversal.
+        loop_lead_fraction: ``[lo, hi]`` of the share of steps before a loop.
+        loop_length_fraction: ``[lo, hi]`` of the share of steps on the loop.
+    """
+
+    straight_speed_amplitude: tuple
+    straight_speed_period_frames: tuple
+    arc_turn_deg: tuple
+    weave_amplitude_deg: tuple
+    weave_period_frames: tuple
+    zigzag_legs: tuple
+    zigzag_turn_deg: tuple
+    reversal_time_fraction: tuple
+    reversal_width_frames: tuple
+    loop_lead_fraction: tuple
+    loop_length_fraction: tuple
+
+    def __post_init__(self) -> None:
+        """Validate the values; see the class docstring for their meaning."""
+        s = object.__setattr__
+        p = "targets.path_shapes."
+        s(self, "straight_speed_amplitude",
+          _check_range(p + "straight_speed_amplitude", self.straight_speed_amplitude, lo_min=0, hi_max=1))
+        s(self, "straight_speed_period_frames",
+          _check_range(p + "straight_speed_period_frames", self.straight_speed_period_frames, lo_min=1e-9))
+        s(self, "arc_turn_deg", _check_range(p + "arc_turn_deg", self.arc_turn_deg, lo_min=0, hi_max=360))
+        s(self, "weave_amplitude_deg",
+          _check_range(p + "weave_amplitude_deg", self.weave_amplitude_deg, lo_min=0, hi_max=90))
+        s(self, "weave_period_frames",
+          _check_range(p + "weave_period_frames", self.weave_period_frames, lo_min=1e-9))
+        s(self, "zigzag_legs", _check_range(p + "zigzag_legs", self.zigzag_legs, lo_min=2, integer=True))
+        s(self, "zigzag_turn_deg",
+          _check_range(p + "zigzag_turn_deg", self.zigzag_turn_deg, lo_min=0, hi_max=180))
+        s(self, "reversal_time_fraction",
+          _check_range(p + "reversal_time_fraction", self.reversal_time_fraction, lo_min=0, hi_max=1))
+        s(self, "reversal_width_frames",
+          _check_range(p + "reversal_width_frames", self.reversal_width_frames, lo_min=1e-9))
+        s(self, "loop_lead_fraction",
+          _check_range(p + "loop_lead_fraction", self.loop_lead_fraction, lo_min=0, hi_max=1))
+        s(self, "loop_length_fraction",
+          _check_range(p + "loop_length_fraction", self.loop_length_fraction, lo_min=1e-9, hi_max=1))
+        if self.loop_lead_fraction[1] + self.loop_length_fraction[1] > 1:
+            raise ConfigError(
+                "targets.path_shapes.loop_lead_fraction[1] + loop_length_fraction[1] must be <= 1 "
+                f"(a loop must fit in the track); got {self.loop_lead_fraction[1]} + "
+                f"{self.loop_length_fraction[1]}")
+
+
+@dataclass(frozen=True)
+class TargetConfig:
+    """Targets: the grf_cluster sampler's values, brightness, speed, paths.
+
+    Attributes:
+        chip_size: Side of a sampler chip, px.
+        grf_fraction_range, grf_fraction_beta, grf_corr_length,
+        grf_count_range, grf_count_noise_sigma, grf_jitter: The arguments of
+            the same names of ``localizer.synth.swarm.DataGenerator``.
+        grf_square_edge: The sampler's ``square_edge``, px.
+        peak_multiple_of_terrain_std: ``[lo, hi]`` of a target's peak, when
+            centred on a pixel in clear sky, as a multiple of the scene's
+            terrain variation (the terrain's std after the PSF and the pixel,
+            sigma); drawn per target.
+        peak_floor_sigma: Smallest peak, sigma; a drawn multiple that gives
+            less is raised to it.
+        mean_speed_px_per_frame: ``[lo, hi]`` of a target's mean speed over
+            the ground, px/frame.
+        max_speed_px_per_frame: Cap on the instantaneous speed, px/frame.
+        path_weights: Probability of each path kind, keyed by the names of
+            ``PATH_KINDS``.
+        min_track_span_px: Smallest track span in every layer's frame and the
+            sensor's, px.
+        path_shapes: Shapes of the six kinds.
+        max_path_draws: Draws of one target's path before the scene is
+            refused.
+        max_set_draws: Draws of a scene's target set before the scene is
+            refused.
+    """
+
+    chip_size: int
+    grf_fraction_range: tuple
+    grf_fraction_beta: tuple
+    grf_corr_length: tuple
+    grf_count_range: tuple
+    grf_count_noise_sigma: float
+    grf_jitter: float
+    grf_square_edge: int
+    peak_multiple_of_terrain_std: tuple
+    peak_floor_sigma: float
+    mean_speed_px_per_frame: tuple
+    max_speed_px_per_frame: float
+    path_weights: dict
+    min_track_span_px: float
+    path_shapes: PathShapeConfig
+    max_path_draws: int
+    max_set_draws: int
+
+    def __post_init__(self) -> None:
+        """Validate the values; see the class docstring for their meaning."""
+        s = object.__setattr__
+        p = "targets."
+        _check_number(p + "chip_size", self.chip_size, lo=1, integer=True)
+        s(self, "grf_fraction_range",
+          _check_range(p + "grf_fraction_range", self.grf_fraction_range, lo_min=1e-12, hi_max=1))
+        s(self, "grf_fraction_beta", _check_range(p + "grf_fraction_beta", self.grf_fraction_beta))
+        if self.grf_fraction_beta[0] <= 0:
+            raise ConfigError(f"{p}grf_fraction_beta must be positive; got {self.grf_fraction_beta!r}")
+        s(self, "grf_corr_length", _check_range(p + "grf_corr_length", self.grf_corr_length))
+        if self.grf_corr_length[0] <= 0:
+            raise ConfigError(f"{p}grf_corr_length must be positive; got {self.grf_corr_length!r}")
+        s(self, "grf_count_range",
+          _check_range(p + "grf_count_range", self.grf_count_range, lo_min=1, integer=True))
+        _check_number(p + "grf_count_noise_sigma", self.grf_count_noise_sigma, lo=0)
+        _check_number(p + "grf_jitter", self.grf_jitter, lo=0, lo_open=True)
+        _check_number(p + "grf_square_edge", self.grf_square_edge, lo=1, integer=True)
+        s(self, "peak_multiple_of_terrain_std", _check_range(
+            p + "peak_multiple_of_terrain_std", self.peak_multiple_of_terrain_std, lo_min=0))
+        _check_number(p + "peak_floor_sigma", self.peak_floor_sigma, lo=0)
+        s(self, "mean_speed_px_per_frame",
+          _check_range(p + "mean_speed_px_per_frame", self.mean_speed_px_per_frame, lo_min=0))
+        _check_number(p + "max_speed_px_per_frame", self.max_speed_px_per_frame, lo=0, lo_open=True)
+        if self.mean_speed_px_per_frame[1] > self.max_speed_px_per_frame:
+            raise ConfigError(
+                f"{p}mean_speed_px_per_frame upper end {self.mean_speed_px_per_frame[1]} exceeds "
+                f"{p}max_speed_px_per_frame {self.max_speed_px_per_frame}")
+        w = self.path_weights
+        if not isinstance(w, dict) or set(w) != set(PATH_KINDS):
+            got = sorted(w) if isinstance(w, dict) else w
+            raise ConfigError(f"{p}path_weights must have exactly the keys {list(PATH_KINDS)}; got {got!r}")
+        s(self, "path_weights", dict(zip(PATH_KINDS, _check_probs(
+            p + "path_weights", [w[k] for k in PATH_KINDS]))))
+        _check_number(p + "min_track_span_px", self.min_track_span_px, lo=0)
+        _check_number(p + "max_path_draws", self.max_path_draws, lo=1, integer=True)
+        _check_number(p + "max_set_draws", self.max_set_draws, lo=1, integer=True)
+
+
+@dataclass(frozen=True)
+class SensorArtifactConfig:
+    """Sensor artifacts: hot pixels and single-frame cosmic-ray hits, each exactly one pixel (spec D8).
+
+    Attributes:
+        hot_pixel_count: ``[lo, hi]`` (integers, inclusive) of the hot pixels
+            per scene, each at its own pixel.
+        hot_pixel_peak_sigma: ``[lo, hi]`` of a hot pixel's constant offset,
+            sigma, per hot pixel.
+        hit_rate_per_frame: ``[lo, hi]`` of the per-scene mean number of
+            single-frame hits per frame (Poisson per frame).
+        hit_peak_sigma: ``[lo, hi]`` of a hit's value, sigma, per hit.
+    """
+
+    hot_pixel_count: tuple
+    hot_pixel_peak_sigma: tuple
+    hit_rate_per_frame: tuple
+    hit_peak_sigma: tuple
+
+    def __post_init__(self) -> None:
+        """Validate the values; see the class docstring for their meaning."""
+        s = object.__setattr__
+        p = "sensor_artifacts."
+        s(self, "hot_pixel_count",
+          _check_range(p + "hot_pixel_count", self.hot_pixel_count, lo_min=0, integer=True))
+        s(self, "hot_pixel_peak_sigma",
+          _check_range(p + "hot_pixel_peak_sigma", self.hot_pixel_peak_sigma, lo_min=0))
+        s(self, "hit_rate_per_frame", _check_range(p + "hit_rate_per_frame", self.hit_rate_per_frame, lo_min=0))
+        s(self, "hit_peak_sigma", _check_range(p + "hit_peak_sigma", self.hit_peak_sigma, lo_min=0))
+
+
+@dataclass(frozen=True)
+class TrackingConfig:
+    """How often the line of sight follows a target (spec_0003 R9, D2).
+
+    A scene is either ground-stabilized (frames corrected for the sensor's
+    own motion, terrain nearly still) or target-following (rate-tracked
+    pointing: the line of sight follows one target, so the terrain slides
+    under a target held where it starts). Without this section a config
+    could not say which, and a missing key would silently mean "never
+    target-following".
+
+    Attributes:
+        tracked_probability: Probability that a scene is target-following, in
+            ``[0, 1]``, drawn per scene from the scene's tracking stream,
+            independently of the label and of the cloud-layer count.
+    """
+
+    tracked_probability: float
+
+    def __post_init__(self) -> None:
+        """Validate the value; see the class docstring for its meaning."""
+        _check_number("tracking.tracked_probability", self.tracked_probability, lo=0, hi=1)
+
+
+@dataclass(frozen=True)
+class LayeredConfig:
+    """A whole layered-scene dataset config.
+
+    Attributes:
+        dataset: Dataset folder name under the data root.
+        dataset_seed: First entry of every scene's SeedSequence.
+        n_scenes: Scenes in the dataset; indices 0 to n_scenes - 1.
+        absent_modulo: A scene is target-absent when
+            ``idx % absent_modulo == absent_modulo - 1``.
+        n_frames: Frames per scene, T.
+        image_size: ``(H, W)`` px.
+        render, sensor, motion, terrain, cloud, targets, sensor_artifacts,
+        tracking: the sections.
+        truth_threshold_sigma: A voxel is ground truth when one target's own
+            contribution to it, before noise, is at least this, sigma.
+    """
+
+    dataset: str
+    dataset_seed: int
+    n_scenes: int
+    absent_modulo: int
+    n_frames: int
+    image_size: tuple
+    render: RenderConfig
+    sensor: SensorConfig
+    motion: MotionConfig
+    terrain: TerrainConfig
+    cloud: CloudConfig
+    targets: TargetConfig
+    sensor_artifacts: SensorArtifactConfig
+    tracking: TrackingConfig
+    truth_threshold_sigma: float
+
+    def __post_init__(self) -> None:
+        """Validate the top-level values and the relations between sections."""
+        if not isinstance(self.dataset, str) or not self.dataset or "/" in self.dataset:
+            raise ConfigError(f"dataset must be a non-empty folder name; got {self.dataset!r}")
+        _check_number("dataset_seed", self.dataset_seed, lo=0, integer=True)
+        _check_number("n_scenes", self.n_scenes, lo=1, integer=True)
+        _check_number("absent_modulo", self.absent_modulo, lo=2, integer=True)
+        _check_number("n_frames", self.n_frames, lo=2, integer=True)
+        v = self.image_size
+        if not isinstance(v, (list, tuple)) or len(v) != 2 or not all(
+                isinstance(x, int) and not isinstance(x, bool) and x > 0 for x in v):
+            raise ConfigError(f"image_size must be two positive integers [H, W]; got {v!r}")
+        object.__setattr__(self, "image_size", tuple(v))
+        h, w = self.image_size
+        if h != w:
+            raise ConfigError(f"image_size must be square for the grf_cluster sampler; got {v!r}")
+        if h % self.targets.chip_size != 0:
+            raise ConfigError(
+                f"image_size {v!r} must be divisible by targets.chip_size {self.targets.chip_size}")
+        _check_number("truth_threshold_sigma", self.truth_threshold_sigma, lo=0, lo_open=True)
+        if self.motion.episode_length_frames[1] > self.n_frames:
+            raise ConfigError(
+                f"motion.episode_length_frames upper end {self.motion.episode_length_frames[1]} exceeds "
+                f"n_frames {self.n_frames}; an episode must fit inside the scene")
+        if self.sensor_artifacts.hot_pixel_count[1] > h * w:
+            raise ConfigError(
+                f"sensor_artifacts.hot_pixel_count upper end {self.sensor_artifacts.hot_pixel_count[1]} "
+                f"exceeds the {h * w} pixels of a frame; each hot pixel has its own pixel")
+
+
+_SECTION_TYPES: dict[str, type] = {
+    "render": RenderConfig, "sensor": SensorConfig, "motion": MotionConfig, "terrain": TerrainConfig,
+    "cloud": CloudConfig, "targets": TargetConfig, "sensor_artifacts": SensorArtifactConfig,
+    "path_shapes": PathShapeConfig, "tracking": TrackingConfig,
+}
+
+
+def _build(cls: type, d: Any, where: str) -> Any:
+    """Build dataclass ``cls`` from mapping ``d``, refusing missing and unknown keys.
+
+    Nested sections named in ``_SECTION_TYPES`` are built recursively.
+
+    Args:
+        cls: The dataclass to build.
+        d: The mapping read from YAML.
+        where: Dotted path of ``d`` in the file, for error messages ("" at the
+            top level).
+
+    Returns:
+        An instance of ``cls``.
+
+    Raises:
+        ConfigError: on a non-mapping, a missing key, or an unknown key,
+            naming each.
+    """
+    label = where or "the config"
+    if not isinstance(d, dict):
+        raise ConfigError(f"{label} must be a mapping; got {type(d).__name__}")
+    names = [f.name for f in fields(cls)]
+    missing = [n for n in names if n not in d]
+    unknown = sorted(k for k in d if k not in names)
+    if missing:
+        raise ConfigError(f"{label} is missing key(s) {[(where + '.' if where else '') + m for m in missing]}")
+    if unknown:
+        raise ConfigError(f"{label} has unknown key(s) {[(where + '.' if where else '') + u for u in unknown]}")
+    kwargs = {}
+    for n in names:
+        sub = _SECTION_TYPES.get(n)
+        kwargs[n] = _build(sub, d[n], (where + "." if where else "") + n) if sub else d[n]
+    return cls(**kwargs)
+
+
+def config_from_dict(d: dict) -> LayeredConfig:
+    """Build and validate a ``LayeredConfig`` from a mapping (a parsed YAML file).
+
+    Args:
+        d: The mapping.
+
+    Returns:
+        The validated config.
+
+    Raises:
+        ConfigError: naming the first missing, unknown, or invalid key.
+    """
+    return _build(LayeredConfig, d, "")
+
+
+def load_config(path: str | Path) -> LayeredConfig:
+    """Read and validate a layered-scene config from a YAML file.
+
+    Args:
+        path: The YAML file.
+
+    Returns:
+        The validated config.
+
+    Raises:
+        ConfigError: naming the first missing, unknown, or invalid key.
+    """
+    with open(path) as fh:
+        d = yaml.safe_load(fh)
+    return config_from_dict(d)
+
+
+def config_to_dict(cfg: Any) -> Any:
+    """Convert a config (or a section) back to plain lists, dicts and numbers.
+
+    Used to write the resolved config into a run record and a scene record.
+
+    Args:
+        cfg: A ``LayeredConfig``, a section, or a value inside one.
+
+    Returns:
+        The same content with dataclasses as dicts and tuples as lists.
+    """
+    if is_dataclass(cfg):
+        return {f.name: config_to_dict(getattr(cfg, f.name)) for f in fields(cfg)}
+    if isinstance(cfg, dict):
+        return {k: config_to_dict(v) for k, v in cfg.items()}
+    if isinstance(cfg, (list, tuple)):
+        return [config_to_dict(v) for v in cfg]
+    return cfg

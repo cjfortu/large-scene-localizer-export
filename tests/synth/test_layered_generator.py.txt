@@ -1,0 +1,704 @@
+"""Tests of the layered-scene generator (spec_0002 section 6).
+
+Covers determinism, label independence, the sum of the parts, alignment of
+targets with their recorded positions, the terrain's residual motion (drift,
+steady jitter, episodes), the cloud's dimming, the sampler, the target peak,
+the target rule and the path kinds, hot pixels and single-frame cosmic-ray hits, and
+the edge cases. The renderer's own marks (D11) are in
+``test_layered_render.py``.
+
+Scenes are 64 x 64 x 16 (``tests/synth/layered_helpers.py``), so each test
+runs in about a second.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import math
+import os
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from localizer.synth import fields as fl
+from localizer.synth import layered as L
+from localizer.synth.layered_config import PATH_KINDS, load_config
+from localizer.synth.target_paths import (
+    path_velocities, positions_from_velocities, spans_in_frames, track_span_px,
+)
+
+from tests.synth.layered_helpers import (
+    MAIN_YAML, TRACKED_SMALL_PERIOD_PX, small_config, small_dict, write_yaml,
+)
+
+SIGMA = 16.0  # read noise of the configs, counts
+
+POINTS_ONLY = L.RenderSwitches(terrain_texture=False, cloud_layers=(), hot_pixels=False, hits=False,
+                               noise=False)
+"""Flat terrain, no cloud, no sensor artifacts, no noise: only targets on a constant floor."""
+
+
+def _sha(arr: np.ndarray) -> str:
+    """sha256 of an array's bytes."""
+    return hashlib.sha256(np.ascontiguousarray(arr).tobytes()).hexdigest()
+
+
+def _files_sha(folder: Path) -> dict[str, str]:
+    """sha256 of every file under a dataset folder, keyed by relative path."""
+    return {str(p.relative_to(folder)): hashlib.sha256(p.read_bytes()).hexdigest()
+            for p in sorted(folder.rglob("*")) if p.is_file()}
+
+
+# ---------------------------------------------------------------------------
+# Determinism (spec D10)
+# ---------------------------------------------------------------------------
+
+def test_same_index_twice_is_byte_identical(tmp_path):
+    """Two generations of one scene give identical volume, mask and record bytes."""
+    cfg = small_config()
+    a, b = tmp_path / "a", tmp_path / "b"
+    L.generate_scene_files(cfg, 2, a)
+    L.generate_scene_files(cfg, 2, b)
+    assert _files_sha(a) == _files_sha(b)
+    assert len(_files_sha(a)) == 4          # volume, mask, pointing file, record
+
+
+def test_alone_equals_in_a_batch_and_workers_do_not_matter(tmp_path):
+    """A scene generated alone equals the same scene from a batch; 1 and up to 3 workers write the same files.
+
+    The worker count is capped by the CPUs of this process's affinity mask,
+    which the generator refuses to exceed, so the test runs on a host of
+    any size (O18): on one CPU the two batch runs are both single-worker and
+    the test still checks a batch against a scene alone.
+    """
+    # Half the scenes target-following (rate-tracked pointing, spec_0003), so the line of sight is checked too.
+    cfgp = write_yaml(tmp_path / "small.yaml", small_dict(tracking__tracked_probability=0.5,
+                                                          render__field_period_px=TRACKED_SMALL_PERIOD_PX))
+    root = tmp_path / "root"
+    many = min(3, len(os.sched_getaffinity(0)))
+    L.main(["--config", str(cfgp), "--data-root", str(root), "--name", "one", "--start", "0",
+            "--stop", "6", "--workers", "1"])
+    L.main(["--config", str(cfgp), "--data-root", str(root), "--name", "three", "--start", "0",
+            "--stop", "6", "--workers", str(many)])
+    L.main(["--config", str(cfgp), "--data-root", str(root), "--name", "alone", "--start", "4",
+            "--stop", "5", "--workers", "1"])
+    one, three, alone = (_files_sha(root / n) for n in ("one", "three", "alone"))
+    assert one == three and len(one) == 24
+    assert all(one[k] == v for k, v in alone.items()) and len(alone) == 4
+
+
+def test_streams_are_independent_of_neighbours():
+    """A scene's streams depend on (seed, idx) alone."""
+    s1 = L.scene_streams(7, 11)
+    s2 = L.scene_streams(7, 11)
+    s3 = L.scene_streams(7, 12)
+    for name in L.STREAM_NAMES:
+        assert s1[name].random() == s2[name].random()
+    assert s1["terrain"].random() != s3["terrain"].random()
+
+
+# ---------------------------------------------------------------------------
+# Label independence and the sum
+# ---------------------------------------------------------------------------
+
+def test_absent_scene_is_the_present_scene_without_targets():
+    """An absent index's volume equals the background, sensor and noise parts of the same index forced present."""
+    cfg = small_config()
+    idx = 3
+    assert L.scene_label(cfg, idx) == 0
+    absent = L.render_scene(L.build_scene(cfg, idx))
+    forced = L.render_scene(L.build_scene(cfg, idx, force_label=1), keep_parts=True)
+    assert forced.parts["targets"].max() > 0
+    p = forced.parts
+    rebuilt = np.rint(p["background"] + np.zeros_like(p["targets"]) + p["sensor"] + p["noise"])
+    np.testing.assert_array_equal(absent.volume, rebuilt.astype(np.uint16))
+    assert absent.mask.max() == 0 and absent.truth.shape[0] == 0
+
+
+def test_volume_is_the_quantized_sum_and_mask_is_the_threshold():
+    """Volume = rint of the four parts' sum; mask = D9's per-target threshold; no voxel clipped."""
+    cfg = small_config()
+    for idx in (0, 1, 2, 4):
+        sc = L.build_scene(cfg, idx)
+        r = L.render_scene(sc, keep_parts=True)
+        p = r.parts
+        total = np.rint(p["background"] + p["targets"] + p["sensor"] + p["noise"])
+        assert total.min() >= 0 and total.max() <= 65535
+        np.testing.assert_array_equal(r.volume, total.astype(np.uint16))
+        # Recompute each target's own contribution from the record and threshold it.
+        rec = L.scene_record(sc, r)
+        sig = fl.psf_sigma_px(float(rec["psf_fwhm_px"]))
+        flux = rec["target_peak_sigma"] / fl.centred_peak_share(sig)
+        expect = np.zeros_like(r.mask)
+        for t in range(cfg.n_frames):
+            pos = rec["target_pos_image"][:, t]
+            ri, ci, vals = fl.point_patches(pos[:, 0], pos[:, 1], flux * rec["target_transmittance"][:, t],
+                                            sig, fl.patch_radius_px(sig))
+            rr = np.broadcast_to(ri[:, :, None], vals.shape)
+            cc = np.broadcast_to(ci[:, None, :], vals.shape)
+            ok = (vals >= cfg.truth_threshold_sigma) & (rr >= 0) & (rr < 64) & (cc >= 0) & (cc < 64)
+            expect[t, rr[ok], cc[ok]] = 255
+        np.testing.assert_array_equal(r.mask, expect)
+        # Where the targets' part is at least 1 sigma, some target's own share is too, unless two overlap.
+        assert np.all((r.mask > 0) <= (p["targets"] >= cfg.truth_threshold_sigma * SIGMA - 1e-9))
+
+
+def test_clipping_raises():
+    """A voxel beyond uint16 is refused (spec D3)."""
+    cfg = small_config(sensor__terrain_mean_sigma=5000.0)
+    with pytest.raises(L.ClippedVoxelError):
+        L.render_scene(L.build_scene(cfg, 1))
+
+
+# ---------------------------------------------------------------------------
+# Alignment and motion
+# ---------------------------------------------------------------------------
+
+def test_target_centroid_matches_recorded_position():
+    """With cloud, noise and sensor artifacts off, each isolated target's brightness centroid lies within 0.01 px of its recorded image position, jitter and episodes included.
+
+    The centroid of a Gaussian integrated over pixels is the point's
+    position exactly when the patch is not cut by the frame edge or another
+    target; the 0.1 px of the spec is then met with room to spare, and the
+    test asserts 0.01 px on such targets. Every scene has two episodes, so
+    frames of large jitter are among those checked.
+    """
+    cfg = small_config(cloud__layer_count_probs=[1.0, 0.0, 0.0], motion__episode_counts=[2])
+    checked = 0
+    for idx in (0, 1, 2, 4, 5, 6):
+        sc = L.build_scene(cfg, idx)
+        assert sc.jitter_sigma.max() >= cfg.motion.episode_jitter_sigma_px[0]
+        r = L.render_scene(sc, POINTS_ONLY, keep_parts=True)
+        tp = r.parts["targets"]
+        pos = sc.target_image
+        rad = fl.patch_radius_px(sc.psf_sigma)
+        for t in range(cfg.n_frames):
+            for i in range(pos.shape[0]):
+                y, x = pos[i, t]
+                others = np.delete(pos[:, t], i, axis=0)
+                if others.size and np.min(np.hypot(*(others - pos[i, t]).T)) < 2 * rad + 2:
+                    continue
+                if not (rad + 1 <= y <= 63 - rad - 1 and rad + 1 <= x <= 63 - rad - 1):
+                    continue
+                y0, x0 = int(round(y)), int(round(x))
+                win = tp[t, y0 - rad:y0 + rad + 1, x0 - rad:x0 + rad + 1]
+                yy, xx = np.mgrid[y0 - rad:y0 + rad + 1, x0 - rad:x0 + rad + 1]
+                cy, cx = (win * yy).sum() / win.sum(), (win * xx).sum() / win.sum()
+                assert math.hypot(cy - y, cx - x) < 0.01
+                checked += 1
+    assert checked > 20
+
+
+def test_image_position_is_ground_plus_drift_and_jitter():
+    """The recorded image track is the ground track plus v_res t + j(t), and so is the recorded displacement."""
+    cfg = small_config(motion__episode_counts=[1])
+    sc = L.build_scene(cfg, 0)
+    r = L.render_scene(sc)
+    rec = L.scene_record(sc, r)
+    t = np.arange(cfg.n_frames)[:, None]
+    disp = rec["terrain_drift_velocity"][None, :] * t + rec["jitter_px"]
+    np.testing.assert_allclose(rec["terrain_displacement_px"], disp, atol=1e-12)
+    np.testing.assert_allclose(rec["target_pos_image"], rec["target_pos_terrain"] + disp[None], atol=1e-12)
+
+
+# ---------------------------------------------------------------------------
+# The terrain's residual motion (spec D5)
+# ---------------------------------------------------------------------------
+
+def _expected_sigma(rec: dict, n_t: int) -> np.ndarray:
+    """Each frame's jitter std by the rule of D5, rebuilt from the recorded episodes."""
+    out = np.full(n_t, float(rec["steady_jitter_sigma_px"]))
+    level = np.zeros(n_t)
+    inside = np.zeros(n_t, dtype=bool)
+    for s0, n, sg in zip(rec["episode_start_frame"], rec["episode_n_frames"], rec["episode_jitter_sigma_px"]):
+        inside[s0:s0 + n] = True
+        level[s0:s0 + n] = np.maximum(level[s0:s0 + n], sg)
+    out[inside] = level[inside]
+    return out
+
+
+@pytest.mark.parametrize("counts", [[0, 1, 2], [2, 3, 4]])
+def test_jitter_sigma_follows_steady_and_episodes(counts):
+    """Each frame's recorded std is the steady one outside episodes, the episode's inside, the larger where two overlap; episodes, drift and stds lie in their ranges.
+
+    The small config has 16 frames and episodes of 4 to 12, so overlaps are
+    common at three and four episodes a scene; the test asserts it met at
+    least one.
+    """
+    cfg = small_config(motion__episode_counts=counts)
+    mc = cfg.motion
+    n_t = cfg.n_frames
+    overlaps = 0
+    seen_counts = set()
+    for idx in range(24):
+        sc = L.build_scene(cfg, idx)
+        rec = L.scene_record(sc, L.render_scene(sc, L.RenderSwitches(noise=False)))
+        n_ep = int(rec["n_episodes"])
+        seen_counts.add(n_ep)
+        assert n_ep in counts
+        assert rec["episode_start_frame"].shape == rec["episode_n_frames"].shape == (n_ep,)
+        assert np.all(rec["episode_start_frame"] >= 0)
+        assert np.all(rec["episode_start_frame"] + rec["episode_n_frames"] <= n_t)
+        assert np.all((rec["episode_n_frames"] >= mc.episode_length_frames[0])
+                      & (rec["episode_n_frames"] <= mc.episode_length_frames[1]))
+        sg = rec["episode_jitter_sigma_px"]
+        assert np.all((sg >= mc.episode_jitter_sigma_px[0]) & (sg <= mc.episode_jitter_sigma_px[1]))
+        lo, hi = mc.steady_jitter_sigma_px
+        assert lo <= float(rec["steady_jitter_sigma_px"]) <= hi
+        lo, hi = mc.drift_speed_px_per_frame
+        assert lo <= float(np.linalg.norm(rec["terrain_drift_velocity"])) <= hi
+        np.testing.assert_array_equal(rec["jitter_sigma_px"], _expected_sigma(rec, n_t))
+        cover = np.zeros(n_t, dtype=int)
+        for s0, n in zip(rec["episode_start_frame"], rec["episode_n_frames"]):
+            cover[s0:s0 + n] += 1
+        overlaps += int(np.any(cover >= 2))
+    assert seen_counts == set(counts)
+    if max(counts) >= 2:
+        assert overlaps > 0
+
+
+def test_jitter_is_zero_outside_episodes_when_the_steady_std_is_zero():
+    """With a steady std of 0 the jitter is exactly 0 outside episodes and nonzero inside: each frame is drawn at its own std."""
+    cfg = small_config(motion__steady_jitter_sigma_px=[0.0, 0.0], motion__episode_counts=[1])
+    for idx in range(6):
+        sc = L.build_scene(cfg, idx)
+        inside = sc.jitter_sigma > 0
+        assert inside.sum() == int(sc.episode_length[0])
+        assert np.all(sc.jitter[~inside] == 0.0)
+        assert np.all(np.abs(sc.jitter[inside]).sum(axis=1) > 0)
+
+
+def test_scene_with_no_episode_and_scene_with_two_that_overlap():
+    """Edge cases of D5: no episode leaves every frame at the steady std; two overlapping episodes hold the larger std where they overlap."""
+    cfg0 = small_config(motion__episode_counts=[0])
+    sc = L.build_scene(cfg0, 1)
+    assert sc.episode_start.size == 0
+    np.testing.assert_array_equal(sc.jitter_sigma, np.full(cfg0.n_frames, sc.steady_jitter_sigma_px))
+    cfg2 = small_config(motion__episode_counts=[2])
+    for idx in range(40):
+        sc = L.build_scene(cfg2, idx)
+        (a0, b0), (a1, b1) = [(int(s0), int(s0 + n)) for s0, n in zip(sc.episode_start, sc.episode_length)]
+        lo, hi = max(a0, a1), min(b0, b1)
+        if hi - lo >= 1:
+            np.testing.assert_array_equal(sc.jitter_sigma[lo:hi], np.full(hi - lo, sc.episode_sigma.max()))
+            only0 = [t for t in range(a0, b0) if not a1 <= t < b1]
+            np.testing.assert_array_equal(sc.jitter_sigma[only0], np.full(len(only0), sc.episode_sigma[0]))
+            break
+    else:
+        raise AssertionError("no scene with two overlapping episodes in 40")
+
+
+# ---------------------------------------------------------------------------
+# Cloud
+# ---------------------------------------------------------------------------
+
+def _find_scene(cfg, n_layers: int, label: int = 1, start: int = 0) -> L.Scene:
+    """First scene from ``start`` with the given layer count and label."""
+    for idx in range(start, start + 200):
+        if L.scene_label(cfg, idx) != label:
+            continue
+        sc = L.build_scene(cfg, idx)
+        if len(sc.layers) == n_layers:
+            return sc
+    raise AssertionError(f"no scene with {n_layers} layers")
+
+
+def test_transmittance_is_the_product_of_layer_exponentials():
+    """Transmittance is within [0, 1] and, under two layers, is exp(-tau_1) exp(-tau_2)."""
+    cfg = small_config(cloud__layer_count_probs=[0.0, 0.0, 1.0])
+    sc = _find_scene(cfg, 2)
+    pos = sc.target_image
+    tt = np.broadcast_to(np.arange(cfg.n_frames)[None, :], pos.shape[:2])
+    tau = [sc.layer_tau_at(k, pos[..., 0], pos[..., 1], tt) for k in range(2)]
+    a = sc.transmittance_of_tracks(pos)
+    assert a.min() >= 0 and a.max() <= 1
+    np.testing.assert_allclose(a, np.exp(-tau[0]) * np.exp(-tau[1]), rtol=1e-12)
+    np.testing.assert_allclose(sc.transmittance_of_tracks(pos, [0]), np.exp(-tau[0]), rtol=1e-12)
+
+
+def test_target_under_cloud_is_dimmed_by_exp_minus_tau():
+    """A target's rendered light under cloud is its clear-sky light times exp(-tau) at its position."""
+    cfg = small_config(cloud__layer_count_probs=[0.0, 1.0, 0.0])
+    sc = _find_scene(cfg, 1)
+    no_cloud = L.RenderSwitches(cloud_layers=(), hot_pixels=False, hits=False, noise=False)
+    with_cloud = L.RenderSwitches(hot_pixels=False, hits=False, noise=False)
+    clear = L.render_scene(sc, no_cloud, keep_parts=True).parts["targets"]
+    cloudy_r = L.render_scene(sc, with_cloud, keep_parts=True)
+    a = cloudy_r.target_transmittance
+    assert a.min() < 0.99  # the scene does put some target under cloud
+    # One target alone: rebuild its clear and cloudy patches from the record's positions.
+    pos = sc.target_image
+    sig = sc.psf_sigma
+    flux = sc.target_peak / fl.centred_peak_share(sig)
+    t = int(np.argmin(a.min(axis=0)))
+    i = int(np.argmin(a[:, t]))
+    ri, ci, v1 = fl.point_patches(pos[i:i + 1, t, 0], pos[i:i + 1, t, 1], flux[i:i + 1], sig, 4)
+    _, _, v2 = fl.point_patches(pos[i:i + 1, t, 0], pos[i:i + 1, t, 1], flux[i:i + 1] * a[i, t], sig, 4)
+    np.testing.assert_allclose(v2, v1 * a[i, t], rtol=1e-12)
+    assert clear.sum() >= cloudy_r.parts["targets"].sum()
+
+
+def test_a_layer_may_move_within_the_difference_of_the_terrain():
+    """A cloud layer is accepted within 0.25 px/frame of the terrain's drift (spec D6, Amendment 2).
+
+    Cloud speeds are held to [0, 0.04] px/frame and the drift is at most
+    0.05, so every layer differs from the terrain by at most 0.09 px/frame,
+    well inside the 0.25 rule. Before Amendment 2 the generator refused
+    every such scene after ``max_velocity_draws``; now each one is drawn,
+    its layer's velocity is recorded as drawn, and the scene renders.
+    """
+    cfg = small_config(cloud__layer_count_probs=[0.0, 1.0, 0.0], cloud__speed_px_per_frame=[0.0, 0.04])
+    assert cfg.cloud.min_velocity_difference == 0.25
+    for idx in range(4):
+        sc = L.build_scene(cfg, idx)
+        assert len(sc.layers) == 1
+        diff = float(np.linalg.norm(sc.layers[0].velocity - sc.terrain_velocity))
+        assert diff < cfg.cloud.min_velocity_difference
+        assert diff <= 0.04 + 0.05 + 1e-12   # the two speed ceilings, the most the difference can be
+        rec = L.scene_record(sc, L.render_scene(sc))
+        np.testing.assert_array_equal(rec["cloud_velocity"][0], sc.layers[0].velocity)
+
+
+def test_two_layers_of_a_scene_stay_the_difference_apart():
+    """Any two cloud layers of a scene differ in velocity by at least 0.25 px/frame (spec D6).
+
+    Cloud speeds are held to [0, 0.3] px/frame, so a second layer drawn at
+    random falls within 0.25 of the first often and the rule has to redraw
+    it. Over 40 scenes of two layers and 40 of three, every pair is at
+    least 0.25 apart, while some layer of them lies within 0.25 of the
+    terrain's drift, which the rule no longer forbids.
+    """
+    near_terrain = 0
+    for probs in ([0.0, 0.0, 1.0], [0.0, 0.0, 0.0, 1.0]):
+        cfg = small_config(cloud__layer_count_probs=probs, cloud__speed_px_per_frame=[0.0, 0.3])
+        n = len(probs) - 1
+        for idx in range(40):
+            st = L.scene_streams(cfg.dataset_seed, idx)
+            layers = L._draw_clouds(cfg, st["cloud"], cfg.render.render_oversample)
+            assert len(layers) == n
+            v = np.asarray([lay.velocity for lay in layers])
+            for a in range(n):
+                for b in range(a + 1, n):
+                    assert np.linalg.norm(v[a] - v[b]) >= cfg.cloud.min_velocity_difference
+            # The drift is at most 0.05 px/frame, so a layer under 0.20 is within 0.25 of it.
+            near_terrain += int((np.linalg.norm(v, axis=1) < 0.20).sum())
+    assert near_terrain > 0
+
+
+# ---------------------------------------------------------------------------
+# Sampler (spec D7)
+# ---------------------------------------------------------------------------
+
+def test_sampler_matches_swarm(tmp_path):
+    """Given the same generator state, chips and counts equal those of swarm.py's sampler."""
+    from localizer.synth.swarm import DataGenerator
+
+    cfg = load_config(MAIN_YAML)
+    tc = cfg.targets
+    gen = DataGenerator(
+        n_frames=64, n_circles=1, image_size=(512, 512), radius=2, speeds=[0.25], samedir=True,
+        dat_lab_paths=[tmp_path / "d", tmp_path / "m"], shape="square", square_edge=tc.grf_square_edge,
+        target_sampler="grf_cluster", chip_size=tc.chip_size, grf_fraction_range=tc.grf_fraction_range,
+        grf_fraction_beta=tc.grf_fraction_beta, grf_corr_length=tc.grf_corr_length,
+        grf_count_range=tc.grf_count_range, grf_count_noise_sigma=tc.grf_count_noise_sigma,
+        grf_jitter=tc.grf_jitter)
+    for seed in range(20):
+        a = L.sample_target_starts(cfg, np.random.default_rng(seed))
+        b = gen._sample_grf_cluster_targets(np.random.default_rng(seed))
+        np.testing.assert_array_equal(a, b)
+
+
+# ---------------------------------------------------------------------------
+# Target peak (spec R8, D7)
+# ---------------------------------------------------------------------------
+
+def _centred_contribution(sc: L.Scene, t: int) -> tuple[float, np.ndarray]:
+    """Put target 0 alone and still over the ground, centred on pixel (32, 32) in frame ``t``; return its value there, sigma, and its peaks."""
+    img = np.array([32.0, 32.0])
+    sc.target_ground = (img - sc.terrain_disp[t])[None, None, :].repeat(sc.n_frames, axis=1)
+    for name in ("target_peak", "target_peak_multiple", "target_peak_at_floor"):
+        setattr(sc, name, getattr(sc, name)[:1])
+    r = L.render_scene(sc, L.RenderSwitches(cloud_layers=(), hot_pixels=False, hits=False, noise=False),
+                       keep_parts=True)
+    return float(r.parts["targets"][t, 32, 32] / SIGMA), sc.target_peak
+
+
+def test_target_peak_is_its_multiple_of_the_terrain_variation():
+    """A target centred on a pixel in clear sky contributes its recorded multiple times the scene's terrain std after the optics.
+
+    The multiple and the peak are read from the record. The value at the
+    centre pixel of a point through the pixel-integrated PSF is
+    ``flux * centred_peak_share``, which the renderer sets equal to the
+    peak, so the two agree to floating-point rounding (1e-9 relative). Frame
+    9 of a scene with two episodes is used so the jitter is not small.
+    """
+    cfg = small_config(motion__episode_counts=[2])
+    checked = 0
+    for idx in (0, 1, 2, 4):
+        sc = L.build_scene(cfg, idx)
+        rec = L.scene_record(sc, L.render_scene(sc, L.RenderSwitches(noise=False)))
+        mult, std = rec["target_peak_multiple"], float(rec["realized_terrain_std_rendered_sigma"])
+        lo, hi = cfg.targets.peak_multiple_of_terrain_std
+        assert np.all((mult >= lo) & (mult <= hi))
+        expect = np.maximum(mult * std, cfg.targets.peak_floor_sigma)
+        np.testing.assert_allclose(rec["target_peak_sigma"], expect, rtol=1e-12)
+        np.testing.assert_array_equal(rec["target_peak_at_floor"], mult * std < cfg.targets.peak_floor_sigma)
+        if rec["target_peak_at_floor"][0]:
+            continue
+        val, _ = _centred_contribution(sc, 9)
+        assert val == pytest.approx(float(mult[0]) * std, rel=1e-9)
+        checked += 1
+    assert checked >= 2
+
+
+def test_target_peak_floor_on_a_quiet_scene():
+    """On terrain quiet enough that the multiple gives under 4 sigma, the target contributes the 4 sigma floor at its centre pixel."""
+    cfg = small_config(terrain__contrast_sigma=[1.0, 1.0])
+    sc = L.build_scene(cfg, 0)
+    assert sc.terrain_rendered_std * cfg.targets.peak_multiple_of_terrain_std[1] < cfg.targets.peak_floor_sigma
+    assert np.all(sc.target_peak_at_floor)
+    val, _ = _centred_contribution(sc, 5)
+    assert val == pytest.approx(cfg.targets.peak_floor_sigma, rel=1e-9)
+
+
+# ---------------------------------------------------------------------------
+# The target rule and the path kinds
+# ---------------------------------------------------------------------------
+
+def test_every_track_spans_the_minimum_in_every_frame():
+    """Every recorded track spans >= 8 px in the terrain's frame, each layer's and the sensor's."""
+    cfg = small_config()
+    n_checked = 0
+    for idx in range(0, 24):
+        if L.scene_label(cfg, idx) == 0:
+            continue
+        sc = L.build_scene(cfg, idx)
+        lv = np.asarray([x.velocity for x in sc.layers]).reshape(-1, 2)
+        for i in range(sc.target_ground.shape[0]):
+            spans = spans_in_frames(sc.target_ground[i], sc.terrain_velocity, sc.jitter, lv)
+            assert spans.shape == (len(sc.layers) + 2,)
+            assert spans.min() >= cfg.targets.min_track_span_px
+            n_checked += 1
+    assert n_checked > 50
+
+
+def test_track_span_in_a_layer_frame_uses_relative_velocity():
+    """A target moving with a cloud layer has zero span in that layer's frame."""
+    t = np.arange(10, dtype=float)[:, None]
+    v_terr = np.array([0.5, 0.0])
+    v_l = np.array([0.0, 1.0])
+    jitter = np.zeros((10, 2))
+    ground = (v_l - v_terr)[None, :] * t       # moves with the layer
+    spans = spans_in_frames(ground, v_terr, jitter, v_l[None, :])
+    assert spans[1] == pytest.approx(0.0, abs=1e-12)
+    assert spans[0] == pytest.approx(track_span_px(ground))
+
+
+@pytest.mark.parametrize("seed", range(10))
+def test_path_kinds_do_what_their_names_say(seed):
+    """Reversal reverses, loop closes, arc turns steadily, zigzag has corners, weave swings, straight keeps its heading."""
+    cfg = load_config(MAIN_YAML)
+    sh = cfg.targets.path_shapes
+    rng = np.random.default_rng(seed)
+    n = 63
+    m = 0.8
+    for kind in PATH_KINDS:
+        vel = None
+        while vel is None:
+            vel = path_velocities(rng, kind, m, n, sh, 2.0)
+        speed = np.linalg.norm(vel, axis=1)
+        assert speed.mean() == pytest.approx(m, rel=1e-12)
+        assert speed.max() <= 2.0
+        unit = vel / np.maximum(speed, 1e-12)[:, None]
+        if kind == "straight":
+            assert np.allclose(unit, unit[0], atol=1e-12)
+            assert speed.max() - speed.min() > 0.1 * m
+        elif kind == "arc":
+            th = np.unwrap(np.arctan2(unit[:, 0], unit[:, 1]))
+            dth = np.diff(th)
+            assert np.allclose(dth, dth[0], atol=1e-9)
+            total = abs(th[-1] - th[0]) * n / (n - 1)
+            assert math.radians(sh.arc_turn_deg[0]) - 1e-6 <= total <= math.radians(sh.arc_turn_deg[1]) + 1e-6
+        elif kind == "weave":
+            th = np.unwrap(np.arctan2(unit[:, 0], unit[:, 1]))
+            dev = th - th.mean()
+            assert np.abs(dev).max() <= math.radians(sh.weave_amplitude_deg[1]) * 2 + 1e-9
+            assert np.sum(np.diff(np.sign(np.diff(th))) != 0) >= 1   # heading turns back at least once
+        elif kind == "zigzag":
+            turns = np.where(np.abs(np.diff(np.arctan2(unit[:, 0], unit[:, 1]))) > 1e-9)[0]
+            assert sh.zigzag_legs[0] - 1 <= turns.size <= sh.zigzag_legs[1] - 1
+            assert np.allclose(speed, m, rtol=1e-12)
+        elif kind == "reversal":
+            k = np.argmax(np.abs(np.diff(np.sign(np.einsum("ij,j->i", vel, vel[0])))))
+            before, after = vel[:k + 1].sum(axis=0), vel[k + 1:].sum(axis=0)
+            cos = before @ after / (np.linalg.norm(before) * np.linalg.norm(after))
+            assert cos == pytest.approx(-1.0, abs=1e-9)
+        elif kind == "loop":
+            # Closes: the track returns exactly to a point it passed, many steps later.
+            pos = positions_from_velocities(np.zeros(2), vel)
+            d = np.linalg.norm(pos[:, None, :] - pos[None, :, :], axis=2)
+            i, j = np.triu_indices(n + 1, k=3)
+            assert d[i, j].min() < 1e-9 * m * n
+            th = np.unwrap(np.arctan2(unit[:, 0], unit[:, 1]))
+            assert np.ptp(th) > 1.9 * math.pi            # the heading went round
+
+
+def test_redraw_counts_are_recorded():
+    """The record carries per-target path draws and the set draws, each at least 1 when present."""
+    cfg = small_config()
+    sc = L.build_scene(cfg, 0)
+    rec = L.scene_record(sc, L.render_scene(sc))
+    assert int(rec["n_set_draws"]) >= 1
+    assert np.all(rec["target_path_draws"] >= 1)
+    draws = rec["target_path_draws"] - 1 - rec["target_span_redraws"] - rec["target_speed_redraws"]
+    assert np.all(draws == 0)    # every draw but the kept one was a span or a speed redraw
+
+
+# ---------------------------------------------------------------------------
+# Sensor artifacts (spec D8)
+# ---------------------------------------------------------------------------
+
+def test_hot_pixels_are_the_same_single_pixels_in_every_frame():
+    """With hits off, the sensor part is the same in every frame and nonzero at exactly as many pixels as there are hot pixels, with jitter and episodes on."""
+    cfg = small_config(motion__episode_counts=[2])
+    for idx in (1, 3):
+        sc = L.build_scene(cfg, idx)
+        assert sc.jitter_sigma.max() >= cfg.motion.episode_jitter_sigma_px[0]
+        k = sc.hot_pos.shape[0]
+        assert cfg.sensor_artifacts.hot_pixel_count[0] <= k <= cfg.sensor_artifacts.hot_pixel_count[1]
+        assert len({tuple(q) for q in sc.hot_pos.tolist()}) == k        # each at its own pixel
+        p = L.render_scene(sc, L.RenderSwitches(hits=False, noise=False), keep_parts=True).parts["sensor"]
+        assert all(np.array_equal(p[0], p[t]) for t in range(1, cfg.n_frames))
+        assert int(np.count_nonzero(p[0])) == k
+        np.testing.assert_allclose(p[0][sc.hot_pos[:, 0], sc.hot_pos[:, 1]], sc.hot_peak * SIGMA, rtol=1e-12)
+        lo, hi = cfg.sensor_artifacts.hot_pixel_peak_sigma
+        assert np.all((sc.hot_peak >= lo) & (sc.hot_peak <= hi))
+
+
+def test_single_frame_hit_is_one_pixel_in_one_frame():
+    """Each hit lights one pixel of its own frame and nothing else."""
+    cfg = small_config(sensor_artifacts__hit_rate_per_frame=[1.5, 1.5])
+    sc = L.build_scene(cfg, 1)
+    assert sc.hit_t.size > 0
+    p = L.render_scene(sc, L.RenderSwitches(hot_pixels=False, noise=False), keep_parts=True).parts["sensor"]
+    for t in range(cfg.n_frames):
+        sel = sc.hit_t == t
+        lit = {tuple(q) for q in np.argwhere(p[t] > 0).tolist()}
+        assert lit == {tuple(q) for q in sc.hit_pos[sel].tolist()}
+        expect = np.zeros((64, 64))
+        np.add.at(expect, (sc.hit_pos[sel, 0], sc.hit_pos[sel, 1]), sc.hit_peak[sel] * SIGMA)
+        np.testing.assert_allclose(p[t], expect, rtol=1e-12)
+
+
+def test_sensor_artifacts_are_present_in_absent_scenes():
+    """Absent scenes carry hot pixels and hits as present ones do (spec D8)."""
+    cfg = small_config(sensor_artifacts__hit_rate_per_frame=[1.0, 1.5])
+    sc = L.build_scene(cfg, 3)
+    assert sc.label == 0
+    assert sc.hot_pos.shape[0] > 0 and sc.hit_t.size > 0
+
+
+def test_record_holds_no_terrain_feature_and_no_artifact_shape():
+    """The scene record has no array of distractors or of artifact shapes, and the hot pixels and hits it lists are whole pixels."""
+    cfg = small_config()
+    sc = L.build_scene(cfg, 0)
+    rec = L.scene_record(sc, L.render_scene(sc))
+    struck = [k for k in rec if "feature" in k or "fixed" in k or k.endswith("_kind") and k != "target_path_kind"]
+    assert struck == []
+    assert {"hot_pixel_pos", "hot_pixel_peak_sigma", "hit_t", "hit_pos", "hit_peak_sigma"} <= set(rec)
+    assert rec["hot_pixel_pos"].dtype == np.int64 and rec["hit_pos"].dtype == np.int64
+
+
+# ---------------------------------------------------------------------------
+# Edge cases
+# ---------------------------------------------------------------------------
+
+def test_scene_with_no_cloud_and_scene_with_no_target():
+    cfg = small_config(cloud__layer_count_probs=[1.0, 0.0, 0.0])
+    sc = L.build_scene(cfg, 3)
+    r = L.render_scene(sc)
+    assert len(sc.layers) == 0 and sc.label == 0
+    assert r.mask.max() == 0 and r.volume.dtype == np.uint16 and r.volume.shape == (16, 64, 64)
+    rec = L.scene_record(sc, r)
+    assert rec["target_pos_image"].shape == (0, 16, 2) and rec["cloud_velocity"].shape == (0, 2)
+
+
+def test_target_that_leaves_the_frame():
+    """A target leaving the frame has ground truth only while its light reaches the frame."""
+    cfg = small_config(cloud__layer_count_probs=[1.0, 0.0, 0.0])
+    sc = L.build_scene(cfg, 0)
+    t = np.arange(cfg.n_frames, dtype=float)
+    d = sc.terrain_disp
+    img = np.stack([np.full_like(t, 32.0), 50.0 + 2.0 * t], axis=1)   # exits right at about frame 7
+    sc.target_ground = (img - d)[None]
+    sc.target_peak = np.array([10.0])
+    r = L.render_scene(sc, POINTS_ONLY)
+    lit = r.mask.reshape(cfg.n_frames, -1).max(axis=1) > 0
+    assert lit[0] and not lit[-1]
+    last = int(np.where(lit)[0].max())
+    assert img[last, 1] < 64 + 2 and img[last + 1, 1] > 63
+    assert np.all(r.truth[:, 2] < 64)
+
+
+def test_target_under_an_opaque_core_for_the_whole_scene():
+    """A target that rides under the thickest part of a cloud for every frame has no ground-truth voxel."""
+    cfg = small_config(cloud__layer_count_probs=[0.0, 1.0, 0.0], cloud__tau_p90=[6.0, 6.0])
+    sc = _find_scene(cfg, 1)
+    lay = sc.layers[0]
+    g = fl.field_on_grid(lay.g_coarse)
+    q = np.array(np.unravel_index(np.argmax(g), g.shape), dtype=float)   # thickest point, layer coords
+    img = q[None, :] + sc.layer_disp(0)                                   # moves with the layer
+    img = img - np.floor((img.mean(axis=0) - 32.0) / 128.0 + 0.5) * 128.0  # the same core, nearest the frame
+    sc.target_ground = (img - sc.terrain_disp)[None]
+    sc.target_peak = np.array([12.0])
+    r = L.render_scene(sc)
+    assert float(lay.tau_scale * (g.max() - lay.threshold)) > 6.0
+    assert r.target_transmittance.max() < 1.0 / 12.0
+    assert r.truth.shape[0] == 0 and r.mask.max() == 0
+
+
+def test_two_targets_that_cross():
+    """Crossing targets: both own the voxels where they meet, and the mask is their union."""
+    cfg = small_config(cloud__layer_count_probs=[1.0, 0.0, 0.0])
+    sc = L.build_scene(cfg, 0)
+    t = np.arange(cfg.n_frames, dtype=float)
+    a = np.stack([20.0 + 1.5 * t, 20.0 + 1.5 * t], axis=1)
+    b = np.stack([20.0 + 1.5 * t, 42.5 - 1.5 * t], axis=1)    # meets a at frame 7.5
+    sc.target_ground = np.stack([a, b]) - sc.terrain_disp[None]
+    sc.target_peak = np.array([8.0, 8.0])
+    r = L.render_scene(sc, POINTS_ONLY)
+    tr = r.truth
+    keys = {}
+    for row in tr:
+        keys.setdefault((int(row[0]), int(row[1]), int(row[2])), set()).add(int(row[3]))
+    shared = [k for k, v in keys.items() if v == {0, 1}]
+    assert shared, "the two tracks must share truth voxels where they cross"
+    assert all(7 <= k[0] <= 8 for k in shared)
+    m = np.zeros_like(r.mask)
+    m[tr[:, 0], tr[:, 1], tr[:, 2]] = 255
+    np.testing.assert_array_equal(m, r.mask)
+
+
+# ---------------------------------------------------------------------------
+# Records and files
+# ---------------------------------------------------------------------------
+
+def test_record_round_trip_and_layout(tmp_path):
+    """Files are named as the swarm sets' are; the record loads without pickles and is consistent."""
+    cfg = small_config()
+    info = L.generate_scene_files(cfg, 0, tmp_path)
+    vol_p, msk_p, rec_p = L.scene_paths(tmp_path, 0, 1)
+    assert vol_p.name == "vid0_1.npy" and msk_p.name == "vid0_1_mask.npy" and rec_p.name == "vid0_1.npz"
+    vol, msk = np.load(vol_p), np.load(msk_p)
+    rec = L.load_scene_record(rec_p)
+    assert vol.dtype == np.uint16 and msk.dtype == np.uint8 and vol.shape == msk.shape == (16, 64, 64)
+    assert set(np.unique(msk)) <= {0, 255}
+    n = rec["target_pos_image"].shape[0]
+    assert n == info["n_targets"] and rec["target_peak_sigma"].shape == (n,)
+    assert rec["truth_target"].max() < n
+    m = np.zeros_like(msk)
+    m[rec["truth_t"], rec["truth_y"], rec["truth_x"]] = 255
+    np.testing.assert_array_equal(m, msk)
+    assert list(rec["path_kind_names"]) == list(PATH_KINDS)
+    assert int(rec["label"]) == 1 and int(rec["idx"]) == 0

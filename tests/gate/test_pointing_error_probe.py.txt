@@ -1,0 +1,158 @@
+"""The pointing-error diagnostic run (``scripts/data/probe_pointing_error.py``, brief_0019 section 4.3).
+
+The diagnostic run adds three kinds of error to a scene's pointing path: a
+constant offset, a drift growing linearly over the scene, and jitter drawn
+anew each frame. These tests hold each to the path it states, show that a
+constant offset leaves the alignment's input unchanged, and run one small
+target-following scene (rate-tracked pointing) through the diagnostic run
+(the 192 x 192 x 32 scene of
+``test_write_front_end_residuals``, large enough for the alignment's 64 px
+tiles).
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import math
+import sys
+
+import numpy as np
+import pytest
+
+from localizer.gate import pointed_front_end as pf
+from localizer.synth import layered as L
+from localizer.synth import layered_chips as C
+
+from tests.synth.layered_helpers import REPO, tracked_small_config
+
+SCRIPTS = REPO / "scripts" / "data"
+CONFIG = REPO / "configs" / "data" / "stand_in_pointing_error.yaml"
+SCENE_CFG = dict(image_size=[192, 192], n_frames=32, render__field_period_px=512,
+                 cloud__layer_count_probs=[1.0, 0.0, 0.0], targets__chip_size=64)
+"""test_write_front_end_residuals' small target-following, cloud-free scene."""
+
+
+def _module(name: str):
+    """A script under ``scripts/data/`` as a module, registered under its name for worker processes."""
+    sys.path.insert(0, str(SCRIPTS))
+    if name in sys.modules:
+        return sys.modules[name]
+    spec = importlib.util.spec_from_file_location(name, SCRIPTS / f"{name}.py")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _path(n_t: int = 64) -> np.ndarray:
+    """A target-following scene's pointing path: a straight line of 4 px/frame at 0.6 rad, zero at frame 0,
+    ``(T, 2)`` px."""
+    t = np.arange(n_t, dtype=np.float64)
+    return np.stack([4.0 * math.sin(0.6) * t, 4.0 * math.cos(0.6) * t], axis=1)
+
+
+def test_shipped_config_loads_with_two_sizes_a_kind():
+    """The shipped config names each kind at two sizes and the line between aligned and not at 1 px."""
+    m = _module("probe_pointing_error")
+    cfg = m.load_probe_config(CONFIG)
+    assert all(len(cfg["errors"][k]) == 2 for k in m.KINDS)
+    assert cfg["aligned_below_px"] == 1.0
+
+
+def test_bad_config_is_refused(tmp_path):
+    """A config missing a kind is refused, naming the kinds."""
+    m = _module("probe_pointing_error")
+    p = tmp_path / "bad.yaml"
+    p.write_text("seed: 1\ndirection_deg: 0\nerrors: {offset: [1, 2], drift: [1, 2]}\n"
+                 "aligned_below_px: 1.0\nfine_below_px: 0.1\n")
+    with pytest.raises(ValueError, match="errors must name"):
+        m.load_probe_config(p)
+
+
+def test_offset_is_the_same_vector_in_every_frame():
+    """``offset_path - p`` is ``size * (sin a, cos a)`` in every frame (exact to float64 rounding, 1e-12 px)."""
+    m = _module("probe_pointing_error")
+    p = _path()
+    d = m.offset_path(p, 16.0, 30.0) - p
+    want = 16.0 * np.array([0.5, math.sqrt(3.0) / 2.0])
+    np.testing.assert_allclose(d, np.broadcast_to(want, d.shape), rtol=0, atol=1e-12)
+
+
+def test_drift_grows_linearly_from_zero_to_its_size():
+    """``drift_path - p`` is 0 at frame 0, ``size`` long at the last frame, along the direction, with equal steps."""
+    m = _module("probe_pointing_error")
+    p = _path()
+    d = m.drift_path(p, 16.0, 30.0) - p
+    np.testing.assert_allclose(d[0], 0.0, rtol=0, atol=1e-12)
+    assert np.linalg.norm(d[-1]) == pytest.approx(16.0, abs=1e-12)
+    np.testing.assert_allclose(np.diff(d, axis=0), np.broadcast_to(d[-1] / (p.shape[0] - 1), (p.shape[0] - 1, 2)),
+                               rtol=0, atol=1e-12)
+    np.testing.assert_allclose(d[-1] / 16.0, [0.5, math.sqrt(3.0) / 2.0], rtol=0, atol=1e-12)
+
+
+def test_jitter_is_new_each_frame_seeded_and_of_its_size():
+    """Jitter: the same case's stream gives the same path; frames differ; std per axis near sigma, mean near 0.
+
+    Over 20 000 frames the sample std of a normal is within 1 percent of
+    sigma (its standard error is sigma / sqrt(2 n) = 0.5 percent), and the
+    mean within 0.05 sigma (standard error 0.007 sigma); adjacent frames'
+    errors correlate under 0.05 (standard error 0.007).
+    """
+    m = _module("probe_pointing_error")
+    p = _path(20000)
+    a = m.jitter_path(p, 2.0, m.case_rng(7, 3, 2, 1)) - p
+    b = m.jitter_path(p, 2.0, m.case_rng(7, 3, 2, 1)) - p
+    c = m.jitter_path(p, 2.0, m.case_rng(7, 4, 2, 1)) - p
+    assert np.array_equal(a, b) and not np.array_equal(a, c)
+    np.testing.assert_allclose(a.std(axis=0), 2.0, rtol=0.01)
+    assert np.all(np.abs(a.mean(axis=0)) < 0.1)
+    for k in range(2):
+        assert abs(np.corrcoef(a[:-1, k], a[1:, k])[0, 1]) < 0.05
+
+
+def test_constant_offset_leaves_the_alignment_input_unchanged():
+    """The alignment reads ``p(t) - p(ref)`` (``pointing_shifts``), so an offset path gives the same shifts to 1e-12 px."""
+    m = _module("probe_pointing_error")
+    p = _path()
+    np.testing.assert_allclose(pf.pointing_shifts(m.offset_path(p, 16.0, 30.0), 32), pf.pointing_shifts(p, 32),
+                               rtol=0, atol=1e-12)
+
+
+def test_cases_of_a_followed_and_of_an_unfollowed_scene():
+    """A target-following scene gets exact, none and each kind at each size; an unfollowed one the exact path alone."""
+    m = _module("probe_pointing_error")
+    cfg = m.load_probe_config(CONFIG)
+    p = _path()
+    got = m.cases(p, 5, True, cfg)
+    names = [c[0] for c in got]
+    assert names[:2] == ["exact", "none"] and len(names) == 2 + 2 * len(m.KINDS)
+    assert np.array_equal(got[0][3], p) and not got[1][3].any()
+    for name, kind, size, q in got[2:]:
+        assert name == f"{kind}_{size:g}" and size in cfg["errors"][kind]
+    assert [c[0] for c in m.cases(np.zeros((64, 2)), 5, False, cfg)] == ["exact"]
+
+
+def test_probe_on_a_small_tracked_scene(tmp_path):
+    """On a small cloud-free target-following scene the exact path registers the frames to under 1 px and every case is scored or refused.
+
+    The scene's whole terrain travel is the followed target's, about 1 px a
+    frame over 32 frames; the exact path's error is the alignment's own,
+    hundredths of a px on a cloud-free scene (``test_pointed_front_end``).
+    """
+    m = _module("probe_pointing_error")
+    cfg = m.load_probe_config(CONFIG)
+    src = tmp_path / "scenes"
+    L.generate_scene_files(tracked_small_config(**SCENE_CFG), 2, src)
+    label = C.source_label(src, 2)
+    out = m.probe_scene((str(src), 2, label, cfg, str(REPO / "configs/gate/sensor_artifacts.yaml"),
+                         str(REPO / "configs/gate/terrain_alignment.yaml")))
+    assert out["mode"] == "tracked"
+    assert set(out["cases"]) == {c[0] for c in m.cases(np.zeros((32, 2)), 2, True, cfg)}
+    assert out["cases"]["exact"]["aligned"] and out["cases"]["exact"]["rms_px"] < 1.0
+    for name, r in out["cases"].items():
+        assert (r["rms_px"] is not None) != (r["error"] is not None), name
+    # An offset changes no input of the alignment, so its error is the exact path's (to 1e-9 px).
+    for size in cfg["errors"]["offset"]:
+        assert out["cases"][f"offset_{size:g}"]["rms_px"] == pytest.approx(out["cases"]["exact"]["rms_px"], abs=1e-9)
+    s = m.summarize([out])
+    assert s["tracked/exact"]["aligned"] == 1

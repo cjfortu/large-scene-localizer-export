@@ -1,0 +1,607 @@
+"""The scene-set checker (``scripts/data/check_scene_set.py``): a valid set passes, each departure is named.
+
+The valid set is eight small scenes from the layered generator (64 x 64 x 16,
+``tests/synth/layered_helpers.py``): scenes 0 to 3 ground-stabilized and 4 to
+7 target-following, 3 and 7 absent, in a folder named as their dataset. The
+checker is told the small size (``--frames 16 --size 64 64``), a chip config
+whose 4 x 16 px grid tiles 64 px, and an alignment config whose seed tile is
+16 px, since the shipped 64 px tile does not fit in the ground a small
+target-following scene's frames share. Each departure test copies the valid set, breaks one
+thing, and asserts the exit status and that the message names the contract
+item. A last test runs the checker on scenes 0 to 3 of the real
+``layered_v2_512x512x64`` under the shipped contract.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import importlib.util
+import json
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+import numpy as np
+import pytest
+import yaml
+
+from localizer.synth import layered as L
+
+from tests.synth.layered_helpers import REPO, small_config, tracked_small_config
+
+SCRIPT = REPO / "scripts" / "data" / "check_scene_set.py"
+DATASET = "layered_test"   # small_dict's dataset name; the set's folder carries it so no name warning arises
+N_GS, N_TRACKED = 4, 4     # scenes 0-3 ground-stabilized, 4-7 target-following; idx % 4 == 3 is absent in both
+PRESENT_GS, PRESENT_TRACKED, ABSENT_GS = 0, 4, 3
+
+REAL_SET = "layered_v2_512x512x64"
+_real_root = os.environ.get("LSL_DATA_ROOT")
+REAL_DIR = Path(_real_root) / REAL_SET if _real_root else None
+
+
+def _load_checker():
+    """Import the script as a module so its functions and ``main`` run in-process."""
+    spec = importlib.util.spec_from_file_location("check_scene_set", SCRIPT)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["check_scene_set"] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+css = _load_checker()
+
+
+@pytest.fixture(scope="module")
+def small_configs(tmp_path_factory) -> dict:
+    """A chip config tiling 64 px (4 cells of 16 px) and the shipped alignment config with 16 px and 8 px tiles."""
+    d = tmp_path_factory.mktemp("configs")
+    chip = {"dataset": f"{DATASET}_chips", "source_dataset": DATASET, "chip_seed": 1, "cells_per_side": 4,
+            "chip_px": 16, "followed_cell_probability": 0.5}
+    (d / "chips.yaml").write_text(yaml.safe_dump(chip))
+    with open(REPO / "configs" / "gate" / "terrain_alignment.yaml") as fh:
+        al = yaml.safe_load(fh)
+    al["coarse_tile_px"], al["fine_tile_px"] = 16, 8
+    (d / "alignment.yaml").write_text(yaml.safe_dump(al))
+    return {"chip": str(d / "chips.yaml"), "alignment": str(d / "alignment.yaml")}
+
+
+@pytest.fixture(scope="module")
+def valid_set(tmp_path_factory) -> Path:
+    """Eight generator scenes, four ground-stabilized and four target-following, written once for the module."""
+    root = tmp_path_factory.mktemp("sets") / DATASET
+    gs, tr = small_config(), tracked_small_config()
+    for i in range(N_GS):
+        L.generate_scene_files(gs, i, root)
+    for i in range(N_GS, N_GS + N_TRACKED):
+        L.generate_scene_files(tr, i, root)
+    return root
+
+
+@pytest.fixture()
+def scene_set(valid_set, tmp_path) -> Path:
+    """A fresh copy of the valid set that a test may break."""
+    dst = tmp_path / DATASET
+    shutil.copytree(valid_set, dst)
+    return dst
+
+
+def run(data_dir: Path, cfgs: dict, capsys, *extra: str) -> tuple[int, str]:
+    """Run the checker in-process on a small set; return ``(exit status, stdout)``."""
+    argv = ["--data-dir", str(data_dir), "--frames", "16", "--size", "64", "64",
+            "--chip-config", cfgs["chip"], "--alignment-config", cfgs["alignment"], *extra]
+    status = css.main(argv)
+    return status, capsys.readouterr().out
+
+
+def stem_of(root: Path, idx: int) -> str:
+    """``vid{idx}_{label}`` of the scene's record."""
+    return next((root / "scene_meta").glob(f"vid{idx}_*.npz")).stem
+
+
+def edit_record(root: Path, idx: int, **changes) -> None:
+    """Rewrite a scene's record with fields changed (a value) or removed (``None``)."""
+    path = root / "scene_meta" / f"{stem_of(root, idx)}.npz"
+    rec = L.load_scene_record(path)
+    for k, v in changes.items():
+        if v is None:
+            rec.pop(k)
+        else:
+            rec[k] = np.asarray(v)
+    L.save_npz_deterministic(path, rec)
+
+
+def load(root: Path, kind: str, idx: int) -> tuple[Path, np.ndarray]:
+    """Path and array of one of a scene's ``.npy`` files: ``volume``, ``mask`` or ``pointing``."""
+    stem = stem_of(root, idx)
+    path = {"volume": root / "data_all" / f"{stem}.npy", "mask": root / "label_msk" / f"{stem}_mask.npy",
+            "pointing": root / "pointing" / f"{stem}.npy"}[kind]
+    return path, np.load(path)
+
+
+def assert_item(out: str, level: str, item: str) -> None:
+    """The report holds a line of this level naming this contract item, with the item's words."""
+    tag = f"{level} [{item}: {css.ITEMS[item]}]"
+    assert tag in out, f"no {tag!r} in:\n{out}"
+
+
+# ---------------------------------------------------------------------------
+# The valid set, and what the contract is read from
+# ---------------------------------------------------------------------------
+
+def test_valid_set_passes_clean(valid_set, small_configs, capsys):
+    """Every scene of a generator-made set passes with no finding at all, values read."""
+    status, out = run(valid_set, small_configs, capsys)
+    assert status == 0, out
+    assert "checked 8 scenes: 0 failed, 0 with warnings only, 8 clean; set: 0 failures, 0 warnings" in out
+    assert " FAIL " not in out and " WARN " not in out
+
+
+def test_valid_set_has_both_modes_and_labels(valid_set):
+    """The fixture holds what the checks need: present and absent scenes, ground-stabilized and target-following ones."""
+    modes = {str(L.load_scene_record(p)["mode"]) for p in (valid_set / "scene_meta").glob("*.npz")}
+    assert modes == {"ground_stabilized", "tracked"}
+    assert stem_of(valid_set, ABSENT_GS).endswith("_0") and stem_of(valid_set, PRESENT_TRACKED).endswith("_1")
+    p = np.load(valid_set / "pointing" / f"{stem_of(valid_set, PRESENT_TRACKED)}.npy")
+    assert np.any(p != 0)
+
+
+def test_checker_changes_nothing(scene_set, small_configs, capsys):
+    """Every file's bytes and modification time are the same after a run, values read."""
+    def snapshot() -> dict:
+        """Path -> (sha256, modification time in ns) of every file of the set."""
+        return {str(p): (hashlib.sha256(p.read_bytes()).hexdigest(), p.stat().st_mtime_ns)
+                for p in sorted(scene_set.rglob("*")) if p.is_file()}
+    before = snapshot()
+    run(scene_set, small_configs, capsys)
+    assert snapshot() == before
+
+
+def test_parse_indices():
+    """Ranges and lists, sorted without repeats; a malformed part raises naming it."""
+    assert css.parse_indices("0-3,2,7") == [0, 1, 2, 3, 7]
+    with pytest.raises(ValueError, match="'a'"):
+        css.parse_indices("0-3,a")
+    with pytest.raises(ValueError, match="hi < lo"):
+        css.parse_indices("5-2")
+
+
+def test_shipped_contract_matches_the_shipped_configs():
+    """With no replacement the contract is 64 frames of 512 x 512 px, a 4 x 128 px grid, 16 counts of read noise."""
+    a = css.build_parser().parse_args(["--data-dir", "."])
+    c, _ = css.build_contract(a)
+    assert (c.frames, c.height, c.width) == (64, 512, 512)
+    assert (c.cells_per_side, c.chip_px, c.coarse_tile_px, c.reference_index) == (4, 128, 64, 32)
+    assert c.read_noise_counts == 16.0 and c.volume_dtypes == ("uint16",) and c.mask_values == (0, 255)
+    assert css.check_contract_config(c) == []
+
+
+@pytest.mark.parametrize("frames,size,item", [(24, 512, "set.frames"), (8, 512, "set.frames"),
+                                              (64, 384, "set.size")])
+def test_contract_sizes_the_path_cannot_take(frames, size, item):
+    """A frame count off the model's multiple of 16 or under the alignment's 16 frames, or a scene the grid does not tile, fails."""
+    a = css.build_parser().parse_args(["--data-dir", ".", "--frames", str(frames), "--size", str(size), str(size)])
+    c, _ = css.build_contract(a)
+    assert item in [x["item"] for x in css.check_contract_config(c) if x["level"] == css.FAIL]
+
+
+# ---------------------------------------------------------------------------
+# Files and the set
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("kind,folder,suffix", [("volume", "data_all", ".npy"), ("mask", "label_msk", "_mask.npy"),
+                                                ("pointing", "pointing", ".npy")])
+def test_missing_file_fails(scene_set, small_configs, capsys, kind, folder, suffix):
+    """A scene without its volume, mask or pointing file fails on that file."""
+    (scene_set / folder / f"{stem_of(scene_set, PRESENT_GS)}{suffix}").unlink()
+    status, out = run(scene_set, small_configs, capsys)
+    assert status == 1
+    assert_item(out, "FAIL", f"file.{kind}")
+
+
+def test_missing_record_is_a_missing_index(scene_set, small_configs, capsys):
+    """A scene without its record is an index the range lacks; its other files are orphans (a warning)."""
+    (scene_set / "scene_meta" / f"{stem_of(scene_set, 2)}.npz").unlink()
+    status, out = run(scene_set, small_configs, capsys)
+    assert status == 1
+    assert_item(out, "FAIL", "set.index")
+    assert_item(out, "WARN", "set.orphan")
+
+
+def test_unreadable_record_fails(scene_set, small_configs, capsys):
+    """A record that is not an ``.npz`` fails on the record file."""
+    (scene_set / "scene_meta" / f"{stem_of(scene_set, 1)}.npz").write_bytes(b"not a zip")
+    status, out = run(scene_set, small_configs, capsys)
+    assert status == 1
+    assert_item(out, "FAIL", "file.record")
+
+
+def test_missing_folder_fails(scene_set, small_configs, capsys):
+    """A set without one of the four folders fails on the layout."""
+    shutil.rmtree(scene_set / "pointing")
+    status, out = run(scene_set, small_configs, capsys)
+    assert status == 1
+    assert_item(out, "FAIL", "set.layout")
+
+
+def test_duplicate_index_fails(scene_set, small_configs, capsys):
+    """An index with records under both labels fails."""
+    stem = stem_of(scene_set, 1)
+    shutil.copy(scene_set / "scene_meta" / f"{stem}.npz", scene_set / "scene_meta" / "vid1_0.npz")
+    status, out = run(scene_set, small_configs, capsys)
+    assert status == 1
+    assert_item(out, "FAIL", "set.index")
+
+
+def test_name_off_the_pattern_fails_in_scene_meta(scene_set, small_configs, capsys):
+    """A stray file in scene_meta fails (the cutter counts its records); in data_all it is a warning."""
+    (scene_set / "data_all" / "notes.txt").write_text("x")
+    status, out = run(scene_set, small_configs, capsys)
+    assert status == 0
+    assert_item(out, "WARN", "set.names")
+    (scene_set / "scene_meta" / "vid1_1 copy.npz").write_bytes(b"")
+    status, out = run(scene_set, small_configs, capsys)
+    assert status == 1
+    assert_item(out, "FAIL", "set.names")
+
+
+def test_indices_outside_the_set_fail(scene_set, small_configs, capsys):
+    """An index range past the set's last scene names the missing indices."""
+    status, out = run(scene_set, small_configs, capsys, "--indices", "6-9")
+    assert status == 1
+    assert_item(out, "FAIL", "set.index")
+    assert "first 8" in out
+
+
+# ---------------------------------------------------------------------------
+# Volume and mask
+# ---------------------------------------------------------------------------
+
+def test_volume_of_another_type_fails(scene_set, small_configs, capsys):
+    """A float volume fails on its type under the shipped contract (uint16 counts)."""
+    path, v = load(scene_set, "volume", PRESENT_GS)
+    np.save(path, v.astype(np.float32))
+    status, out = run(scene_set, small_configs, capsys)
+    assert status == 1
+    assert_item(out, "FAIL", "volume.dtype")
+
+
+def test_float_volume_allowed_but_nan_fails(scene_set, small_configs, capsys):
+    """With float32 allowed a finite float volume passes, and one NaN voxel fails on the values."""
+    path, v = load(scene_set, "volume", PRESENT_GS)
+    f = v.astype(np.float32)
+    np.save(path, f)
+    status, out = run(scene_set, small_configs, capsys, "--volume-dtypes", "uint16", "float32")
+    assert status == 0, out
+    f[3, 10, 10] = np.nan
+    np.save(path, f)
+    status, out = run(scene_set, small_configs, capsys, "--volume-dtypes", "uint16", "float32")
+    assert status == 1
+    assert_item(out, "FAIL", "volume.values")
+    assert "1 non-finite" in out
+
+
+def test_volume_in_another_axis_order_fails(scene_set, small_configs, capsys):
+    """A volume stored (H, W, T) fails on its shape."""
+    path, v = load(scene_set, "volume", PRESENT_GS)
+    np.save(path, np.ascontiguousarray(np.moveaxis(v, 0, -1)))
+    status, out = run(scene_set, small_configs, capsys)
+    assert status == 1
+    assert_item(out, "FAIL", "volume.shape")
+    assert "(64, 64, 16)" in out
+
+
+def test_saturated_volume_warns(scene_set, small_configs, capsys):
+    """Voxels at 65535 are a warning (clipped light), not a failure."""
+    path, v = load(scene_set, "volume", PRESENT_GS)
+    v[0, 5, 5] = np.iinfo(np.uint16).max
+    np.save(path, v)
+    status, out = run(scene_set, small_configs, capsys)
+    assert status == 0
+    assert_item(out, "WARN", "volume.saturated")
+
+
+def test_mask_shape_differs_from_volume(scene_set, small_configs, capsys):
+    """A mask cropped one column short of its volume fails."""
+    path, m = load(scene_set, "mask", PRESENT_GS)
+    np.save(path, np.ascontiguousarray(m[:, :, :-1]))
+    status, out = run(scene_set, small_configs, capsys)
+    assert status == 1
+    assert_item(out, "FAIL", "mask.shape")
+
+
+def test_mask_of_another_type_fails(scene_set, small_configs, capsys):
+    """A uint16 mask fails on its type."""
+    path, m = load(scene_set, "mask", PRESENT_GS)
+    np.save(path, m.astype(np.uint16))
+    status, out = run(scene_set, small_configs, capsys)
+    assert status == 1
+    assert_item(out, "FAIL", "mask.dtype")
+
+
+def test_mask_values_outside_the_contract_fail(scene_set, small_configs, capsys):
+    """A 0/1 mask fails on its values; ``--headers-only`` leaves that check out and passes."""
+    path, m = load(scene_set, "mask", PRESENT_GS)
+    np.save(path, (m > 0).astype(np.uint8))
+    status, out = run(scene_set, small_configs, capsys)
+    assert status == 1
+    assert_item(out, "FAIL", "mask.values")
+    status, out = run(scene_set, small_configs, capsys, "--headers-only")
+    assert status == 0 and "(headers only)" in out
+
+
+def test_mask_and_truth_list_disagree(scene_set, small_configs, capsys):
+    """One ground-truth voxel cleared from the mask but kept in the record's ground-truth list fails."""
+    path, m = load(scene_set, "mask", PRESENT_GS)
+    t, y, x = (int(v[0]) for v in np.nonzero(m))
+    m[t, y, x] = 0
+    np.save(path, m)
+    status, out = run(scene_set, small_configs, capsys)
+    assert status == 1
+    assert_item(out, "FAIL", "mask.truth_list")
+    assert "0 only in the mask, 1 only in the record" in out
+
+
+def test_label_in_the_name_disagrees_with_mask_and_record(scene_set, small_configs, capsys):
+    """A present scene filed under label 0 fails on the mask and the ground-truth list, and warns on the record's label."""
+    old = stem_of(scene_set, PRESENT_GS)
+    new = old[:-1] + "0"
+    for folder, suffix in (("data_all", ".npy"), ("label_msk", "_mask.npy"), ("pointing", ".npy"),
+                           ("scene_meta", ".npz")):
+        (scene_set / folder / f"{old}{suffix}").rename(scene_set / folder / f"{new}{suffix}")
+    status, out = run(scene_set, small_configs, capsys)
+    assert status == 1
+    assert_item(out, "FAIL", "record.label")
+    assert_item(out, "FAIL", "mask.label")
+    assert_item(out, "WARN", "record.name")
+
+
+# ---------------------------------------------------------------------------
+# The record
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("key", ["los_displacement_px", "terrain_displacement_px", "mode", "n_layers",
+                                 "followed_target", "config_json", "read_noise_counts", "target_pos_image",
+                                 "truth_t", "truth_target", "target_peak_sigma", "target_transmittance",
+                                 "target_mean_speed", "hot_pixel_pos", "hit_t", "hit_pos"])
+def test_record_without_a_read_field_fails(scene_set, small_configs, capsys, key):
+    """Every field a step reads is required: without it that step raises a KeyError."""
+    edit_record(scene_set, PRESENT_TRACKED, **{key: None})
+    status, out = run(scene_set, small_configs, capsys)
+    assert status == 1
+    assert_item(out, "FAIL", "record.field")
+    assert f"no field {key!r}" in out
+
+
+def test_record_without_an_unread_field_passes(scene_set, small_configs, capsys):
+    """A field the generator writes and no step reads (the cloud's velocities) may be left out."""
+    edit_record(scene_set, PRESENT_TRACKED, cloud_velocity=None, jitter_px=None, follow_fallback=None)
+    status, out = run(scene_set, small_configs, capsys)
+    assert status == 0, out
+
+
+def test_target_positions_in_another_axis_order_fail_on_shape(scene_set, small_configs, capsys):
+    """target_pos_image stored (T, N, 2) fails: the scorer's reshape would read it as other targets."""
+    rec = L.load_scene_record(scene_set / "scene_meta" / f"{stem_of(scene_set, PRESENT_GS)}.npz")
+    edit_record(scene_set, PRESENT_GS, target_pos_image=np.ascontiguousarray(np.swapaxes(rec["target_pos_image"], 0, 1)))
+    status, out = run(scene_set, small_configs, capsys)
+    assert status == 1
+    assert_item(out, "FAIL", "record.field")
+
+
+def test_target_positions_as_col_row_fail(scene_set, small_configs, capsys):
+    """Positions written (col, row) lie away from their ground-truth voxels and fail."""
+    rec = L.load_scene_record(scene_set / "scene_meta" / f"{stem_of(scene_set, PRESENT_GS)}.npz")
+    edit_record(scene_set, PRESENT_GS, target_pos_image=rec["target_pos_image"][..., ::-1].copy())
+    status, out = run(scene_set, small_configs, capsys)
+    assert status == 1
+    assert_item(out, "FAIL", "record.truth_position")
+
+
+def test_truth_list_outside_the_scene_fails(scene_set, small_configs, capsys):
+    """A ground-truth row of 64 in a 64 px scene fails."""
+    rec = L.load_scene_record(scene_set / "scene_meta" / f"{stem_of(scene_set, PRESENT_GS)}.npz")
+    y = rec["truth_y"].copy()
+    y[0] = 64
+    edit_record(scene_set, PRESENT_GS, truth_y=y)
+    status, out = run(scene_set, small_configs, capsys)
+    assert status == 1
+    assert_item(out, "FAIL", "record.truth")
+
+
+def test_mode_outside_the_two_fails(scene_set, small_configs, capsys):
+    """A mode the cutter and the scorer do not know fails."""
+    edit_record(scene_set, PRESENT_GS, mode="rate_tracked")
+    status, out = run(scene_set, small_configs, capsys)
+    assert status == 1
+    assert_item(out, "FAIL", "record.mode")
+
+
+def test_followed_target_outside_the_targets_fails(scene_set, small_configs, capsys):
+    """A followed target index past the scene's targets fails."""
+    edit_record(scene_set, PRESENT_TRACKED, followed_target=np.int64(99))
+    status, out = run(scene_set, small_configs, capsys)
+    assert status == 1
+    assert_item(out, "FAIL", "record.followed_target")
+
+
+def test_read_noise_differs_from_the_configs(scene_set, small_configs, capsys):
+    """A record at 10 counts fails against the configs' 16; told 10 counts, the checker fails the configs instead."""
+    for i in range(N_GS + N_TRACKED):
+        edit_record(scene_set, i, read_noise_counts=np.float64(10.0))
+    status, out = run(scene_set, small_configs, capsys)
+    assert status == 1
+    assert_item(out, "FAIL", "record.read_noise")
+    status, out = run(scene_set, small_configs, capsys, "--read-noise-counts", "10")
+    assert status == 1
+    assert "record.read_noise" not in out
+    assert_item(out, "FAIL", "set.read_noise_configs")
+    assert "configs/gate/front_end_arms.yaml holds read_noise_counts 16" in out
+
+
+def test_config_json_without_dataset_or_image_size(scene_set, small_configs, capsys):
+    """No dataset name fails (the cutters read it); no image_size fails for a scene that is not 512 px."""
+    rec = L.load_scene_record(scene_set / "scene_meta" / f"{stem_of(scene_set, PRESENT_GS)}.npz")
+    cfg = json.loads(str(rec["config_json"]))
+    cfg.pop("image_size")
+    edit_record(scene_set, PRESENT_GS, config_json=json.dumps(cfg))
+    status, out = run(scene_set, small_configs, capsys)
+    assert status == 1
+    assert_item(out, "FAIL", "record.image_size")
+    cfg.pop("dataset")
+    edit_record(scene_set, PRESENT_GS, config_json=json.dumps(cfg))
+    status, out = run(scene_set, small_configs, capsys)
+    assert_item(out, "FAIL", "record.config_json")
+
+
+def test_dataset_name(scene_set, small_configs, capsys):
+    """``--dataset-name`` other than the records' fails; a folder named otherwise is a warning."""
+    status, out = run(scene_set, small_configs, capsys, "--dataset-name", "other")
+    assert status == 1
+    assert_item(out, "FAIL", "record.dataset")
+    moved = scene_set.parent / "renamed"
+    scene_set.rename(moved)
+    status, out = run(moved, small_configs, capsys)
+    assert status == 0
+    assert_item(out, "WARN", "set.dataset")
+
+
+@pytest.mark.parametrize("change,item", [({"n_layers": np.int64(5)}, "record.n_layers"),
+                                         ({"terrain_displacement_px": np.zeros((16, 2))},
+                                          "record.terrain_displacement")])
+def test_breakdown_only_values_warn(scene_set, small_configs, capsys, change, item):
+    """A layer count outside 0 to 2, or no recorded terrain motion, loses a breakdown and only warns."""
+    edit_record(scene_set, PRESENT_GS, **change)
+    status, out = run(scene_set, small_configs, capsys)
+    assert status == 0
+    assert_item(out, "WARN", item)
+    assert "1 with warnings only" in out
+
+
+def test_unknown_light_warns(scene_set, small_configs, capsys):
+    """A target peak signal of NaN (an injection that does not know it) loses the breakdown by peak signal and only
+    warns."""
+    rec = L.load_scene_record(scene_set / "scene_meta" / f"{stem_of(scene_set, PRESENT_GS)}.npz")
+    edit_record(scene_set, PRESENT_GS, target_peak_sigma=np.full_like(rec["target_peak_sigma"], np.nan))
+    status, out = run(scene_set, small_configs, capsys)
+    assert status == 0
+    assert_item(out, "WARN", "record.light")
+
+
+# ---------------------------------------------------------------------------
+# The pointing file
+# ---------------------------------------------------------------------------
+
+def test_pointing_of_a_followed_scene_with_a_frame_short_fails(scene_set, small_configs, capsys):
+    """A target-following scene's pointing file of T - 1 rows fails on its shape."""
+    path, p = load(scene_set, "pointing", PRESENT_TRACKED)
+    np.save(path, p[:-1])
+    status, out = run(scene_set, small_configs, capsys)
+    assert status == 1
+    assert_item(out, "FAIL", "pointing.shape")
+
+
+def test_pointing_of_bool_type_fails(scene_set, small_configs, capsys):
+    """A bool pointing file fails (``check_pointing`` raises on it)."""
+    path, p = load(scene_set, "pointing", PRESENT_TRACKED)
+    np.save(path, p != 0)
+    status, out = run(scene_set, small_configs, capsys)
+    assert status == 1
+    assert_item(out, "FAIL", "pointing.dtype")
+
+
+def test_pointing_of_float32_warns(scene_set, small_configs, capsys):
+    """A float32 path equal to its record is a warning: the front end casts it to float64."""
+    path, p = load(scene_set, "pointing", PRESENT_TRACKED)
+    p32 = p.astype(np.float32)
+    np.save(path, p32)
+    edit_record(scene_set, PRESENT_TRACKED, los_displacement_px=p32.astype(np.float64))
+    status, out = run(scene_set, small_configs, capsys)
+    assert status == 0, out
+    assert_item(out, "WARN", "pointing.dtype")
+
+
+def test_pointing_differs_from_the_record(scene_set, small_configs, capsys):
+    """A pointing file of the opposite sign to the record's path fails."""
+    path, p = load(scene_set, "pointing", PRESENT_TRACKED)
+    np.save(path, -p)
+    status, out = run(scene_set, small_configs, capsys)
+    assert status == 1
+    assert_item(out, "FAIL", "pointing.record")
+
+
+def test_pointing_with_nan_fails(scene_set, small_configs, capsys):
+    """A NaN in the path fails."""
+    path, p = load(scene_set, "pointing", PRESENT_TRACKED)
+    p[5, 0] = np.nan
+    np.save(path, p)
+    status, out = run(scene_set, small_configs, capsys)
+    assert status == 1
+    assert_item(out, "FAIL", "pointing.values")
+
+
+def test_pointing_that_leaves_no_shared_ground_fails(scene_set, small_configs, capsys):
+    """A path of 4 px a frame over 16 frames leaves 4 px of a 64 px scene that every frame sees: under one tile."""
+    path, p = load(scene_set, "pointing", PRESENT_TRACKED)
+    q = np.zeros_like(p)
+    q[:, 0] = 4.0 * np.arange(p.shape[0])
+    np.save(path, q)
+    edit_record(scene_set, PRESENT_TRACKED, los_displacement_px=q)
+    status, out = run(scene_set, small_configs, capsys)
+    assert status == 1
+    assert_item(out, "FAIL", "pointing.reach")
+
+
+def test_moving_path_in_a_held_scene_warns(scene_set, small_configs, capsys):
+    """A ground-stabilized scene whose path moves by 1 px is a warning: the front end follows the path."""
+    path, p = load(scene_set, "pointing", PRESENT_GS)
+    q = np.zeros_like(p)
+    q[8:, 1] = 1.0
+    np.save(path, q)
+    edit_record(scene_set, PRESENT_GS, los_displacement_px=q)
+    status, out = run(scene_set, small_configs, capsys)
+    assert status == 0
+    assert_item(out, "WARN", "pointing.mode")
+
+
+# ---------------------------------------------------------------------------
+# Workers, the JSON report, the command
+# ---------------------------------------------------------------------------
+
+def test_workers_and_json_report(scene_set, small_configs, capsys, tmp_path):
+    """Two workers report what one does; the JSON holds every scene's findings and the counts."""
+    path, m = load(scene_set, "mask", PRESENT_GS)
+    np.save(path, (m > 0).astype(np.uint8))
+    j1, j2 = tmp_path / "one.json", tmp_path / "two.json"
+    s1, _ = run(scene_set, small_configs, capsys, "--json-out", str(j1))
+    s2, _ = run(scene_set, small_configs, capsys, "--json-out", str(j2), "--workers", "2")
+    r1, r2 = json.loads(j1.read_text()), json.loads(j2.read_text())
+    assert s1 == s2 == 1
+    strip = lambda r: [(s["stem"], s["findings"]) for s in r["scenes"]]  # noqa: E731
+    assert strip(r1) == strip(r2)
+    assert r1["scenes_checked"] == 8 and r1["scenes_failed"] == 1 and r1["exit_status"] == 1
+    assert r1["counts"]["label"] == {"1": 6, "0": 2}
+    assert r1["counts"]["mode"] == {"ground_stabilized": 4, "tracked": 4}
+    assert r1["counts"]["items"]["mask.values"] == 1
+
+
+def test_runs_as_a_command(valid_set, small_configs):
+    """The script runs from the command line and exits 0 on the valid set."""
+    env = {**os.environ, "CUDA_VISIBLE_DEVICES": ""}
+    r = subprocess.run([sys.executable, str(SCRIPT), "--data-dir", str(valid_set), "--frames", "16", "--size", "64",
+                        "64", "--chip-config", small_configs["chip"], "--alignment-config",
+                        small_configs["alignment"], "--quiet"], capture_output=True, text=True, env=env, cwd=REPO)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "checked 8 scenes: 0 failed" in r.stdout
+
+
+@pytest.mark.skipif(REAL_DIR is None or not (REAL_DIR / "scene_meta").is_dir(),
+                    reason=f"needs LSL_DATA_ROOT with {REAL_SET}/ (the real 512x512x64 layered set), not present here")
+def test_real_scenes_0_to_3_pass(capsys):
+    """Scenes 0 to 3 of the real set pass the shipped contract, values read (three present, one absent, scene 1
+    target-following)."""
+    status = css.main(["--data-dir", str(REAL_DIR), "--indices", "0-3"])
+    out = capsys.readouterr().out
+    assert status == 0, out
+    assert "checked 4 scenes: 0 failed, 0 with warnings only, 4 clean" in out

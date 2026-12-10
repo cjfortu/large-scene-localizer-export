@@ -1,8 +1,8 @@
 """Tier-1 Stage-2 standalone specificity/sensitivity (inference-only).
 
 Recomputes the Stage-2 binary classifier's per-class confusion on its OWN
-validation set (the figures cited in the gate-viability results, section
-2(d) of the originating results record). No
+validation set (the figures cited in the viability results of the Stage 1
+region-proposal model, section 2(d) of the originating results record). No
 confusion matrix was ever persisted by the classifier trainer (only `val_acc`
 was logged), so specificity = TN/(TN+FP) and sensitivity = TP/(TP+FN) are
 recovered here by a forward pass over the exact val split. No training, no

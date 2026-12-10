@@ -1,0 +1,636 @@
+"""One-registration baseline: global sub-pixel shift, median background, residual.
+
+A non-learned baseline for grey-level overhead video. The baseline assumes
+the scene is one rigid background under a pure translation per frame:
+
+1. ``estimate_shifts``: the displacement of each frame's content relative to
+   a reference frame is measured from the pixels by coherence-weighted phase
+   correlation, an integer peak on whole frames, then a second pass on the
+   shared region refined to sub-pixel by matrix-multiply DFT upsampling
+   (Guizar-Sicairos, Thurman and Fienup, Opt. Lett. 33, 156, 2008).
+2. Every frame is resampled onto a canvas in reference coordinates by cubic
+   B-spline interpolation, and the background is the per-pixel median over
+   the frames that saw that canvas pixel.
+3. The residual of a frame is the frame minus the background sampled back at
+   that frame's displacement.
+
+It exists as one of the two non-learned baselines of the layered-scene dataset
+(spec_0002, D13). On a cloud-free scene the residual should be about the read
+noise; on a scene with cloud layers moving at other velocities a single
+global shift cannot register every layer, and the residual grows. The shipped
+``registered_residual`` baseline is not used for this because it refuses
+grey-level input.
+
+Per D14 the baseline is told only sensor facts (the read noise); velocities,
+layers and brightness are measured from the pixels or not used.
+
+Shift convention: ``shifts[t] = (d_row, d_col)`` such that
+``frame_t(y, x) ~= ref(y - d_row, x - d_col)``; content that moves down and
+right has positive shifts. The reference's own shift is ``(0, 0)``.
+
+Arrays follow the dataset's axis order ``(T, H, W)``: frames x rows x columns,
+values in counts. Pixel centres sit at integer coordinates.
+
+This module imports NumPy, SciPy and PyYAML and nothing else from the package.
+Frames are resampled one at a time (``scipy.ndimage.map_coordinates`` is 2D),
+a loop of ``T`` whole-frame calls.
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass, fields
+from pathlib import Path
+
+import numpy as np
+import yaml
+from scipy import fft as sp_fft
+from scipy import ndimage
+from scipy.signal import windows
+
+
+# ---------------------------------------------------------------------------
+# Configuration
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class RegisteredMedianConfig:
+    """Values of the registration baseline, loaded from YAML.
+
+    Every field is required, so the YAML file is the only place a value is set
+    (``configs/gate/registered_median.yaml`` carries the reasons). A bad value
+    raises at construction, naming the field and what was expected.
+
+    Attributes:
+        read_noise_counts: Standard deviation of the white Gaussian read
+            noise, counts, > 0. A sensor fact; sets the noise floor of the
+            coherence weight in ``estimate_shifts``.
+        reference_frame: ``"middle"`` (frame ``T // 2``) or a frame index,
+            int >= 0, checked against ``T`` at run time.
+        taper_fraction: Tukey window parameter on each axis, in ``(0, 1]``:
+            the fraction of the frame's width covered by the cosine taper,
+            half of it at each edge. 1 is a Hann window.
+        upsample_factor: Sub-pixel refinement factor of the DFT upsampling,
+            int >= 1. The correlation peak is evaluated on a grid of
+            ``1 / upsample_factor`` px over a 1.5 px square, then a parabola
+            through the best grid point and its neighbours places the peak.
+        spline_order: B-spline order of every resampling, int in ``[1, 5]``.
+        min_valid_frames: A canvas pixel seen by fewer frames has no
+            background, in frames, int >= 1.
+        edge_margin_px: A frame contributes to the canvas only at points at
+            least this far inside its edge, and a residual pixel is valid only
+            when the background's spline support around it lies at least this
+            far inside the defined background, in pixels, int >= 0.
+    """
+
+    read_noise_counts: float
+    reference_frame: str | int
+    taper_fraction: float
+    upsample_factor: int
+    spline_order: int
+    min_valid_frames: int
+    edge_margin_px: int
+
+    def __post_init__(self) -> None:
+        """Validate every field so a bad config fails at load, not mid-run."""
+        if not _is_real(self.read_noise_counts) or not math.isfinite(self.read_noise_counts) \
+                or self.read_noise_counts <= 0:
+            raise ValueError(f"read_noise_counts must be a finite number > 0 (counts); "
+                             f"got {self.read_noise_counts!r}")
+        if not (self.reference_frame == "middle"
+                or (_is_int(self.reference_frame) and self.reference_frame >= 0)):
+            raise ValueError(f"reference_frame must be 'middle' or an int >= 0 (frame index); "
+                             f"got {self.reference_frame!r}")
+        if not _is_real(self.taper_fraction) or not 0.0 < self.taper_fraction <= 1.0:
+            raise ValueError(f"taper_fraction must be a number in (0, 1]; "
+                             f"got {self.taper_fraction!r}")
+        if not _is_int(self.upsample_factor) or self.upsample_factor < 1:
+            raise ValueError(f"upsample_factor must be an int >= 1; got {self.upsample_factor!r}")
+        if not _is_int(self.spline_order) or not 1 <= self.spline_order <= 5:
+            raise ValueError(f"spline_order must be an int in [1, 5]; got {self.spline_order!r}")
+        if not _is_int(self.min_valid_frames) or self.min_valid_frames < 1:
+            raise ValueError(f"min_valid_frames must be an int >= 1 (frames); "
+                             f"got {self.min_valid_frames!r}")
+        if not _is_int(self.edge_margin_px) or self.edge_margin_px < 0:
+            raise ValueError(f"edge_margin_px must be an int >= 0 (pixels); "
+                             f"got {self.edge_margin_px!r}")
+
+    @classmethod
+    def from_mapping(cls, mapping: dict) -> "RegisteredMedianConfig":
+        """Build a config from a mapping that holds exactly the dataclass's keys.
+
+        Args:
+            mapping: One entry per field. A missing or unknown key raises and
+                names the key.
+
+        Returns:
+            The validated config.
+        """
+        if not isinstance(mapping, dict):
+            raise ValueError(f"registered-median config must be a mapping; "
+                             f"got {type(mapping).__name__}")
+        names = {f.name for f in fields(cls)}
+        given = set(mapping)
+        if given != names:
+            raise ValueError(
+                f"registered-median config keys must be exactly {sorted(names)}; "
+                f"missing {sorted(names - given)}, unknown {sorted(given - names, key=str)}")
+        return cls(**{f.name: mapping[f.name] for f in fields(cls)})
+
+    def reference_index(self, n_frames: int) -> int:
+        """Index of the reference frame in a volume of ``n_frames`` frames.
+
+        Args:
+            n_frames: Frame count ``T`` of the volume.
+
+        Returns:
+            ``n_frames // 2`` for ``"middle"``, else the configured index,
+            which must be below ``n_frames``.
+        """
+        if self.reference_frame == "middle":
+            return n_frames // 2
+        if self.reference_frame >= n_frames:
+            raise ValueError(f"reference_frame={self.reference_frame} is outside a volume "
+                             f"of {n_frames} frames")
+        return int(self.reference_frame)
+
+
+def load_config(path: str | Path) -> RegisteredMedianConfig:
+    """Load a registered-median config from a YAML file.
+
+    Args:
+        path: YAML file whose top level is a mapping with exactly the fields
+            of ``RegisteredMedianConfig``.
+
+    Returns:
+        The validated config.
+    """
+    with open(path) as f:
+        doc = yaml.safe_load(f)
+    if not isinstance(doc, dict):
+        raise ValueError(f"{path}: top level must be a mapping; got {type(doc).__name__}")
+    return RegisteredMedianConfig.from_mapping(doc)
+
+
+def _is_real(value: object) -> bool:
+    """True for an int or float that is not a bool."""
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _is_int(value: object) -> bool:
+    """True for an int that is not a bool."""
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def as_volume(volume: np.ndarray) -> np.ndarray:
+    """Check a frame volume and return it as float64.
+
+    Args:
+        volume: Frames, axis order ``(T, H, W)``, counts, any real numeric
+            dtype (the dataset stores uint16), finite, ``T >= 1``,
+            ``H, W >= 2``.
+
+    Returns:
+        The same values as float64, shape ``(T, H, W)``.
+    """
+    v = np.asarray(volume)
+    if v.ndim != 3:
+        raise ValueError(f"volume must be 3D (T, H, W); got shape {v.shape}")
+    if v.dtype == bool or not (np.issubdtype(v.dtype, np.integer)
+                               or np.issubdtype(v.dtype, np.floating)):
+        raise ValueError(f"volume must hold real numbers (counts); got dtype {v.dtype}")
+    if v.shape[0] < 1 or v.shape[1] < 2 or v.shape[2] < 2:
+        raise ValueError(f"volume needs T >= 1 and H, W >= 2; got shape {v.shape}")
+    v = v.astype(np.float64, copy=False)
+    if not np.isfinite(v).all():
+        raise ValueError("volume holds non-finite values; counts must be finite")
+    return v
+
+
+# ---------------------------------------------------------------------------
+# Step 1: global shifts
+# ---------------------------------------------------------------------------
+
+def taper_window(h: int, w: int, taper_fraction: float) -> np.ndarray:
+    """Separable Tukey window that takes a frame smoothly to 0 at its edges.
+
+    Without a taper the DFT treats the frame as periodic, and the jump between
+    opposite edges correlates with itself at zero shift, pulling every
+    estimate toward (0, 0).
+
+    Args:
+        h: Frame rows, pixels.
+        w: Frame columns, pixels.
+        taper_fraction: Tukey parameter in ``(0, 1]``.
+
+    Returns:
+        Window, float64, shape ``(h, w)``, values in ``[0, 1]``.
+    """
+    return np.outer(windows.tukey(h, taper_fraction), windows.tukey(w, taper_fraction))
+
+
+def _upsampled_correlation(spec: np.ndarray, centre: np.ndarray, factor: int,
+                           n_out: int) -> np.ndarray:
+    """Inverse DFT of each frame's spectrum on a fine grid around a point.
+
+    The matrix-multiply DFT of Guizar-Sicairos et al. (2008): the inverse DFT
+    evaluated only at ``n_out x n_out`` points spaced ``1 / factor`` px apart,
+    as two matrix products, instead of zero-padding the whole spectrum by
+    ``factor``.
+
+    Args:
+        spec: Cross-power spectra, complex128, axis order ``(T, H, W)``, full
+            (not real-half) DFT layout.
+        centre: Grid centre per frame, pixels, float64, shape ``(T, 2)``,
+            ``(row, col)``.
+        factor: Upsampling factor, int >= 1.
+        n_out: Grid points per axis.
+
+    Returns:
+        Real part of the correlation on the grid, float64, shape
+        ``(T, n_out, n_out)``; entry ``[t, i, j]`` sits at
+        ``centre[t] + ((i, j) - n_out // 2) / factor``.
+    """
+    n_frames, h, w = spec.shape
+    grid = (np.arange(n_out) - n_out // 2) / factor                           # (n,)
+    pos_y = centre[:, 0][:, None] + grid[None, :]                              # (T, n)
+    pos_x = centre[:, 1][:, None] + grid[None, :]                              # (T, n)
+    fy = sp_fft.fftfreq(h)                                                     # cycles/px
+    fx = sp_fft.fftfreq(w)
+    # c(p) = (1 / (H W)) sum_f S(f) exp(+2 pi i f . p): rows then columns.
+    ey = np.exp(2j * np.pi * pos_y[:, :, None] * fy[None, None, :])            # (T, n, H)
+    ex = np.exp(2j * np.pi * fx[None, :, None] * pos_x[:, None, :])            # (T, W, n)
+    return np.real(np.matmul(np.matmul(ey, spec), ex)) / (h * w)
+
+
+def _parabolic_offset(minus: np.ndarray, centre: np.ndarray, plus: np.ndarray) -> np.ndarray:
+    """Vertex of the parabola through three equally spaced samples.
+
+    Args:
+        minus: Values one step before the maximum, any shape.
+        centre: Values at the maximum, same shape.
+        plus: Values one step after, same shape.
+
+    Returns:
+        Offset of the vertex from the centre sample, in steps, in
+        ``[-0.5, 0.5]``; 0 where the three points are collinear.
+    """
+    denom = minus - 2.0 * centre + plus
+    with np.errstate(divide="ignore", invalid="ignore"):
+        off = np.where(denom < 0, 0.5 * (minus - plus) / denom, 0.0)
+    return np.clip(off, -0.5, 0.5)
+
+
+def _weighted_cross_power(frames: np.ndarray, refs: np.ndarray,
+                          config: RegisteredMedianConfig) -> np.ndarray:
+    """Coherence-weighted phase-correlation spectrum of frames against references.
+
+    Each image has its taper-weighted mean removed and is multiplied by the
+    taper. With ``F`` and ``G`` the DFTs of a frame and its reference, the
+    cross-power spectrum ``C = F conj(G)`` has an inverse DFT that peaks at
+    the displacement of the frame relative to the reference. The returned
+    spectrum is ``(C / |C|) * gamma2``.
+
+    Whitening. The scene is a PSF-blurred texture with most of its power at
+    low spatial frequencies, so the plain cross-correlation (``C`` itself)
+    has a peak as broad as the texture's correlation length; the taper's
+    envelope and the content at the frame edges that the two images do not
+    share then drag its maximum (0.05 px RMS error on a noise-free power-law
+    test scene). Phase correlation (``C / |C|``) makes the peak as narrow as
+    the passband allows and removes that bias, but gives every frequency an
+    equal vote, including those above the PSF cutoff where only read noise is
+    left: at FWHM 2 px the PSF, integrated over the square pixel, passes 37
+    percent of the signal amplitude at 0.25 cycles/px and 1.8 percent at the
+    Nyquist frequency. Each phase is therefore weighted by the expected
+    magnitude-squared coherence of two frames under white read noise,
+    ``gamma2 = (snr / (1 + snr))^2``: 1 where the scene dominates, ``snr^2``
+    where read noise does. The signal-to-noise ratio per frequency is
+    measured from the pixels, ``snr = mean |F|^2 / N0 - 1`` floored at 0,
+    with the mean over the frames (a translation leaves the magnitude of a
+    spectrum unchanged) and ``N0 = sigma_read^2 * sum(taper^2)``, the power
+    white read noise leaves in every DFT bin of a tapered image.
+
+    Args:
+        frames: Images, float64, axis order ``(T, h, w)``, counts.
+        refs: Reference images, float64, ``(T, h, w)`` (one per frame) or
+            ``(1, h, w)`` (one for all), counts.
+        config: Baseline config; uses ``taper_fraction`` and ``read_noise_counts``.
+
+    Returns:
+        Weighted spectrum, complex128, ``(T, h, w)``, full DFT layout.
+    """
+    _, h, w = frames.shape
+    win = taper_window(h, w, config.taper_fraction)
+
+    def tapered_spectrum(images: np.ndarray) -> np.ndarray:
+        """DFT of mean-removed, tapered images, complex128 ``(N, h, w)``."""
+        mean = np.tensordot(images, win, axes=([1, 2], [0, 1])) / win.sum()
+        return sp_fft.fft2((images - mean[:, None, None]) * win, axes=(1, 2))
+
+    spec = tapered_spectrum(frames)
+    ref_spec = tapered_spectrum(refs)
+    noise_floor = config.read_noise_counts ** 2 * float(np.sum(win * win))
+    snr = np.maximum(np.mean(np.abs(spec) ** 2, axis=0) / noise_floor - 1.0, 0.0)
+    coherence2 = (snr / (1.0 + snr)) ** 2                                      # (h, w)
+    spec *= np.conj(ref_spec)
+    del ref_spec
+    spec *= coherence2[None, :, :] / np.maximum(np.abs(spec), np.finfo(np.float64).tiny)
+    return spec
+
+
+def _integer_peak(spec: np.ndarray) -> np.ndarray:
+    """Integer displacement at the maximum of each frame's correlation.
+
+    Args:
+        spec: Weighted cross-power spectra, complex128, ``(T, h, w)``.
+
+    Returns:
+        Signed peak position, float64, ``(T, 2)``, ``(row, col)`` in pixels,
+        each in ``(-N / 2, N / 2]``: a circular index ``p > N / 2`` is the
+        displacement ``p - N``.
+    """
+    n_frames, h, w = spec.shape
+    corr = sp_fft.ifft2(spec, axes=(1, 2)).real
+    flat = np.argmax(corr.reshape(n_frames, -1), axis=1)
+    peak = np.stack(np.unravel_index(flat, (h, w)), axis=1).astype(np.float64)
+    size = np.array([h, w], dtype=np.float64)
+    return np.where(peak > size // 2, peak - size, peak)
+
+
+def _subpixel_peak(spec: np.ndarray, peak: np.ndarray, factor: int) -> np.ndarray:
+    """Refine integer correlation peaks to sub-pixel positions.
+
+    The correlation is evaluated on a ``1 / factor`` px grid over a 1.5 px
+    square around each integer peak by matrix-multiply DFT upsampling, and a
+    parabola through the best grid point and its neighbours on each axis
+    places the maximum between grid points. At the grid's border the grid
+    point itself is kept.
+
+    Args:
+        spec: Weighted cross-power spectra, complex128, ``(T, h, w)``.
+        peak: Integer peaks, float64, ``(T, 2)``, pixels.
+        factor: Upsampling factor, int >= 1.
+
+    Returns:
+        Sub-pixel peaks, float64, ``(T, 2)``, ``(row, col)`` in pixels.
+    """
+    n_frames = spec.shape[0]
+    n_out = int(math.ceil(1.5 * factor)) | 1          # odd, so the grid has a centre
+    fine = _upsampled_correlation(spec, peak, factor, n_out)                   # (T, n, n)
+    best = np.argmax(fine.reshape(n_frames, -1), axis=1)
+    by, bx = np.unravel_index(best, (n_out, n_out))
+    t_idx = np.arange(n_frames)
+    cy = np.clip(by, 1, n_out - 2)
+    cx = np.clip(bx, 1, n_out - 2)
+    off_y = np.where((by > 0) & (by < n_out - 1),
+                     _parabolic_offset(fine[t_idx, cy - 1, bx], fine[t_idx, cy, bx],
+                                       fine[t_idx, cy + 1, bx]), 0.0)
+    off_x = np.where((bx > 0) & (bx < n_out - 1),
+                     _parabolic_offset(fine[t_idx, by, cx - 1], fine[t_idx, by, cx],
+                                       fine[t_idx, by, cx + 1]), 0.0)
+    return peak + np.stack([by - n_out // 2 + off_y, bx - n_out // 2 + off_x], axis=1) / factor
+
+
+def estimate_shifts(volume: np.ndarray, config: RegisteredMedianConfig) -> np.ndarray:
+    """Global sub-pixel displacement of every frame relative to the reference.
+
+    Two passes of coherence-weighted phase correlation (the whitening is
+    argued in ``_weighted_cross_power``):
+
+    1. Each whole frame against the whole reference frame gives the integer
+       displacement ``n_t``. Content near the frame edges that the two frames
+       do not share biases a sub-pixel estimate here (0.03 px RMS on a
+       noise-free test scene drifting 6 px), so only the integer is kept.
+    2. Each frame and the reference are cut to the region they share at
+       ``n_t``: frame rows ``[max(0, n), max(0, n) + h)`` against reference
+       rows ``[max(0, -n), max(0, -n) + h)``, and likewise for columns, with
+       ``h = H - max_t |n_t|`` so all crops have one size. The residual
+       displacement is then within about a pixel, the unshared content is
+       under a pixel wide, and the integer peak of this pass is refined by
+       DFT upsampling (Guizar-Sicairos et al. 2008) and a parabola.
+
+    The displacement is ``n_t`` plus the second pass's result. Pass 1 takes
+    the peak of smallest magnitude modulo the frame size, so a shift is
+    recoverable while ``|d| < H / 2`` and ``< W / 2`` and the frames still
+    share enough texture to correlate.
+
+    Args:
+        volume: Frames, axis order ``(T, H, W)``, counts, any real dtype.
+        config: Baseline config; uses ``read_noise_counts``, ``reference_frame``,
+            ``taper_fraction`` and ``upsample_factor``.
+
+    Returns:
+        Shifts, float64, shape ``(T, 2)``, ``(d_row, d_col)`` in pixels, with
+        the reference frame's row exactly ``(0, 0)``.
+    """
+    v = as_volume(volume)
+    n_frames, h, w = v.shape
+    ref = config.reference_index(n_frames)
+
+    coarse = _integer_peak(_weighted_cross_power(v, v[ref:ref + 1], config)).astype(np.int64)
+    reach = np.abs(coarse).max(axis=0)
+    hh, ww = h - int(reach[0]), w - int(reach[1])
+    if hh < 2 or ww < 2:
+        raise ValueError(f"frames share a region of only {hh} x {ww} px with the reference "
+                         f"at the measured integer shifts; cannot refine")
+    crops = np.empty((n_frames, hh, ww), dtype=np.float64)
+    ref_crops = np.empty((n_frames, hh, ww), dtype=np.float64)
+    for t in range(n_frames):
+        fy, fx = max(0, coarse[t, 0]), max(0, coarse[t, 1])
+        ry, rx = max(0, -coarse[t, 0]), max(0, -coarse[t, 1])
+        crops[t] = v[t, fy:fy + hh, fx:fx + ww]
+        ref_crops[t] = v[ref, ry:ry + hh, rx:rx + ww]
+    spec = _weighted_cross_power(crops, ref_crops, config)
+    del crops, ref_crops
+    fine = _subpixel_peak(spec, _integer_peak(spec), config.upsample_factor)
+    shifts = coarse.astype(np.float64) + fine
+    shifts[ref] = 0.0
+    return shifts
+
+
+# ---------------------------------------------------------------------------
+# Steps 2 and 3: median background and residual
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class RegisteredMedianResult:
+    """Output of ``registered_median``.
+
+    Canvas pixel ``(i, j)`` sits at reference coordinates
+    ``(i + canvas_origin[0], j + canvas_origin[1])``; a frame's pixel
+    ``(y, x)`` sits at reference coordinates ``(y - d_row, x - d_col)``.
+
+    Attributes:
+        residual: Frame minus background, float32, ``(T, H, W)``, counts.
+            NaN where ``valid`` is False.
+        valid: True where the residual is defined, bool, ``(T, H, W)``.
+        shifts: Displacements used, float64, ``(T, 2)``, ``(d_row, d_col)``
+            in pixels.
+        background: Median background on the canvas, float64, ``(Hc, Wc)``,
+            counts. NaN where fewer than ``min_valid_frames`` frames saw it.
+        background_count: Frames that saw each canvas pixel, int64,
+            ``(Hc, Wc)``.
+        canvas_origin: Reference coordinates of canvas pixel ``(0, 0)``, int
+            pixels, ``(row, col)``.
+        reference_index: Index of the reference frame.
+    """
+
+    residual: np.ndarray
+    valid: np.ndarray
+    shifts: np.ndarray
+    background: np.ndarray
+    background_count: np.ndarray
+    canvas_origin: tuple[int, int]
+    reference_index: int
+
+
+def _canvas_extent(shifts: np.ndarray, h: int, w: int) -> tuple[np.ndarray, np.ndarray]:
+    """Integer canvas, in reference coordinates, that holds every frame.
+
+    Frame ``t`` covers reference coordinates ``[-d_t, (H - 1, W - 1) - d_t]``.
+
+    Args:
+        shifts: ``(T, 2)`` displacements, pixels.
+        h: Frame rows.
+        w: Frame columns.
+
+    Returns:
+        ``(origin, size)``: int64 arrays of shape ``(2,)``, the reference
+        coordinates of canvas pixel ``(0, 0)`` and the canvas's
+        ``(rows, cols)``.
+    """
+    last = np.array([h - 1, w - 1], dtype=np.float64)
+    lo = np.floor((-shifts).min(axis=0)).astype(np.int64)
+    hi = np.ceil((last - shifts).max(axis=0)).astype(np.int64)
+    return lo, hi - lo + 1
+
+
+def _median_ignoring_nan(stack: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Per-pixel median over axis 0, skipping NaN, and the count of non-NaN.
+
+    Sorting puts NaN last, so the ``n`` finite values of a pixel are its first
+    ``n`` sorted entries; the median is the mean of entries ``(n - 1) // 2``
+    and ``n // 2``. This is ``numpy.nanmedian`` without its per-slice cost.
+
+    Args:
+        stack: Values, axis order ``(T, Hc, Wc)``, NaN where missing.
+
+    Returns:
+        ``(median, count)``: float64 ``(Hc, Wc)`` (NaN where count is 0) and
+        int64 ``(Hc, Wc)``.
+    """
+    count = np.count_nonzero(~np.isnan(stack), axis=0).astype(np.int64)
+    ordered = np.sort(stack, axis=0)
+    lo = np.maximum((count - 1) // 2, 0)[None]
+    hi = np.maximum(count // 2, 0)[None]
+    a = np.take_along_axis(ordered, lo, axis=0)[0].astype(np.float64)
+    b = np.take_along_axis(ordered, hi, axis=0)[0].astype(np.float64)
+    med = 0.5 * (a + b)
+    med[count == 0] = np.nan
+    return med, count
+
+
+def registered_median(volume: np.ndarray, config: RegisteredMedianConfig,
+                      shifts: np.ndarray | None = None) -> RegisteredMedianResult:
+    """Register every frame, take the median background, return the residual.
+
+    Frames are registered on an integer canvas in reference coordinates,
+    ``aligned_t(c) = frame_t(c + d_t)``, by B-spline interpolation of order
+    ``spline_order`` (mirror boundary). A frame contributes only at sample
+    points at least ``edge_margin_px`` inside its edge, where the mirror
+    extension does not reach the interpolated value. The background is the
+    per-pixel median of the contributing frames and is defined where at least
+    ``min_valid_frames`` of them saw the pixel. The median rather than the
+    mean, because a target sitting on a background pixel in a minority of the
+    sightings then leaves that pixel's background untouched.
+
+    The residual of frame ``t`` at pixel ``(y, x)`` is
+    ``frame_t(y, x) - background(y - d_row, x - d_col)``, the background
+    resampled by the same spline. Undefined background is filled with the
+    nearest defined value before the spline prefilter, so the fill does not
+    ring; a residual pixel is valid only when every canvas pixel within
+    ``(spline_order + 1) // 2 + edge_margin_px`` of the four canvas pixels
+    around its sample point is defined.
+
+    Args:
+        volume: Frames, axis order ``(T, H, W)``, counts, any real dtype.
+        config: Baseline config.
+        shifts: Displacements to use instead of measuring them, float,
+            ``(T, 2)``, pixels; default None measures them with
+            ``estimate_shifts``. Passing known shifts isolates the background
+            step from the registration step.
+
+    Returns:
+        The residual, its validity, the shifts, the canvas background and its
+        sighting count, the canvas origin and the reference index.
+    """
+    v = as_volume(volume)
+    n_frames, h, w = v.shape
+    ref = config.reference_index(n_frames)
+    if config.min_valid_frames > n_frames:
+        raise ValueError(f"min_valid_frames={config.min_valid_frames} exceeds the volume's "
+                         f"{n_frames} frames; no background pixel could be defined")
+    if shifts is None:
+        d = estimate_shifts(v, config)
+    else:
+        d = np.asarray(shifts, dtype=np.float64)
+        if d.shape != (n_frames, 2) or not np.isfinite(d).all():
+            raise ValueError(f"shifts must be finite with shape ({n_frames}, 2); "
+                             f"got shape {d.shape}")
+    order = config.spline_order
+    margin = config.edge_margin_px
+    origin, (hc, wc) = _canvas_extent(d, h, w)
+    canvas_y = np.arange(hc, dtype=np.float64) + origin[0]                     # reference rows
+    canvas_x = np.arange(wc, dtype=np.float64) + origin[1]                     # reference cols
+
+    # Step 2: aligned_t(c) = frame_t(c + d_t) on the canvas.
+    stack = np.full((n_frames, hc, wc), np.nan, dtype=np.float32)
+    for t in range(n_frames):
+        sy = canvas_y + d[t, 0]                                                # frame rows
+        sx = canvas_x + d[t, 1]
+        rows = np.nonzero((sy >= margin) & (sy <= h - 1 - margin))[0]
+        cols = np.nonzero((sx >= margin) & (sx <= w - 1 - margin))[0]
+        if rows.size == 0 or cols.size == 0:
+            continue
+        r0, r1, c0, c1 = rows[0], rows[-1] + 1, cols[0], cols[-1] + 1
+        coords = np.stack(np.meshgrid(sy[r0:r1], sx[c0:c1], indexing="ij"))
+        stack[t, r0:r1, c0:c1] = ndimage.map_coordinates(v[t], coords, order=order,
+                                                         mode="mirror")
+    background, count = _median_ignoring_nan(stack)
+    del stack
+    defined = count >= config.min_valid_frames
+    background[~defined] = np.nan
+
+    # Step 3: residual_t(y, x) = frame_t(y, x) - background(y - d_t).
+    residual = np.full((n_frames, h, w), np.nan, dtype=np.float32)
+    valid = np.zeros((n_frames, h, w), dtype=bool)
+    if defined.any():
+        nearest = ndimage.distance_transform_edt(~defined, return_distances=False,
+                                                 return_indices=True)
+        filled = background[nearest[0], nearest[1]]
+        coeffs = ndimage.spline_filter(filled, order=order, mode="mirror") if order > 1 \
+            else filled
+        reach = (order + 1) // 2 + margin
+        # The interior of the defined region, padded with one False row and
+        # column so the "+1" neighbour of the last canvas pixel is readable.
+        core = np.zeros((hc + 1, wc + 1), dtype=bool)
+        core[:hc, :wc] = ndimage.minimum_filter(defined, size=2 * reach + 1, mode="constant",
+                                                cval=False)
+        img_y = np.arange(h, dtype=np.float64)
+        img_x = np.arange(w, dtype=np.float64)
+        for t in range(n_frames):
+            py = img_y - d[t, 0] - origin[0]                                   # canvas rows
+            px = img_x - d[t, 1] - origin[1]                                   # canvas cols
+            coords = np.stack(np.meshgrid(py, px, indexing="ij"))
+            sampled = ndimage.map_coordinates(coeffs, coords, order=order, mode="mirror",
+                                              prefilter=False)
+            iy = np.floor(py).astype(np.int64)
+            ix = np.floor(px).astype(np.int64)
+            ok = core[iy][:, ix] & core[iy + 1][:, ix] & core[iy][:, ix + 1] \
+                & core[iy + 1][:, ix + 1]
+            valid[t] = ok
+            residual[t] = np.where(ok, v[t] - sampled, np.nan)
+    return RegisteredMedianResult(residual=residual, valid=valid, shifts=d,
+                                  background=background, background_count=count,
+                                  canvas_origin=(int(origin[0]), int(origin[1])),
+                                  reference_index=ref)

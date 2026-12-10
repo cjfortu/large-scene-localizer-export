@@ -1,0 +1,103 @@
+"""Every Python file the package ships under ``src/`` and ``scripts/`` compiles.
+
+Why: a script that does not parse fails only when someone runs it, and no other test
+imports most of ``scripts/``. Two scripts of ``scripts/gate/`` once shipped with a stray
+comma that made them fail to parse, and the suite stayed green. This test compiles the
+source of each file (``compile(..., "exec")``, which parses and byte-compiles without
+running anything) and fails with the name, line, and message of each file that does not.
+
+What it covers: every ``*.py`` file under ``src/`` and ``scripts/`` except the paths the
+export leaves out of the package. That exclusion list is ``SHIPPED_EXCLUDES`` below,
+copied from the entries of ``export/EXCLUDE`` that lie under ``src/`` or ``scripts/``.
+Where ``export/EXCLUDE`` is present (the development repository), its entries are read
+and added, so a path excluded there later is excluded here too; the shipped package has
+no ``export/`` folder and uses the constant alone.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+SCAN_DIRS = ("src", "scripts")
+# Entries of export/EXCLUDE under src/ or scripts/, as repository-relative POSIX
+# prefixes; a directory entry ends in "/".
+SHIPPED_EXCLUDES = ("scripts/home/",)
+
+
+def _excluded_prefixes(root: Path) -> tuple[str, ...]:
+    """Return the path prefixes under ``src/`` and ``scripts/`` that the package leaves out.
+
+    Why: the test must cover exactly the files that ship, and ``export/EXCLUDE`` is the
+    list the snapshot build removes.
+
+    Inputs: ``root``, the repository or package root.
+    Returns: repository-relative POSIX prefixes; ``SHIPPED_EXCLUDES`` plus every entry of
+    ``root/export/EXCLUDE`` (comments and blank lines dropped) that starts with ``src/``
+    or ``scripts/``, when that file exists.
+    """
+    prefixes = set(SHIPPED_EXCLUDES)
+    exclude_file = root / "export" / "EXCLUDE"
+    if exclude_file.is_file():
+        for line in exclude_file.read_text().splitlines():
+            entry = line.strip()
+            if not entry or entry.startswith("#"):
+                continue
+            if entry.split("/", 1)[0] in SCAN_DIRS:
+                prefixes.add(entry)
+    return tuple(sorted(prefixes))
+
+
+def _shipped_python_files(root: Path) -> list[Path]:
+    """Return every ``*.py`` file under ``src/`` and ``scripts/`` that ships, sorted.
+
+    Why: the list the compile test runs over; files under ``__pycache__`` and under an
+    excluded prefix are skipped.
+
+    Inputs: ``root``, the repository or package root.
+    Returns: absolute paths.
+    """
+    excluded = _excluded_prefixes(root)
+    files = []
+    for top in SCAN_DIRS:
+        for path in (root / top).rglob("*.py"):
+            rel = path.relative_to(root).as_posix()
+            if "__pycache__" in path.parts:
+                continue
+            # A directory entry ("scripts/home/") excludes everything under it; a file
+            # entry excludes that file (or, written without its "/", that directory).
+            if any(rel.startswith(p) if p.endswith("/") else rel == p or rel.startswith(p + "/")
+                   for p in excluded):
+                continue
+            files.append(path)
+    return sorted(files)
+
+
+def test_shipped_python_files_found() -> None:
+    """The scan finds the package's modules and scripts and leaves out ``scripts/home/``.
+
+    Why: a scan that silently finds nothing would make the compile test pass vacuously.
+    The two files named are a module of the package and one of the scripts that once
+    failed to parse.
+    """
+    rels = {p.relative_to(ROOT).as_posix() for p in _shipped_python_files(ROOT)}
+    assert "src/localizer/gate/model.py" in rels
+    assert "scripts/gate/rescore_border.py" in rels
+    assert not any(r.startswith("scripts/home/") for r in rels)
+
+
+def test_shipped_python_files_compile() -> None:
+    """Each shipped ``*.py`` file under ``src/`` and ``scripts/`` compiles.
+
+    Why: see the module docstring. The failure message names every file that does not
+    compile, with the line and the parser's message, so one run lists them all.
+    """
+    failures = []
+    for path in _shipped_python_files(ROOT):
+        rel = path.relative_to(ROOT).as_posix()
+        try:
+            compile(path.read_bytes(), rel, "exec", dont_inherit=True)
+        except (SyntaxError, ValueError) as exc:
+            line = getattr(exc, "lineno", None)
+            failures.append(f"{rel}:{line}: {type(exc).__name__}: {exc}")
+    assert not failures, "shipped Python files that do not compile:\n" + "\n".join(failures)

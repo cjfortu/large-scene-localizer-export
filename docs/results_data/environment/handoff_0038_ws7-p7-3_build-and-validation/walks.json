@@ -1,0 +1,686 @@
+{
+ "V3_README_512x512x64_corrected": {
+  "steps": [
+   "configs",
+   "front_end",
+   "refusals",
+   "cut_scene_chips",
+   "cut_residual_chips",
+   "check_residual_chips",
+   "cut_training_chips_raw",
+   "cut_training_chips",
+   "kept_scenes",
+   "pos_weight_raw",
+   "pos_weight_raw_a3_a1",
+   "probe_raw",
+   "stated_wall_raw",
+   "train_raw",
+   "losses_raw",
+   "probe_raw_a3_a1",
+   "stated_wall_raw_a3_a1",
+   "train_raw_a3_a1",
+   "losses_raw_a3_a1",
+   "score_references",
+   "score_raw",
+   "score_raw_a3_a1",
+   "summarize",
+   "score_raw_every_dev_chip",
+   "summarize_raw_every_dev_chip",
+   "chip_contents"
+  ],
+  "all_ok": true,
+  "n_steps": 26,
+  "sum_wall_seconds": 648.3,
+  "refused_scenes": {},
+  "kept": {
+   "raw": [
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11
+   ],
+   "raw_a3_a1": [
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11
+   ]
+  },
+  "kept_followed": {
+   "raw": [
+    4,
+    7,
+    9,
+    11
+   ],
+   "raw_a3_a1": [
+    4,
+    7,
+    9,
+    11
+   ]
+  },
+  "n_training_chips": {
+   "raw": 86,
+   "raw_a3_a1": 86
+  },
+  "losses_raw": [
+   {
+    "epoch": 1,
+    "lr": 0.001,
+    "train_loss": 1.4233070313930511,
+    "dev_loss": 0.8482996821403503,
+    "finite": true
+   },
+   {
+    "epoch": 2,
+    "lr": 1e-05,
+    "train_loss": 1.1521015018224716,
+    "dev_loss": 0.8349921703338623,
+    "finite": true
+   }
+  ],
+  "over_fail_line_raw": false,
+  "stated_wall_seconds_raw": 211.9,
+  "measured_wall_seconds_raw": 211.22,
+  "pos_weight_raw": 1458.5613103716173,
+  "losses_raw_a3_a1": [
+   {
+    "epoch": 1,
+    "lr": 0.001,
+    "train_loss": 1.258379876613617,
+    "dev_loss": 0.828455001115799,
+    "finite": true
+   },
+   {
+    "epoch": 2,
+    "lr": 1e-05,
+    "train_loss": 0.9371220469474792,
+    "dev_loss": 0.8092266321182251,
+    "finite": true
+   }
+  ],
+  "over_fail_line_raw_a3_a1": false,
+  "stated_wall_seconds_raw_a3_a1": 222.7,
+  "measured_wall_seconds_raw_a3_a1": 223.7,
+  "pos_weight_raw_a3_a1": 1458.5613103716173
+ },
+ "V4_512x512x64_fast": {
+  "steps": [
+   "configs",
+   "front_end",
+   "refusals",
+   "cut_scene_chips",
+   "cut_residual_chips",
+   "check_residual_chips",
+   "cut_training_chips_raw",
+   "cut_training_chips",
+   "kept_scenes",
+   "pos_weight_raw",
+   "pos_weight_raw_a3_a1",
+   "probe_raw",
+   "stated_wall_raw",
+   "train_raw",
+   "losses_raw",
+   "probe_raw_a3_a1",
+   "stated_wall_raw_a3_a1",
+   "train_raw_a3_a1",
+   "losses_raw_a3_a1",
+   "score_references",
+   "score_raw",
+   "score_raw_a3_a1",
+   "summarize",
+   "score_raw_every_dev_chip",
+   "summarize_raw_every_dev_chip",
+   "chip_contents"
+  ],
+  "all_ok": true,
+  "n_steps": 26,
+  "sum_wall_seconds": 683.3,
+  "refused_scenes": {
+   "0": "the frames share no ground after the pointing path; the path travels 321 x 518 px (rows x cols, whole px) over a 512 x 512 frame",
+   "2": "the ground every frame shares after the pointing path is 142 x 33 px, under one 64 px seed tile of the terrain alignment; the path travels 370 x 479 px (rows x cols, whole px) over a 512 x 512 frame",
+   "7": "the frames share no ground after the pointing path; the path travels 624 x 3 px (rows x cols, whole px) over a 512 x 512 frame",
+   "9": "the frames share no ground after the pointing path; the path travels 97 x 571 px (rows x cols, whole px) over a 512 x 512 frame",
+   "11": "the frames share no ground after the pointing path; the path travels 514 x 262 px (rows x cols, whole px) over a 512 x 512 frame"
+  },
+  "kept": {
+   "raw": [
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11
+   ],
+   "raw_a3_a1": [
+    4,
+    5,
+    6,
+    8,
+    10
+   ]
+  },
+  "kept_followed": {
+   "raw": [
+    4,
+    7,
+    9,
+    11
+   ],
+   "raw_a3_a1": [
+    4
+   ]
+  },
+  "n_training_chips": {
+   "raw": 92,
+   "raw_a3_a1": 74
+  },
+  "losses_raw": [
+   {
+    "epoch": 1,
+    "lr": 0.001,
+    "train_loss": 1.3075144588947296,
+    "dev_loss": 1.2454406917095184,
+    "finite": true
+   },
+   {
+    "epoch": 2,
+    "lr": 1e-05,
+    "train_loss": 1.1822288036346436,
+    "dev_loss": 1.1731065511703491,
+    "finite": true
+   }
+  ],
+  "over_fail_line_raw": false,
+  "stated_wall_seconds_raw": 211.1,
+  "measured_wall_seconds_raw": 207.18,
+  "pos_weight_raw": 2683.018474208447,
+  "losses_raw_a3_a1": [
+   {
+    "epoch": 1,
+    "lr": 0.001,
+    "train_loss": 1.2376500964164734,
+    "dev_loss": 2.2913224697113037,
+    "finite": true
+   },
+   {
+    "epoch": 2,
+    "lr": 1e-05,
+    "train_loss": 1.1036306023597717,
+    "dev_loss": 2.083366632461548,
+    "finite": true
+   }
+  ],
+  "over_fail_line_raw_a3_a1": true,
+  "stated_wall_seconds_raw_a3_a1": 159.6,
+  "measured_wall_seconds_raw_a3_a1": 314.61,
+  "pos_weight_raw_a3_a1": 2712.3833618911076
+ },
+ "V4_512x512x96": {
+  "steps": [
+   "configs",
+   "front_end",
+   "refusals",
+   "cut_scene_chips",
+   "cut_residual_chips",
+   "check_residual_chips",
+   "cut_training_chips_raw",
+   "cut_training_chips",
+   "kept_scenes",
+   "pos_weight_raw",
+   "pos_weight_raw_a3_a1",
+   "probe_raw",
+   "stated_wall_raw",
+   "train_raw",
+   "losses_raw",
+   "probe_raw_a3_a1",
+   "stated_wall_raw_a3_a1",
+   "train_raw_a3_a1",
+   "losses_raw_a3_a1",
+   "score_references",
+   "score_raw",
+   "score_raw_a3_a1",
+   "summarize",
+   "score_raw_every_dev_chip",
+   "summarize_raw_every_dev_chip",
+   "chip_contents"
+  ],
+  "all_ok": true,
+  "n_steps": 26,
+  "sum_wall_seconds": 438.2,
+  "refused_scenes": {
+   "7": "the ground every frame shares after the pointing path is 47 x 510 px, under one 64 px seed tile of the terrain alignment; the path travels 465 x 2 px (rows x cols, whole px) over a 512 x 512 frame"
+  },
+  "kept": {
+   "raw": [
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11
+   ],
+   "raw_a3_a1": [
+    4,
+    5,
+    6,
+    8,
+    9,
+    10,
+    11
+   ]
+  },
+  "kept_followed": {
+   "raw": [
+    4,
+    7,
+    9,
+    11
+   ],
+   "raw_a3_a1": [
+    4,
+    9,
+    11
+   ]
+  },
+  "n_training_chips": {
+   "raw": 92,
+   "raw_a3_a1": 91
+  },
+  "losses_raw": [
+   {
+    "epoch": 1,
+    "lr": 0.001,
+    "train_loss": 1.3394189774990082,
+    "dev_loss": 1.2776323854923248,
+    "finite": true
+   },
+   {
+    "epoch": 2,
+    "lr": 1e-05,
+    "train_loss": 1.4319301545619965,
+    "dev_loss": 1.2618464827537537,
+    "finite": true
+   }
+  ],
+  "over_fail_line_raw": false,
+  "stated_wall_seconds_raw": 189.6,
+  "measured_wall_seconds_raw": 117.06,
+  "pos_weight_raw": 1862.606939096166,
+  "losses_raw_a3_a1": [
+   {
+    "epoch": 1,
+    "lr": 0.001,
+    "train_loss": 1.1244321167469025,
+    "dev_loss": 1.2381486296653748,
+    "finite": true
+   },
+   {
+    "epoch": 2,
+    "lr": 1e-05,
+    "train_loss": 0.9017089605331421,
+    "dev_loss": 1.1972022950649261,
+    "finite": true
+   }
+  ],
+  "over_fail_line_raw_a3_a1": false,
+  "stated_wall_seconds_raw_a3_a1": 127.6,
+  "measured_wall_seconds_raw_a3_a1": 133.23,
+  "pos_weight_raw_a3_a1": 1842.3503419320773
+ },
+ "V4_384x384x64": {
+  "steps": [
+   "configs",
+   "front_end",
+   "refusals",
+   "cut_scene_chips",
+   "cut_residual_chips",
+   "check_residual_chips",
+   "cut_training_chips_raw",
+   "cut_training_chips",
+   "kept_scenes",
+   "pos_weight_raw",
+   "pos_weight_raw_a3_a1",
+   "probe_raw",
+   "stated_wall_raw",
+   "train_raw",
+   "losses_raw",
+   "probe_raw_a3_a1",
+   "stated_wall_raw_a3_a1",
+   "train_raw_a3_a1",
+   "losses_raw_a3_a1",
+   "score_references",
+   "score_raw",
+   "score_raw_a3_a1",
+   "summarize",
+   "score_raw_every_dev_chip",
+   "summarize_raw_every_dev_chip",
+   "chip_contents"
+  ],
+  "all_ok": true,
+  "n_steps": 26,
+  "sum_wall_seconds": 601.5,
+  "refused_scenes": {},
+  "kept": {
+   "raw": [
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11
+   ],
+   "raw_a3_a1": [
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11
+   ]
+  },
+  "kept_followed": {
+   "raw": [
+    4,
+    7,
+    9,
+    11
+   ],
+   "raw_a3_a1": [
+    4,
+    7,
+    9,
+    11
+   ]
+  },
+  "n_training_chips": {
+   "raw": 44,
+   "raw_a3_a1": 44
+  },
+  "losses_raw": [
+   {
+    "epoch": 1,
+    "lr": 0.001,
+    "train_loss": 0.980500116944313,
+    "dev_loss": 1.0510237216949463,
+    "finite": true
+   },
+   {
+    "epoch": 2,
+    "lr": 1e-05,
+    "train_loss": 0.7309348434209824,
+    "dev_loss": 1.0589002072811127,
+    "finite": true
+   }
+  ],
+  "over_fail_line_raw": false,
+  "stated_wall_seconds_raw": 165.5,
+  "measured_wall_seconds_raw": 221.68,
+  "pos_weight_raw": 1444.4055137844612,
+  "losses_raw_a3_a1": [
+   {
+    "epoch": 1,
+    "lr": 0.001,
+    "train_loss": 0.967518225312233,
+    "dev_loss": 1.1150684356689453,
+    "finite": true
+   },
+   {
+    "epoch": 2,
+    "lr": 1e-05,
+    "train_loss": 0.7675405740737915,
+    "dev_loss": 1.087006151676178,
+    "finite": true
+   }
+  ],
+  "over_fail_line_raw_a3_a1": false,
+  "stated_wall_seconds_raw_a3_a1": 215.8,
+  "measured_wall_seconds_raw_a3_a1": 213.41,
+  "pos_weight_raw_a3_a1": 1444.4055137844612
+ },
+ "V4_640x640x64": {
+  "steps": [
+   "configs",
+   "front_end",
+   "refusals",
+   "cut_scene_chips",
+   "cut_residual_chips",
+   "check_residual_chips",
+   "cut_training_chips_raw",
+   "cut_training_chips",
+   "kept_scenes",
+   "pos_weight_raw",
+   "pos_weight_raw_a3_a1",
+   "probe_raw",
+   "stated_wall_raw",
+   "train_raw",
+   "losses_raw",
+   "probe_raw_a3_a1",
+   "stated_wall_raw_a3_a1",
+   "train_raw_a3_a1",
+   "losses_raw_a3_a1",
+   "score_references",
+   "score_raw",
+   "score_raw_a3_a1",
+   "summarize",
+   "score_raw_every_dev_chip",
+   "summarize_raw_every_dev_chip",
+   "chip_contents"
+  ],
+  "all_ok": true,
+  "n_steps": 26,
+  "sum_wall_seconds": 267.4,
+  "refused_scenes": {},
+  "kept": {
+   "raw": [
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11
+   ],
+   "raw_a3_a1": [
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11
+   ]
+  },
+  "kept_followed": {
+   "raw": [
+    4,
+    7,
+    9,
+    11
+   ],
+   "raw_a3_a1": [
+    4,
+    7,
+    9,
+    11
+   ]
+  },
+  "n_training_chips": {
+   "raw": 136,
+   "raw_a3_a1": 136
+  },
+  "losses_raw": [
+   {
+    "epoch": 1,
+    "lr": 0.001,
+    "train_loss": 1.1433265656232834,
+    "dev_loss": 1.2039574980735779,
+    "finite": true
+   },
+   {
+    "epoch": 2,
+    "lr": 1e-05,
+    "train_loss": 1.0829015970230103,
+    "dev_loss": 1.1980096101760864,
+    "finite": true
+   }
+  ],
+  "over_fail_line_raw": false,
+  "stated_wall_seconds_raw": 66.8,
+  "measured_wall_seconds_raw": 66.39,
+  "pos_weight_raw": 1204.208840059159,
+  "losses_raw_a3_a1": [
+   {
+    "epoch": 1,
+    "lr": 0.001,
+    "train_loss": 1.1075275838375092,
+    "dev_loss": 1.1952341794967651,
+    "finite": true
+   },
+   {
+    "epoch": 2,
+    "lr": 1e-05,
+    "train_loss": 0.9595064669847488,
+    "dev_loss": 1.1532401740550995,
+    "finite": true
+   }
+  ],
+  "over_fail_line_raw_a3_a1": false,
+  "stated_wall_seconds_raw_a3_a1": 67.3,
+  "measured_wall_seconds_raw_a3_a1": 66.99,
+  "pos_weight_raw_a3_a1": 1204.208840059159
+ },
+ "V4_512x512x48": {
+  "steps": [
+   "configs",
+   "front_end",
+   "refusals",
+   "cut_scene_chips",
+   "cut_residual_chips",
+   "check_residual_chips",
+   "cut_training_chips_raw",
+   "cut_training_chips",
+   "kept_scenes",
+   "pos_weight_raw",
+   "pos_weight_raw_a3_a1",
+   "probe_raw",
+   "stated_wall_raw",
+   "train_raw",
+   "losses_raw",
+   "probe_raw_a3_a1",
+   "stated_wall_raw_a3_a1",
+   "train_raw_a3_a1",
+   "losses_raw_a3_a1",
+   "score_references",
+   "score_raw",
+   "score_raw_a3_a1",
+   "summarize",
+   "score_raw_every_dev_chip",
+   "summarize_raw_every_dev_chip",
+   "chip_contents"
+  ],
+  "all_ok": true,
+  "n_steps": 26,
+  "sum_wall_seconds": 174.8,
+  "refused_scenes": {},
+  "kept": {
+   "raw": [
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11
+   ],
+   "raw_a3_a1": [
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11
+   ]
+  },
+  "kept_followed": {
+   "raw": [
+    4,
+    7,
+    9,
+    11
+   ],
+   "raw_a3_a1": [
+    4,
+    7,
+    9,
+    11
+   ]
+  },
+  "n_training_chips": {
+   "raw": 81,
+   "raw_a3_a1": 81
+  },
+  "losses_raw": [
+   {
+    "epoch": 1,
+    "lr": 0.001,
+    "train_loss": 1.2514349967241287,
+    "dev_loss": 0.8395818471908569,
+    "finite": true
+   },
+   {
+    "epoch": 2,
+    "lr": 1e-05,
+    "train_loss": 1.218886375427246,
+    "dev_loss": 0.7939591407775879,
+    "finite": true
+   }
+  ],
+  "over_fail_line_raw": false,
+  "stated_wall_seconds_raw": 50.3,
+  "measured_wall_seconds_raw": 51.18,
+  "pos_weight_raw": 1273.4786523148334,
+  "losses_raw_a3_a1": [
+   {
+    "epoch": 1,
+    "lr": 0.001,
+    "train_loss": 1.2161506861448288,
+    "dev_loss": 0.8458991646766663,
+    "finite": true
+   },
+   {
+    "epoch": 2,
+    "lr": 1e-05,
+    "train_loss": 1.1445151716470718,
+    "dev_loss": 0.8267841041088104,
+    "finite": true
+   }
+  ],
+  "over_fail_line_raw_a3_a1": false,
+  "stated_wall_seconds_raw_a3_a1": 52.4,
+  "measured_wall_seconds_raw_a3_a1": 52.83,
+  "pos_weight_raw_a3_a1": 1273.4786523148334
+ }
+}

@@ -1,0 +1,1075 @@
+"""Track-before-detect (track integration, ``localizer.gate.track_integration``), against spec_0004 section 10.
+
+Small volumes of seeded noise with points of light drawn on them: a point on
+a straight path is summed along it and its candidate detection's path lies
+on it; a point that turns is followed by B and not by a straight window as
+long as B's span; the same ground content seen with a pointing path and with none gives the same
+integrated score where both hold it, and a point fixed on the ground while the
+line of sight moves is summed where it appears; the valid mask is honoured
+(excluded values never reach an output, a path through a masked band is scored
+on what it has with an unchanged null, too few frames give no score, a zero is
+a value); the scale is measured, not assumed (white, smoothed, scaled and
+frame-correlated noise all give a path a unit null spread); what is returned is
+consistent; the same input gives the same bytes; and the edges (no candidate detection, a path
+that starts in the first valid frame, one that leaves the frame, two points
+that cross). The beside-a-track reading of the scorer is in
+``test_track_integration_scorer.py``.
+
+Configs are built here, not loaded, so the volumes stay small: a largest speed
+of 1 px/frame, windows of 5 and 9 frames (17 only where B is set against it),
+512 scale samples and 32 voxels per group. Noise is unit white unless a test
+says otherwise. "Single path" configs use a largest speed of 0.1 px/frame,
+under the bank's step, so the bank holds only the zero velocity and the
+integrated score is one path's score, with no maximum over a bank.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+
+import numpy as np
+import pytest
+from scipy import ndimage
+
+from localizer.gate import one_frame_contrast as ofc
+from localizer.gate import track_integration as ti
+
+from tests.synth.layered_helpers import REPO
+
+FLOOR = 2.0
+"""Candidate detections' floor, score units (the scorer's default)."""
+PEAK_R = 2
+"""Candidate detections' window half-size, px (brief_0013 section 6)."""
+MATCH = 2.0
+"""A candidate detection this close to a point is on it, px (brief_0013 section 6)."""
+T, H, W = 24, 48, 48
+"""Default volume, frames x rows x columns: B's 18-frame span fits, and a frame holds the 32 interior voxels per group."""
+AMP = 6.0
+"""Peak of a drawn point, in units of the unit noise: bright enough that the candidate detection sits on the point in every frame."""
+SINGLE = 0.1
+"""A largest speed under every bank step used here (1/4 and 1/2 px/frame): the bank is the zero velocity alone."""
+
+
+def _cfg(**kw) -> ti.TrackIntegrationConfig:
+    """A small test config; keyword arguments replace fields."""
+    base = dict(max_speed_px_per_frame=1.0, straight_windows_frames=(5, 9), bend_block_frames=6,
+                bend_velocity_step_px_per_frame=0.5, min_share=0.6, spread_quantiles=(0.158655, 0.841345),
+                scale_samples=512, min_group_voxels=32, sample_seed=7, pick_frame_ratio_max=0.72,
+                pick_pairs_max=100.0, pick_pair_level=4.0, pick_pair_offset_px=8)
+    base.update(kw)
+    return ti.TrackIntegrationConfig(**base)
+
+
+def _blob(shape: tuple[int, int, int], pos: np.ndarray, amp: float = AMP, sigma_px: float = 1.0) -> np.ndarray:
+    """A Gaussian point of light, peak ``amp``, sampled at pixel centres, at ``pos`` (``(T, 2)`` px) in each frame.
+
+    A point's matched-filter score is smooth like this, so a path half a pixel
+    off still collects most of it.
+    """
+    n_t, h, w = shape
+    yy, xx = np.mgrid[:h, :w]
+    out = np.zeros(shape, dtype=np.float64)
+    for t in range(n_t):
+        out[t] = amp * np.exp(-((yy - pos[t, 0]) ** 2 + (xx - pos[t, 1]) ** 2) / (2.0 * sigma_px ** 2))
+    return out
+
+
+def _noise(seed: int, shape: tuple[int, int, int] = (T, H, W)) -> np.ndarray:
+    """Seeded unit white noise, float64."""
+    return np.random.default_rng(seed).standard_normal(shape)
+
+
+def _mark_near(res: ti.IntegratedScore, t: int, p: np.ndarray) -> tuple[int, float]:
+    """Row of the candidate detection in frame ``t`` nearest the position ``p`` (px), and its distance, px."""
+    sel = np.nonzero(res.mark_t == t)[0]
+    assert sel.size, f"{res.name}: no candidate detection in frame {t}"
+    d = np.hypot(res.mark_y[sel] - p[0], res.mark_x[sel] - p[1])
+    return int(sel[np.argmin(d)]), float(d.min())
+
+
+def _path(res: ti.IntegratedScore, i: int) -> tuple[np.ndarray, np.ndarray]:
+    """Candidate detection ``i``'s path: frames ``(L,)`` (-1 past the scene) and positions ``(L, 2)`` px."""
+    return res.path_t[i].astype(np.int64), np.stack([res.path_y[i], res.path_x[i]], axis=1).astype(np.int64)
+
+
+def _same(a: ti.IntegratedScore, b: ti.IntegratedScore) -> bool:
+    """True when two integrated scores hold the same bytes in every array and the same scalars."""
+    for f in dataclasses.fields(ti.IntegratedScore):
+        x, y = getattr(a, f.name), getattr(b, f.name)
+        if isinstance(x, np.ndarray):
+            if x.dtype != y.dtype or x.shape != y.shape or x.tobytes() != y.tobytes():
+                return False
+        elif x != y:
+            return False
+    return True
+
+
+# ---------------------------------------------------------------------------
+# A point on a straight path
+# ---------------------------------------------------------------------------
+
+STRAIGHT_SEEDS = (100, 101, 102)
+
+
+@pytest.fixture(scope="module", params=STRAIGHT_SEEDS)
+def straight_scene(request):
+    """A point at a constant velocity off the bank's grid, over unit noise, integrated by S5 and S9.
+
+    Velocity and start are drawn from the seed: |v| per axis under 0.7
+    px/frame, passing within 3 px of the centre at frame 12.
+
+    Returns:
+        ``(pos, point, results)``: ``(T, 2)`` px, the noise-free point
+        ``(T, H, W)``, and ``integrate``'s dict.
+    """
+    rng = np.random.default_rng(request.param)
+    v = rng.uniform(-0.7, 0.7, 2)
+    p0 = np.array([24.0, 24.0]) + rng.uniform(-3.0, 3.0, 2) - 12.0 * v
+    pos = p0 + np.arange(T)[:, None] * v
+    point = _blob((T, H, W), pos)
+    s = (rng.standard_normal((T, H, W)) + point).astype(np.float32)
+    return pos, point, ti.integrate(s, np.zeros((T, 2)), _cfg(), FLOOR, PEAK_R, ("S5", "S9"))
+
+
+@pytest.mark.parametrize("name", ["S5", "S9"])
+def test_point_on_a_straight_path_is_summed_along_it(straight_scene, name):
+    """The candidate detection on the point reaches 0.65 of the frames' total and its path lies on the point's.
+
+    The frames' total is the most the window's frames hold of the point: the
+    sum of its peak in each, over the spread of the null distribution of an ``L``-frame sum,
+    ``sqrt(L)`` for unit white noise after per-frame standardization. Share
+    0.65: a path at most 0.5 px per axis off the point's centre keeps
+    ``exp(-0.25) = 0.78`` of a 1 px Gaussian, and one noise sigma of the sum is
+    under 0.08 of a total of at least ``6 sqrt(5) = 13``; the share measured
+    over 48 such cases (8 seeds, both windows, 3 frames) was at least 0.758.
+
+    Path: in every frame it uses, the path lies within the scorer's match
+    radius (2.0 px, the distance at which a candidate detection is called on a target) of
+    the point's position in that frame. The bank's step is set by the longest
+    configured window, so a short window searches many velocities whose paths
+    keep nearly all of the point's light, and noise picks among them; the
+    candidate detection itself sits up to a pixel off the point. Measured: at most 1.32 px
+    over 8 seeds (100 to 107), both windows and 3 frames, where the share was
+    at least 0.821.
+    """
+    pos, point, res = straight_scene
+    r = res[name]
+    k = int(name[1:]) // 2
+    for t0 in (8, 12, 16):
+        i, d = _mark_near(r, t0, pos[t0])
+        assert d <= MATCH                                     # on the point, the scorer's match radius
+        total = sum(point[t0 + j].max() for j in range(-k, k + 1)) / np.sqrt(2 * k + 1)
+        assert r.mark_value[i] >= 0.65 * total
+        pt, pp = _path(r, i)
+        np.testing.assert_array_equal(pt, t0 + np.arange(-k, k + 1))
+        dist = np.hypot(*(pp - pos[pt]).T)
+        assert dist.max() <= MATCH
+        assert r.path_used[i].all()
+
+
+# ---------------------------------------------------------------------------
+# A path that bends
+# ---------------------------------------------------------------------------
+
+TURN_FRAME = 12
+"""The frame at which the turning point's velocity starts to change."""
+
+
+def _turning_positions() -> np.ndarray:
+    """A point moving (0, 1) px/frame, turning through (0.5, 0.5) twice to (1, 0) px/frame from frame 12.
+
+    Every velocity is on B's 0.5 px/frame grid and changes by one step a
+    frame, so B can hold the path exactly; positions are whole pixels except
+    at frame 12 (a half pixel on both axes).
+    """
+    vel = np.zeros((T, 2))
+    for t in range(1, T):
+        vel[t] = (0.0, 1.0) if t < TURN_FRAME else ((0.5, 0.5) if t < TURN_FRAME + 2 else (1.0, 0.0))
+    return np.array([10.0, 12.0]) + np.cumsum(vel, axis=0)
+
+
+@pytest.fixture(scope="module")
+def turning_scene():
+    """The turning point at peak 4 over unit noise, integrated by S17 and B (block 6: span 18 frames)."""
+    pos = _turning_positions()
+    s = (_noise(200) + _blob((T, H, W), pos, amp=4.0)).astype(np.float32)
+    cfg = _cfg(straight_windows_frames=(5, 9, 17))
+    return pos, ti.integrate(s, np.zeros((T, 2)), cfg, FLOOR, PEAK_R, ("S17", "B"))
+
+
+def test_bending_path_follows_a_turn_and_a_straight_window_does_not(turning_scene):
+    """B's candidate detection on the point has a path within 1 px of it in every frame of its 18; S17's strays more than 2 px.
+
+    B tolerance 1.0 px per axis: 0.5 px for the point's half-pixel position at
+    frame 12 (the candidate detection and the path sit on whole pixels) plus 0.5 px for a
+    path rounded frame by frame. S17's bound 2 px: a straight 17-frame chord
+    of a right-angle turn of 1 px/frame is off the corner by about 4 px
+    (measured 3.0 to 8.5 px over three seeds), so 2 px separates the two with
+    room. The frames are those where the turn is inside both windows.
+    """
+    pos, res = turning_scene
+    for t0 in (10, 12, 14):
+        ib, db = _mark_near(res["B"], t0, pos[t0])
+        assert db <= MATCH
+        pt, pp = _path(res["B"], ib)
+        u = res["B"].path_used[ib]
+        assert u.sum() == _cfg().bend_span_frames                 # all 18 frames scored and in the frame
+        assert np.abs(pp[u] - pos[pt[u]]).max() <= 1.0
+        i_s, _ = _mark_near(res["S17"], t0, pos[t0])
+        st, sp_ = _path(res["S17"], i_s)
+        us = res["S17"].path_used[i_s]
+        assert np.abs(sp_[us] - pos[st[us]]).max() > 2.0
+        # A sum that follows the point holds more of it than one that cuts the corner.
+        assert res["B"].mark_value[ib] > res["S17"].mark_value[i_s]
+
+
+# ---------------------------------------------------------------------------
+# The ground and the sensor
+# ---------------------------------------------------------------------------
+
+def _pointed_pair(shift_step: int, seed: int = 5) -> tuple[np.ndarray, np.ndarray, np.ndarray, int, int]:
+    """The same ground content with no pointing and with a pointing path of whole-pixel shifts.
+
+    Ground: 16 frames of 28 x 28 unit noise, placed with a margin of 14 px in
+    a 56 x 56 frame (NaN elsewhere). Pointed: frame ``t`` holds the same
+    ground at ``g + d_t`` with ``d_t`` a random walk of steps in
+    ``shift_step * {-2..2}`` px, clipped to 4 px. The margin exceeds the
+    farthest a path reaches (B's 9-frame span at 1 px/frame, 8 px, plus 4 px
+    of shift), so no path that touches the ground leaves the frame in either
+    volume.
+
+    Returns:
+        ``(gs, pointed, d, G, M)``: two ``(16, 56, 56)`` volumes, ``d``
+        int ``(16, 2)``, the ground size and the margin.
+    """
+    n_t, g, m = 16, 28, 14
+    size = g + 2 * m
+    rng = np.random.default_rng(seed)
+    ground = rng.standard_normal((n_t, g, g)).astype(np.float32)
+    gs = np.full((n_t, size, size), np.nan, dtype=np.float32)
+    gs[:, m:m + g, m:m + g] = ground
+    d = np.clip(np.cumsum(rng.integers(-2, 3, (n_t, 2)) * shift_step, axis=0), -4, 4)
+    pointed = np.full_like(gs, np.nan)
+    for t in range(n_t):
+        pointed[t, m + d[t, 0]:m + d[t, 0] + g, m + d[t, 1]:m + d[t, 1] + g] = ground[t]
+    return gs, pointed, d, g, m
+
+
+@pytest.mark.parametrize("shift_step, cfg_kw, names", [
+    (2, {}, ("S5", "S9", "B")),
+    (1, {"straight_windows_frames": (3,), "bend_velocity_step_px_per_frame": 1.0}, ("S3", "B")),
+    (1, {}, ("S5", "S9", "B")),
+], ids=["even_shifts", "odd_shifts_whole_pixel_bank", "odd_shifts_half_pixel_bank"])
+def test_ground_and_sensor_agree_where_both_hold(shift_step, cfg_kw, names):
+    """Integrated with its shifts, the pointed volume gives the ground-stabilized score, bit for bit, on the shared ground.
+
+    Exact, not within a tolerance: with whole-pixel shifts every path covers
+    the same ground voxels in the same order, the interiors and the samples
+    (seeded per frame, from interiors that are translates in row-major order)
+    are the same voxels, so the same float32 operations run on the same
+    values. The stage rounds ``v j + d_{t0+j} - d_{t0}`` with halves up,
+    which commutes with any whole-pixel shift; the third case (odd shifts,
+    half-pixel banks) holds every half-pixel tie and failed with ``rint``'s
+    halves to even (up to 2.6 in S5's score) before the stage changed to it.
+    """
+    gs, pointed, d, g, m = _pointed_pair(shift_step)
+    if shift_step == 1:
+        assert (np.abs(np.diff(d, axis=0)) % 2 == 1).any()        # the case holds odd shift differences
+    cfg = _cfg(bend_block_frames=3, scale_samples=4096, **cfg_kw)
+    ra = ti.integrate(gs, np.zeros((gs.shape[0], 2)), cfg, FLOOR, PEAK_R, names)
+    rb = ti.integrate(pointed, d.astype(np.float64), cfg, FLOOR, PEAK_R, names)
+    for name in names:
+        a = ra[name].score[:, m:m + g, m:m + g]
+        b = np.stack([rb[name].score[t, m + d[t, 0]:m + d[t, 0] + g, m + d[t, 1]:m + d[t, 1] + g]
+                      for t in range(gs.shape[0])])
+        assert np.isfinite(a).mean() > 0.8, name                 # most of the ground is scored
+        assert a.tobytes() == b.tobytes(), name
+        # Nothing outside the shared ground is scored in either volume.
+        assert int(ra[name].valid.sum()) == int(np.isfinite(a).sum())
+        assert int(rb[name].valid.sum()) == int(np.isfinite(b).sum())
+
+
+def test_point_fixed_on_the_ground_is_summed_where_it_appears():
+    """A ground-fixed point seen by a moving line of sight is summed along its sensor track only when the shifts are given.
+
+    Line of sight: ``d_t = (0.6, -0.45) (t - 12)`` px, 0.75 px/frame, more
+    than the bank's largest speed (0.25 px/frame), so without the shifts no
+    straight path of S9 can follow the point. With them, the zero ground
+    velocity lies on the point's track. Share 0.65 and path tolerance 1.0 px
+    per axis as in the straight-path test (rounding 0.5 px, the candidate
+    detection's grid
+    neighbour velocity at most 0.25 x 4 = 1 px at the window's end but the
+    zero velocity is exact). Without shifts the candidate detection keeps at most 0.6 of
+    that value: a path that falls 1 px further behind each frame from the
+    centre holds the point in about 3 of 9 frames.
+    """
+    t = np.arange(T)
+    d = np.stack([0.6 * (t - 12), -0.45 * (t - 12)], axis=1)
+    pos = np.array([24.0, 24.0]) + d
+    point = _blob((T, H, W), pos)
+    s = (_noise(300) + point).astype(np.float32)
+    cfg = _cfg(max_speed_px_per_frame=0.25)
+    with_d = ti.integrate(s, d, cfg, FLOOR, PEAK_R, ("S9",))["S9"]
+    without = ti.integrate(s, np.zeros((T, 2)), cfg, FLOOR, PEAK_R, ("S9",))["S9"]
+    for t0 in (8, 12, 16):
+        i, dist = _mark_near(with_d, t0, pos[t0])
+        assert dist <= MATCH
+        total = sum(point[t0 + j].max() for j in range(-4, 5)) / 3.0
+        assert with_d.mark_value[i] >= 0.65 * total
+        pt, pp = _path(with_d, i)
+        assert np.abs((pp - pp[4]) - (d[pt] - d[t0])).max() <= 1.0
+        j, dist2 = _mark_near(without, t0, pos[t0])
+        best_without = without.mark_value[j] if dist2 <= MATCH else 0.0
+        assert best_without <= 0.6 * with_d.mark_value[i]
+
+
+# ---------------------------------------------------------------------------
+# The valid mask
+# ---------------------------------------------------------------------------
+
+def _masked_residual(seed: int = 21) -> tuple[np.ndarray, np.ndarray]:
+    """A 20 x 40 x 40 residual of unit noise with a point, and a valid mask with a band and scattered holes.
+
+    Holes at 1 in 2000 voxels (about one a frame): each becomes a 7 x 7 hole
+    of the matched score, and a frame must keep an interior of
+    ``min_group_voxels`` for the straight windows to score it.
+    """
+    n_t, h, w = 20, 40, 40
+    rng = np.random.default_rng(seed)
+    pos = np.stack([np.full(n_t, 20.0), 10.0 + 0.9 * np.arange(n_t)], axis=1)
+    r = rng.standard_normal((n_t, h, w)) + _blob((n_t, h, w), pos)
+    valid = np.ones((n_t, h, w), dtype=bool)
+    valid[:8, 12:20] = False                                   # a band of rows absent from the first frames
+    valid &= rng.random((n_t, h, w)) > 0.0005                  # and scattered single voxels
+    return r, valid
+
+
+def test_values_at_excluded_voxels_reach_no_output():
+    """Changing the residual where the mask excludes it (to 1e6, NaN, +inf) changes no byte of any integrator's output.
+
+    The input goes through ``matched_score`` as the scorer does: the mask's
+    NaN is the stage's only sign of "no residual". PSF FWHM 1.5 px and filter
+    half-size 3 px stand in for the front end's (any values serve: the claim
+    is that the excluded values are never read).
+    """
+    r, valid = _masked_residual()
+    cfg = _cfg(bend_block_frames=3)
+    names = ("N", "S5", "S9", "B")
+    shifts = np.zeros((r.shape[0], 2))
+    ref = ti.integrate(ti.matched_score(r, valid, 1.5, 3), shifts, cfg, FLOOR, PEAK_R, names)
+    for bad in (1e6, np.nan, np.inf):
+        r2 = r.copy()
+        r2[~valid] = bad
+        out = ti.integrate(ti.matched_score(r2, valid, 1.5, 3), shifts, cfg, FLOOR, PEAK_R, names)
+        for name in names:
+            assert _same(ref[name], out[name]), (name, bad)
+    for name in names:
+        assert ref[name].valid.mean() > 0.3 and ref[name].mark_t.size > 0, name   # not vacuous
+
+
+BAND_ROWS = (16, 32)
+"""Rows of the band masked in frames 0 to 11 of the band test."""
+BAND_FRAMES = 12
+
+
+def _band_volume(noise: np.ndarray) -> np.ndarray:
+    """The noise as float32 with rows 16 to 31 NaN in frames 0 to 11 (a band a path crosses into)."""
+    s = noise.astype(np.float32).copy()
+    s[:BAND_FRAMES, BAND_ROWS[0]:BAND_ROWS[1]] = np.nan
+    return s
+
+
+def _window_sums(z: np.ndarray, ok: np.ndarray, k: int) -> tuple[np.ndarray, np.ndarray]:
+    """The zero-velocity path's sum of the standardized score and its count of scored frames, over ``2k + 1`` frames."""
+    n_t = z.shape[0]
+    zs = np.zeros(z.shape, dtype=np.float64)
+    cnt = np.zeros(z.shape, dtype=np.int64)
+    for t0 in range(n_t):
+        for j in range(max(0, t0 - k), min(n_t, t0 + k + 1)):
+            zs[t0] += z[j]
+            cnt[t0] += ok[j]
+    return zs, cnt
+
+
+@pytest.mark.parametrize("kind", ["white", "frame_correlated"])
+def test_path_through_a_masked_band_keeps_a_unit_null(kind):
+    """On noise, a single path's score has mean 0 and spread 1 whether it holds all its frames or only some.
+
+    The band is masked in frames 0 to 11, so at frames 13 to 15 S9's path in
+    the band holds 6 to 8 of its 9 frames, and B's (frames 12 to 23, span
+    6 to 23) 12 of 18; outside the band they hold all. The
+    frame-correlated noise is ``(n_t + n_{t-1}) / sqrt 2`` (lag-1 correlation
+    0.5), where a partial sum's spread needs the measured frame covariance.
+
+    Tolerances: mean within 0.2 and standard deviation within 0.15 of 1. The
+    partial group holds 3 x 16 x 48 = 2304 scores of at least 768 independent
+    positions (S9; B 12 x 768): the mean's standard error is at most 0.036,
+    the median measured on 512 samples adds 0.055 (1.25 / sqrt 512), and the
+    spread on 512 samples 4.9 percent (1.1 / sqrt 512); 0.2 and 0.15 are
+    about 3 combined standard errors. Measured: means within 0.07, standard
+    deviations within 0.03 of 1.
+    """
+    n = _noise(11, (T + 1, H, W))
+    noise = n[1:] if kind == "white" else (n[1:] + n[:-1]) / np.sqrt(2.0)
+    s = _band_volume(noise)
+    r = ti.integrate(s, np.zeros((T, 2)), _cfg(max_speed_px_per_frame=SINGLE), FLOOR, PEAK_R, ("S9", "B"))
+    band = slice(*BAND_ROWS)
+    groups = {"S9": (r["S9"].score[13:16, band], r["S9"].score[16:20, 34:]),
+              "B": (r["B"].score[12:, band], r["B"].score[12:, 36:])}
+    for name, (part, full) in groups.items():
+        for g in (part, full):
+            assert np.isfinite(g).all(), name
+            assert abs(float(g.mean())) <= 0.2, name
+            assert abs(float(g.std()) - 1.0) <= 0.15, name
+
+
+def test_too_few_frames_give_no_score():
+    """In the band, S9 at frame 12 holds 5 of 9 frames, under ``ceil(0.6 x 9) = 6``: no score; S5 there holds 3 of 5: scored.
+
+    The voxels are scored in the input (frame 12 is past the band), so the
+    NaN is the stage's share rule. Held on the band's rows 20 to 27, at
+    least 4 px (S9's reach at 1 px/frame over 4 frames) from its edges: a
+    path from a row nearer the edge can run diagonally into scored rows and
+    hold more frames. Exact counts, no tolerance.
+    """
+    s = _band_volume(_noise(12))
+    r = ti.integrate(s, np.zeros((T, 2)), _cfg(), FLOOR, PEAK_R, ("S5", "S9"))
+    band = slice(*BAND_ROWS)
+    deep = slice(BAND_ROWS[0] + 4, BAND_ROWS[1] - 4)
+    assert np.isfinite(s[12, band]).all()
+    assert not r["S9"].valid[12, deep].any()
+    assert r["S9"].valid[13, band].all()                       # 6 of 9 frames: scored
+    assert r["S5"].valid[12, band].all()                       # frames 10 and 11 missing: 3 of 5
+    assert not r["S5"].valid[11, band].any()                   # the input has no score there
+
+
+@pytest.mark.parametrize("name, k", [("S5", 2), ("S9", 4)])
+def test_a_path_is_scored_on_the_voxels_it_has_and_a_zero_is_a_value(name, k):
+    """A single path's score is one affine function of its standardized sum per frame and count, zeros counted.
+
+    The volume holds the band and a 6 x 6 block of exact zeros in frame 5
+    (inside the valid region). For each frame and each count of scored frames
+    the score must be ``a (sum of z over the path's scored frames) + b``: the
+    frames it lacks add nothing, and the zeros are summed (a zero read as "no
+    residual" would lower those voxels' count and move them off their
+    group's line). Tolerance 1e-4: float32 sums of nine values near 1 and a
+    scaling round at about 1e-6. Groups under ``ceil(0.6 L)`` frames must be
+    NaN, the others finite.
+    """
+    s = _band_volume(_noise(13))
+    s[5, 36:42, 36:42] = 0.0
+    cfg = _cfg(max_speed_px_per_frame=SINGLE)
+    sc = ti.integrate(s, np.zeros((T, 2)), cfg, FLOOR, PEAK_R, (name,))[name].score
+    z, ok, _ = ti.standardize_frames(s, cfg)
+    zs, cnt = _window_sums(z, ok, k)
+    need = int(np.ceil(0.6 * (2 * k + 1) - 1e-9))
+    checked = 0
+    for t0 in range(T):
+        for n in np.unique(cnt[t0][ok[t0]]):
+            g = ok[t0] & (cnt[t0] == n)
+            if n < need:
+                assert np.isnan(sc[t0][g]).all()
+                continue
+            assert np.isfinite(sc[t0][g]).all()
+            x, y = zs[t0][g], sc[t0][g].astype(np.float64)
+            a, b = np.polyfit(x, y, 1)
+            assert a > 0 and np.abs(a * x + b - y).max() <= 1e-4, (t0, n)
+            checked += 1
+    assert checked > T                                         # frames with a partial group as well as a full one
+    assert np.isfinite(sc[5, 36:42, 36:42]).all()
+    # The zeros are values: as NaN they would leave frame 5 unscored there and change the neighbours' sums.
+    s_nan = s.copy()
+    s_nan[5, 36:42, 36:42] = np.nan
+    sc_nan = ti.integrate(s_nan, np.zeros((T, 2)), cfg, FLOOR, PEAK_R, (name,))[name].score
+    assert np.isnan(sc_nan[5, 36:42, 36:42]).all()
+    assert not np.array_equal(sc[4, 36:42, 36:42], sc_nan[4, 36:42, 36:42])
+
+
+# ---------------------------------------------------------------------------
+# No white-noise constant
+# ---------------------------------------------------------------------------
+
+def _noise_kinds(seed: int = 31, shape: tuple[int, int, int] = (T, 64, 64)) -> dict[str, np.ndarray]:
+    """Four noises: unit white; the same smoothed in space (Gaussian 1.5 px, std 0.19); scaled by 3; frame-correlated."""
+    n = _noise(seed, (shape[0] + 1,) + shape[1:])
+    return {"white": n[1:], "smoothed": ndimage.gaussian_filter(n[1:], (0, 1.5, 1.5)), "scaled": 3.0 * n[1:],
+            "frame_correlated": (n[1:] + n[:-1]) / np.sqrt(2.0)}
+
+
+def test_path_null_spread_is_one_whatever_the_noise():
+    """A single path's score on noise has standard deviation 1 within 0.1 on white, smoothed, scaled and frame-correlated noise.
+
+    Without a measured scale the 9-frame sum's spread would be 3 (white),
+    0.56 (smoothed), 9 (scaled) and 4.1 (frame-correlated, ``sqrt(9 + 8)``):
+    checked here on the raw sums, so the test would catch a stage that
+    assumed unit white noise. Tolerance 0.1: the smoothing leaves about 150
+    independent positions in a 64 x 64 frame (4 pi 1.5^2 = 28 voxels per
+    independent one), so a frame's spread is held to about 9 percent and the
+    pooled standard deviation over 24 frames to about 2 to 3 percent; 0.1 is
+    about 4 of those. White, scaled and frame-correlated are much tighter.
+    """
+    raw = {}
+    for kind, v in _noise_kinds().items():
+        s = v.astype(np.float32)
+        r = ti.integrate(s, np.zeros((T, 2)), _cfg(max_speed_px_per_frame=SINGLE), FLOOR, PEAK_R, ("S9", "B"))
+        for name in ("S9", "B"):
+            sc = r[name].score[r[name].valid]
+            assert abs(float(sc.std()) - 1.0) <= 0.1, (kind, name, float(sc.std()))
+        raw[kind] = float(sum(v[8 + j] for j in range(-4, 5)).std())
+    assert max(raw.values()) / min(raw.values()) > 10.0           # the raw sums are far from one scale
+
+
+def test_score_does_not_change_when_the_noise_is_scaled():
+    """Every summed integrator's output on ``2.5 x`` the score equals its output on the score, within 1e-4.
+
+    Each frame is standardized by its own median and spread, so a scale
+    factor cancels before any sum. Tolerance 1e-4: float32 rounding of the
+    scaled input (about 1e-7 relative) carried through sums of up to 18
+    frames. The candidate detections are compared through the scores.
+    """
+    s = (_noise(41) + _blob((T, H, W), np.tile([[20.0, 20.0]], (T, 1)))).astype(np.float32)
+    names = ("S5", "S9", "B")
+    a = ti.integrate(s, np.zeros((T, 2)), _cfg(), FLOOR, PEAK_R, names)
+    b = ti.integrate((2.5 * s).astype(np.float32), np.zeros((T, 2)), _cfg(), FLOOR, PEAK_R, names)
+    for name in names:
+        np.testing.assert_array_equal(a[name].valid, b[name].valid)
+        np.testing.assert_allclose(a[name].score, b[name].score, atol=1e-4, equal_nan=True)
+
+
+# ---------------------------------------------------------------------------
+# What is returned
+# ---------------------------------------------------------------------------
+
+@pytest.fixture(scope="module")
+def returned():
+    """N, S5, S9 and B on the masked residual's matched score (two points' worth of candidate detections and many on noise)."""
+    r, valid = _masked_residual(seed=22)
+    s = ti.matched_score(r, valid, 1.5, 3)
+    return s, ti.integrate(s, np.zeros((s.shape[0], 2)), _cfg(bend_block_frames=3), FLOOR, PEAK_R,
+                           ("N", "S5", "S9", "B"))
+
+
+@pytest.mark.parametrize("name, length", [("N", 1), ("S5", 5), ("S9", 9), ("B", 9)])
+def test_what_is_returned_is_consistent(returned, name, length):
+    """Valid is exactly where the score is a number; every candidate detection at or above the floor has a path through itself.
+
+    The candidate detections are ``find_peaks`` of the returned score (all of them, each at
+    or above the floor); each has one path column in its own frame, holding
+    the candidate detection's own position, used; a used frame lies inside the scene and the
+    frame on a voxel the input scores; ``mark_index`` finds each candidate
+    detection and nothing else. Exact, no tolerance.
+    """
+    s, res = returned
+    r = res[name]
+    assert r.name == name and r.score.dtype == np.float32 and r.score.shape == s.shape
+    np.testing.assert_array_equal(r.valid, np.isfinite(r.score))
+    pk = ofc.find_peaks(r.score, FLOOR, PEAK_R)
+    for key, arr in (("t", r.mark_t), ("y", r.mark_y), ("x", r.mark_x), ("value", r.mark_value)):
+        np.testing.assert_array_equal(arr, pk[key])
+    m = r.mark_t.size
+    assert m > 10 and (r.mark_value >= FLOOR).all()
+    for arr in (r.path_t, r.path_y, r.path_x, r.path_used):
+        assert arr.shape == (m, length)
+    own = r.path_t == r.mark_t[:, None]
+    np.testing.assert_array_equal(own.sum(axis=1), np.ones(m))
+    np.testing.assert_array_equal(r.path_y[own], r.mark_y)
+    np.testing.assert_array_equal(r.path_x[own], r.mark_x)
+    assert r.path_used[own].all()
+    u = r.path_used
+    assert (r.path_t[u] >= 0).all()
+    assert np.isfinite(s[r.path_t[u], r.path_y[u], r.path_x[u]]).all()
+    np.testing.assert_array_equal(r.mark_index(r.mark_t, r.mark_y, r.mark_x), np.arange(m))
+    # A pixel beside a candidate detection is not one: within the 2 px window only one of two different values is a maximum.
+    beside = r.mark_x + 1 < s.shape[2]
+    assert (r.mark_index(r.mark_t[beside], r.mark_y[beside], r.mark_x[beside] + 1) == -1).all()
+
+
+# ---------------------------------------------------------------------------
+# Determinism
+# ---------------------------------------------------------------------------
+
+def test_same_input_twice_gives_the_same_bytes():
+    """Every integrator run twice on equal copies of an input gives byte-equal outputs (the samples are seeded)."""
+    r, valid = _masked_residual(seed=23)
+    s = ti.matched_score(r, valid, 1.5, 3)
+    cfg = _cfg(bend_block_frames=3)
+    names = ("N", "S5", "S9", "B")
+    a = ti.integrate(s.copy(), np.zeros((s.shape[0], 2)), cfg, FLOOR, PEAK_R, names)
+    b = ti.integrate(s.copy(), np.zeros((s.shape[0], 2)), cfg, FLOOR, PEAK_R, names)
+    for name in names:
+        assert _same(a[name], b[name]), name
+
+
+def test_longest_window_is_unchanged_by_shorter_ones_asked_with_it():
+    """S9 asked alone and asked with S5 is byte-equal: its samples are seeded per frame and window, its bank is its own."""
+    s = _noise(51).astype(np.float32)
+    alone = ti.integrate(s, np.zeros((T, 2)), _cfg(), FLOOR, PEAK_R, ("S9",))["S9"]
+    both = ti.integrate(s, np.zeros((T, 2)), _cfg(), FLOOR, PEAK_R, ("S5", "S9"))["S9"]
+    assert _same(alone, both)
+
+
+def test_shorter_window_is_unchanged_by_longer_ones_asked_with_it():
+    """S5 asked alone and asked with S9 is byte-equal (the samples are seeded per frame and window).
+
+    The scorer runs one integrator per call, and a run that asks all windows
+    at once must give the same S5.
+    """
+    s = _noise(51).astype(np.float32)
+    alone = ti.integrate(s, np.zeros((T, 2)), _cfg(), FLOOR, PEAK_R, ("S5",))["S5"]
+    both = ti.integrate(s, np.zeros((T, 2)), _cfg(), FLOOR, PEAK_R, ("S5", "S9"))["S5"]
+    diff = float(np.nanmax(np.abs(alone.score - both.score)))
+    assert _same(alone, both), (
+        f"S5 differs by up to {diff:.3f} when S9 is asked with it; the straight bank's step is set by the longest "
+        f"window asked ({ti.straight_velocities(1.0, 2).shape[0]} velocities alone, "
+        f"{ti.straight_velocities(1.0, 4).shape[0]} with S9)")
+
+
+# ---------------------------------------------------------------------------
+# Edges
+# ---------------------------------------------------------------------------
+
+def test_scene_with_no_mark():
+    """An all-NaN scene and a noise scene under a floor no score reaches both return no candidate detection and paths of zero rows."""
+    cfg = _cfg()
+    names = ("N", "S5", "S9", "B")
+    lengths = {"N": 1, "S5": 5, "S9": 9, "B": 18}
+    empty = ti.integrate(np.full((T, H, W), np.nan, np.float32), np.zeros((T, 2)), cfg, FLOOR, PEAK_R, names)
+    quiet = ti.integrate(_noise(61).astype(np.float32), np.zeros((T, 2)), cfg, 1e6, PEAK_R, names)
+    for name in names:
+        assert not empty[name].valid.any() and np.isnan(empty[name].score).all()
+        assert quiet[name].valid.any()
+        for r in (empty[name], quiet[name]):
+            assert r.mark_t.size == 0 and r.mark_value.size == 0
+            assert r.path_t.shape == r.path_y.shape == r.path_used.shape == (0, lengths[name])
+            assert r.mark_index(np.array([3]), np.array([4]), np.array([5]))[0] == -1
+
+
+def test_path_that_starts_in_the_first_valid_frame():
+    """A point whose first scored frame is frame 3 (frames 0 to 2 have no score) is detected there by S5 and B, not by S9.
+
+    S5 at frame 3 holds frames 3 to 5 of 1 to 5 (3 of 5, the share's
+    least): its candidate detection is on the point and its path uses those three frames
+    alone. S9 holds 5 of 9, under 6: no score in frame 3. B's span 0 to 17
+    holds 15 of 18. In a scene scored from frame 0, S5's path at frame 0 runs
+    past the scene's start: frames -1 and -2 are reported as -1, unused.
+    """
+    t = np.arange(T)
+    pos = np.stack([20.0 + 0.5 * t, 20.0 + 0.25 * t], axis=1)
+    s0 = (_noise(71) + _blob((T, H, W), pos)).astype(np.float32)
+    s = s0.copy()
+    s[:3] = np.nan
+    r = ti.integrate(s, np.zeros((T, 2)), _cfg(), FLOOR, PEAK_R, ("S5", "S9", "B"))
+    assert not any(r[x].valid[:3].any() for x in r)
+    assert not r["S9"].valid[3].any()
+    i, d = _mark_near(r["S5"], 3, pos[3])
+    assert d <= MATCH
+    np.testing.assert_array_equal(r["S5"].path_t[i], [1, 2, 3, 4, 5])
+    np.testing.assert_array_equal(r["S5"].path_used[i], [False, False, True, True, True])
+    ib, db = _mark_near(r["B"], 3, pos[3])
+    assert db <= MATCH
+    np.testing.assert_array_equal(r["B"].path_t[ib], np.arange(18))
+    np.testing.assert_array_equal(r["B"].path_used[ib], np.arange(18) >= 3)
+    r0 = ti.integrate(s0, np.zeros((T, 2)), _cfg(), FLOOR, PEAK_R, ("S5",))["S5"]
+    i0, d0 = _mark_near(r0, 0, pos[0])
+    assert d0 <= MATCH
+    np.testing.assert_array_equal(r0.path_t[i0], [-1, -1, 0, 1, 2])
+    np.testing.assert_array_equal(r0.path_used[i0], [False, False, True, True, True])
+
+
+def test_path_that_leaves_the_frame():
+    """A point leaving through the right edge at frame 17 is detected in its last frames; S5's path runs out of the frame, unused.
+
+    The point moves (0, 1) px/frame from column 30, so it is at column 47 at
+    frame 17. S5's candidate detection at frame 16 has its frame-18 position at column 48,
+    outside the 48 px frame and not used; at frame 17 two positions are out.
+    B cannot follow a path out of the frame (it keeps states for in-frame
+    positions only), so its path at frame 17 is held to the point only where
+    the point is in the frame, within 1 px per axis (whole-pixel point, 0.5
+    px rounding, the candidate detection at most a pixel off at the edge).
+    """
+    t = np.arange(T)
+    pos = np.stack([np.full(T, 20.0), 30.0 + t], axis=1)
+    s = (_noise(81) + _blob((T, H, W), pos)).astype(np.float32)
+    r = ti.integrate(s, np.zeros((T, 2)), _cfg(), FLOOR, PEAK_R, ("S5", "B"))
+    for t0, out in ((16, 1), (17, 2)):
+        i, d = _mark_near(r["S5"], t0, pos[t0])
+        assert d <= MATCH
+        px = r["S5"].path_x[i]
+        assert (px[-out:] >= W).all() and not r["S5"].path_used[i, -out:].any()
+        assert r["S5"].path_used[i, :-out].all()
+    ib, db = _mark_near(r["B"], 17, pos[17])
+    assert db <= MATCH
+    pt, pp = _path(r["B"], ib)
+    inside = (pt >= 0) & (pt <= 17)
+    assert np.abs(pp[inside] - pos[pt[inside]]).max() <= 1.0
+    u = r["B"].path_used[ib]
+    assert ((pp[u] >= 0) & (pp[u] < W)).all()
+
+
+def test_two_points_that_cross():
+    """Two points crossing at frame 12 are each detected with their own path away from the crossing; at it, the candidate detection follows one.
+
+    Point a moves (0, 0.8) px/frame along row 24, point b (0.8, 0) along
+    column 24; both at (24, 24) in frame 12. At frames 6 and 18 (S5's and
+    S9's windows reach the crossing no nearer than 2 frames away, where the
+    points are 3.2 px apart and resolved) each point's candidate detection is within 2 px
+    and its path's displacement from the candidate detection within 1.0 px of its own
+    point's (the straight-path tolerance) and farther from the other's.
+    The two differ by 0.8 k px per axis at the window's end, 1.6 px for S5,
+    so no fixed margin above the 1.0 px tolerance separates them. At frame
+    12 the one candidate detection's path follows one of the two within 1.0 px. B is not
+    held to a track here: a bending path may turn from one point onto the
+    other at the crossing.
+    """
+    t = np.arange(T)
+    pa = np.stack([np.full(T, 24.0), 24.0 + 0.8 * (t - 12)], axis=1)
+    pb = np.stack([24.0 + 0.8 * (t - 12), np.full(T, 24.0)], axis=1)
+    s = (_noise(91) + _blob((T, H, W), pa) + _blob((T, H, W), pb)).astype(np.float32)
+    res = ti.integrate(s, np.zeros((T, 2)), _cfg(), FLOOR, PEAK_R, ("S5", "S9"))
+    for name in ("S5", "S9"):
+        r = res[name]
+        for t0 in (6, 18):
+            for own, other in ((pa, pb), (pb, pa)):
+                i, d = _mark_near(r, t0, own[t0])
+                assert d <= MATCH
+                pt, pp = _path(r, i)
+                disp = pp - pp[pt == t0]
+                e_own = np.abs(disp - (own[pt] - own[t0])).max()
+                assert e_own <= 1.0
+                assert np.abs(disp - (other[pt] - other[t0])).max() > e_own
+        i, d = _mark_near(r, 12, pa[12])
+        assert d <= MATCH
+        pt, pp = _path(r, i)
+        disp = pp - pp[pt == 12]
+        err = [np.abs(disp - (p[pt] - p[12])).max() for p in (pa, pb)]
+        assert min(err) <= 1.0, (name, err)
+
+
+# ---------------------------------------------------------------------------
+# Config and argument validation
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("field, bad", [
+    ("max_speed_px_per_frame", 0.0), ("max_speed_px_per_frame", -1.0), ("max_speed_px_per_frame", float("inf")),
+    ("max_speed_px_per_frame", "2"), ("bend_velocity_step_px_per_frame", 0.0), ("pick_frame_ratio_max", -0.5),
+    ("pick_frame_ratio_max", float("nan")), ("pick_pairs_max", -1.0), ("pick_pair_level", 0.0),
+    ("pick_pair_offset_px", 0), ("pick_pair_offset_px", 8.0),
+    ("straight_windows_frames", (4, 9)), ("straight_windows_frames", (1,)), ("straight_windows_frames", (5, 5)),
+    ("straight_windows_frames", ()), ("bend_block_frames", 0), ("bend_block_frames", 1.5),
+    ("min_share", 0.0), ("min_share", 1.5), ("spread_quantiles", (0.8, 0.2)), ("spread_quantiles", (0.1,)),
+    ("spread_quantiles", (0.0, 0.5)), ("scale_samples", 8), ("min_group_voxels", 15), ("min_group_voxels", 32.0),
+    ("sample_seed", -1),
+])
+def test_config_validation_names_the_bad_value(field, bad):
+    """Each bad field value raises ValueError naming the field and the value as given."""
+    with pytest.raises(ValueError) as e:
+        _cfg(**{field: bad})
+    msg = str(e.value)
+    assert field in msg and repr(tuple(bad) if isinstance(bad, tuple) else bad) in msg
+
+
+def test_shipped_config_loads_and_mappings_are_checked(tmp_path):
+    """The shipped YAML loads (windows 5, 9, 17; B spans 18 frames); a mapping with a missing or extra key, or not a mapping, is refused."""
+    cfg = ti.load_config(REPO / "configs" / "gate" / "track_integration.yaml")
+    assert cfg.straight_windows_frames == (5, 9, 17) and cfg.bend_span_frames == 18
+    good = {f.name: getattr(cfg, f.name) for f in dataclasses.fields(cfg)}
+    assert ti.TrackIntegrationConfig.from_mapping(good) == cfg
+    with pytest.raises(ValueError, match="min_share"):
+        ti.TrackIntegrationConfig.from_mapping({k: v for k, v in good.items() if k != "min_share"})
+    with pytest.raises(ValueError, match="track integration"):
+        ti.TrackIntegrationConfig.from_mapping({**good, "extra": 1})
+    p = tmp_path / "bad.yaml"
+    p.write_text("- 1\n- 2\n")
+    with pytest.raises(ValueError, match="mapping"):
+        ti.load_config(p)
+
+
+def test_bad_arguments_name_what_is_wrong():
+    """An unknown integrator, a window not configured, wrong shifts, too few frames for B, and a flat frame are refused by name."""
+    s = _noise(95, (20, 32, 32)).astype(np.float32)
+    z = np.zeros((20, 2))
+    with pytest.raises(ValueError, match="S7"):
+        ti.integrate(s, z, _cfg(), FLOOR, PEAK_R, ("S7",))
+    with pytest.raises(ValueError, match=r"windows \(3,\)"):
+        ti.straight_sums(s, z, _cfg(), FLOOR, PEAK_R, windows=(3,))
+    with pytest.raises(ValueError, match="shifts_px"):
+        ti.integrate(s, np.zeros((19, 2)), _cfg(), FLOOR, PEAK_R, ("S5",))
+    with pytest.raises(ValueError, match="shifts_px"):
+        ti.integrate(s, np.full((20, 2), np.nan), _cfg(), FLOOR, PEAK_R, ("S5",))
+    with pytest.raises(ValueError, match="B spans 18 frames; the scene has 17"):
+        ti.integrate(s[:17], z[:17], _cfg(), FLOOR, PEAK_R, ("B",))
+    flat = s.copy()
+    flat[4] = 1.0
+    with pytest.raises(ValueError, match="frame 4"):
+        ti.standardize_frames(flat, _cfg())
+    with pytest.raises(ValueError, match=r"\(T, H, W\)"):
+        ti.standardize_frames(s[0], _cfg())
+
+
+# ---------------------------------------------------------------------------
+# Units
+# ---------------------------------------------------------------------------
+
+def test_toeplitz_variance_by_hand():
+    """``V(n)`` of a 3 x 3 covariance worked by hand, and ``n c_0`` for a white one.
+
+    Diagonal means: c0 = (2 + 3 + 4) / 3 = 3, c1 = (0.5 + 0.7) / 2 = 0.6,
+    c2 = 0.1. V(1) = 3, V(2) = 2 x 3 + 2 x 0.6 = 7.2, V(3) = 3 x 3 + 2 (2 x
+    0.6 + 0.1) = 11.6, which is also the sum of every entry (the measured
+    variance of the whole window's sum). Tolerance 1e-12: a few float64
+    operations on values of order 10.
+    """
+    cov = np.array([[2.0, 0.5, 0.1], [0.5, 3.0, 0.7], [0.1, 0.7, 4.0]])
+    np.testing.assert_allclose(ti._toeplitz_variance(cov), [0.0, 3.0, 7.2, 11.6], atol=1e-12)
+    assert ti._toeplitz_variance(cov)[-1] == pytest.approx(cov.sum(), abs=1e-12)
+    np.testing.assert_allclose(ti._toeplitz_variance(np.diag([1.5] * 5)), 1.5 * np.arange(6), atol=1e-12)
+
+
+def test_straight_velocities():
+    """The bank is the grid of step ``1 / half`` inside the speed disc: 13 at (1, 2), 49 at (1, 4), the zero alone under a step.
+
+    Counts are lattice points in a disc: radius 2 steps, 1 + 4 + 4 + 4 = 13
+    (the axes to 2, and the four diagonals at 1); radius 4 steps,
+    9 + 2 x 7 + 2 x 7 + 2 x 5 + 2 = 49 by rows. Neighbouring velocities
+    differ by one pixel at the window's end (step x half = 1). Tolerance
+    1e-12 on the speeds: multiples of a power of two.
+    """
+    v = ti.straight_velocities(1.0, 2)
+    assert v.shape == (13, 2)
+    assert (np.hypot(v[:, 0], v[:, 1]) <= 1.0 + 1e-12).all()
+    assert {(0.0, 0.0), (1.0, 0.0), (0.5, 0.5), (0.0, -1.0)} <= {tuple(x) for x in v.tolist()}
+    assert (0.5, 1.0) not in {tuple(x) for x in v.tolist()}
+    assert ti.straight_velocities(1.0, 4).shape == (49, 2)
+    np.testing.assert_array_equal(ti.straight_velocities(0.2, 4), [[0.0, 0.0]])
+    steps = np.unique(np.diff(np.unique(v[:, 1])))
+    np.testing.assert_allclose(steps * 2, [1.0], atol=1e-12)
+
+
+# ---------------------------------------------------------------------------
+# The choice of section 5.6 (spec_0004 Note 1, section 15.3)
+# ---------------------------------------------------------------------------
+
+PICK_T, PICK_HW, PICK_MARGIN = 16, 160, 20
+"""Scenes for the per-scene input-selection rule: 16 frames of 160 x 160 px, cut from a ground canvas this many px wider on each side."""
+
+
+def _shipped_cfg() -> ti.TrackIntegrationConfig:
+    """The shipped config: the input-selection tests are run on the shipped limits."""
+    return ti.load_config(REPO / "configs" / "gate" / "track_integration.yaml")
+
+
+def _ground_field(seed: int, smooth_px: float, hw: int = PICK_HW) -> np.ndarray:
+    """A smooth field over the ground canvas, unit standard deviation: the shape of a cloud's residual clutter."""
+    side = hw + 2 * PICK_MARGIN
+    f = ndimage.gaussian_filter(np.random.default_rng(seed).standard_normal((side, side)), smooth_px)
+    return f / f.std()
+
+
+def _seen(ground: np.ndarray, shifts: np.ndarray, hw: int = PICK_HW) -> np.ndarray:
+    """``(T, hw, hw)``: the ground canvas as each frame sees it; ground ``g`` appears at ``g + shifts[t]`` (whole px)."""
+    out = np.zeros((shifts.shape[0], hw, hw))
+    for t in range(shifts.shape[0]):
+        oy, ox = PICK_MARGIN - int(shifts[t, 0]), PICK_MARGIN - int(shifts[t, 1])
+        out[t] = ground[oy:oy + hw, ox:ox + hw]
+    return out
+
+
+def _leftover(seed: int, area_px: float, amp: float, hw: int = PICK_HW) -> np.ndarray:
+    """Strong residual clutter fixed over the ground: ``amp`` times a smooth field's magnitude inside a disc of ``area_px``."""
+    g = _ground_field(seed, 4.0, hw)
+    side = g.shape[0]
+    yy, xx = np.mgrid[:side, :side]
+    disc = (yy - side // 2) ** 2 + (xx - side // 2) ** 2 <= area_px / np.pi
+    return np.where(disc, amp * np.abs(g), 0.0)
+
+
+def _pick_of(residual: np.ndarray, shifts: np.ndarray, cfg: ti.TrackIntegrationConfig) -> tuple[dict, str]:
+    """``pick_statistics`` and ``pick_arm`` of an A1 residual with every voxel valid."""
+    s = ti.matched_score(residual, np.ones(residual.shape, bool), 2.0, 3)
+    st = ti.pick_statistics(s, shifts.astype(np.float64), cfg)
+    return st, ti.pick_arm(st, cfg)
+
+
+def _pointing(n_t: int = PICK_T) -> np.ndarray:
+    """A pointing path of whole pixels: half a pixel a frame down the rows, a third of one up the columns."""
+    t = np.arange(n_t)
+    return np.stack([t // 2, -(t // 3)], axis=1)
+
+
+def test_pick_gives_a3_to_a_strong_leftover_on_under_a_tenth_of_each_frame():
+    """Residual clutter on 5 percent of each frame, fixed over the ground, gives A3, with a pointing path and without.
+
+    The residual clutter is 8 times a smooth field's magnitude inside a disc of 5
+    percent of the 160 x 160 frame (exit criterion 1 of spec_0004 section
+    15.3). Its pairs a frame were 1330 to 1870 over four seeds while making
+    this test, against a limit of 100: the margin is over ten times. With a
+    pointing path the residual clutter moves in the sensor's frame and is read at the
+    same ground position; the two readings agree within 5 percent (measured
+    within 1 percent over those seeds).
+    """
+    cfg = _shipped_cfg()
+    zero = np.zeros((PICK_T, 2), dtype=np.int64)
+    noise = _noise(501, (PICK_T, PICK_HW, PICK_HW))
+    left = _leftover(502, 0.05 * PICK_HW ** 2, 8.0)
+    st0, arm0 = _pick_of(noise + _seen(left, zero), zero, cfg)
+    stp, armp = _pick_of(noise + _seen(left, _pointing()), _pointing(), cfg)
+    assert arm0 == "A3" and armp == "A3"
+    assert st0["pairs_per_frame"] > 10 * cfg.pick_pairs_max
+    assert stp["pairs_per_frame"] == pytest.approx(st0["pairs_per_frame"], rel=0.05)
+
+
+def test_pick_gives_a1_to_noise_and_to_noise_with_targets():
+    """Unit white noise gives A1; so does the same noise with 12 bright moving points.
+
+    White noise: the frame ratio is 1 / sqrt(2) by construction (independent
+    frames), within 0.008 (the sampling of quantile spreads on 25 600 voxels
+    a frame, median of 16 frames; 0.7063 to 0.7076 measured over three
+    seeds), and no pair passes 4 units of the difference's spread. The points
+    (peak 20, a 0.85 px Gaussian, speeds up to 1.4 px/frame) make at most a
+    few pairs a frame (0.75 to 5.3 over three seeds, the limit is 100) and
+    raise the frame ratio by under 0.01 (0.711 to 0.714 measured).
+    """
+    cfg = _shipped_cfg()
+    zero = np.zeros((PICK_T, 2), dtype=np.int64)
+    noise = _noise(503, (PICK_T, PICK_HW, PICK_HW))
+    st, arm = _pick_of(noise, zero, cfg)
+    assert arm == "A1"
+    assert st["frame_ratio"] == pytest.approx(1.0 / np.sqrt(2.0), abs=0.008)
+    assert st["pairs_per_frame"] <= 1.0
+    rng = np.random.default_rng(504)
+    p0, v = rng.uniform(20, 140, (12, 2)), rng.uniform(-1.0, 1.0, (12, 2))
+    pts = sum(_blob(noise.shape, p0[k] + v[k] * np.arange(PICK_T)[:, None], amp=20.0, sigma_px=0.85)
+              for k in range(12))
+    st, arm = _pick_of(noise + pts, zero, cfg)
+    assert arm == "A1"
+    assert st["pairs_per_frame"] <= 0.2 * cfg.pick_pairs_max
+
+
+def test_pick_counts_a_leftover_by_its_area_whatever_its_share():
+    """The same residual clutter in a frame four times larger gives the same pairs a frame and still A3; the frame ratio alone does not see it there.
+
+    The residual clutter covers 256 px: 1 percent of a 160 x 160 frame and 0.25
+    percent of a 320 x 320 one. The small frame is the large one's centre, so
+    both hold the same voxels of the residual clutter; pairs agree within 10 percent
+    (noise pairs outside are about 0; the median and the scale move a
+    little). In the large frame the frame ratio stays under its limit, so the
+    pairs reading alone sends the scene to A3.
+    """
+    cfg = _shipped_cfg()
+    big = 2 * PICK_HW
+    zero = np.zeros((PICK_T, 2), dtype=np.int64)
+    noise = _noise(505, (PICK_T, big, big))
+    left = _seen(_leftover(506, 256.0, 8.0, hw=big), zero, hw=big)
+    vol = noise + left
+    c0 = (big - PICK_HW) // 2
+    st_s, arm_s = _pick_of(vol[:, c0:c0 + PICK_HW, c0:c0 + PICK_HW], zero, cfg)
+    st_b, arm_b = _pick_of(vol, zero, cfg)
+    assert arm_s == "A3" and arm_b == "A3"
+    assert st_b["pairs_per_frame"] > cfg.pick_pairs_max
+    assert st_b["pairs_per_frame"] == pytest.approx(st_s["pairs_per_frame"], rel=0.10)
+    assert st_b["frame_ratio"] <= cfg.pick_frame_ratio_max
+
+
+def test_pick_gives_a3_to_a_weak_leftover_spread_over_the_frame():
+    """Weak residual clutter over the whole frame passes the frame ratio's limit and makes few pairs: A3 by the first reading.
+
+    The residual clutter is half of a smooth field (Gaussian 6 px, unit standard
+    deviation) over the ground, with a pointing path; in the matched score it
+    is about twice the noise and persists, so the frame ratio rose to 1.20 to
+    1.27 over four seeds against a limit of 0.72, while its pairs a frame
+    stayed at 3 or fewer. The assertion keeps a margin of 0.2.
+    """
+    cfg = _shipped_cfg()
+    noise = _noise(507, (PICK_T, PICK_HW, PICK_HW))
+    st, arm = _pick_of(noise + _seen(0.5 * _ground_field(508, 6.0), _pointing()), _pointing(), cfg)
+    assert arm == "A3"
+    assert st["frame_ratio"] > cfg.pick_frame_ratio_max + 0.2
+    assert st["pairs_per_frame"] <= cfg.pick_pairs_max
+
+
+def test_leftover_pairs_by_hand():
+    """Pairs 8 px apart along a row or a column, both over the level with one sign, both scored; counted by hand.
+
+    In a 1 x 20 frame, values 5 at columns 1 and 9 make one pair; -5 at 3 and
+    11 make another; 5 at 4 with -5 at 12 makes none (signs differ); 5 at 6
+    and 14 make none when 14 is not scored. Along the rows a 20 x 1 frame
+    gives the same. Exact counts.
+    """
+    z = np.zeros((1, 20))
+    z[0, [1, 9, 6, 14, 4]] = 5.0
+    z[0, [3, 11, 12]] = -5.0
+    ok = np.ones_like(z, dtype=bool)
+    ok[0, 14] = False
+    assert ti._leftover_pairs(z, ok, 4.0, 8) == 2
+    assert ti._leftover_pairs(z.T, ok.T, 4.0, 8) == 2
+    assert ti._leftover_pairs(z, ok, 5.0, 8) == 0      # the level is passed, not reached
+    assert ti._leftover_pairs(z, ok, 4.0, 40) == 0     # an offset wider than the frame
+
+
+def test_pick_arm_limits_and_unreadable_scenes():
+    """A1 at or under both limits; A3 over either, and when a reading is NaN or missing.
+
+    Exact comparisons on the config's limits (0.72 and 100 in the test config).
+    """
+    cfg = _cfg()
+    assert ti.pick_arm({"frame_ratio": 0.72, "pairs_per_frame": 100.0}, cfg) == "A1"
+    assert ti.pick_arm({"frame_ratio": 0.70, "pairs_per_frame": 0.0}, cfg) == "A1"
+    assert ti.pick_arm({"frame_ratio": 0.7200001, "pairs_per_frame": 0.0}, cfg) == "A3"
+    assert ti.pick_arm({"frame_ratio": 0.70, "pairs_per_frame": 100.01}, cfg) == "A3"
+    assert ti.pick_arm({"frame_ratio": float("nan"), "pairs_per_frame": 0.0}, cfg) == "A3"
+    assert ti.pick_arm({"frame_ratio": 0.70}, cfg) == "A3"
+    assert ti.pick_arm(None, cfg) == "A3"
+
+
+def test_pick_statistics_edges():
+    """A frame with too few scored voxels, or whose difference with its neighbour has too few, is left out; a scene with none has NaN readings and takes A3; bad input is refused.
+
+    Frame 2 keeps 32 voxels, under 64: it is left out, and so is frame 1,
+    whose difference is taken with frame 2; frames 0, 3, 4 and 5 are read.
+    Two identical frames have a difference with no spread, which no real
+    residual has: refused by name. A single frame has no neighbour: refused.
+    """
+    cfg = _cfg(min_group_voxels=64)
+    s = _noise(509, (6, 32, 32)).astype(np.float32)
+    s[2, :, 1:] = np.nan
+    st = ti.pick_statistics(s, np.zeros((6, 2)), cfg)
+    assert [x is None for x in st["frame_ratio_by_frame"]] == [False, True, True, False, False, False]
+    assert [x is None for x in st["pairs_by_frame"]] == [False, True, True, False, False, False]
+    none = np.full((4, 32, 32), np.nan, dtype=np.float32)
+    st = ti.pick_statistics(none, np.zeros((4, 2)), cfg)
+    assert np.isnan(st["frame_ratio"]) and np.isnan(st["pairs_per_frame"]) and ti.pick_arm(st, cfg) == "A3"
+    same = np.repeat(s[:1], 2, axis=0)
+    with pytest.raises(ValueError, match="frame 0"):
+        ti.pick_statistics(same, np.zeros((2, 2)), cfg)
+    with pytest.raises(ValueError, match="at least 2 frames"):
+        ti.pick_statistics(s[:1], np.zeros((1, 2)), cfg)
+    with pytest.raises(ValueError, match="shifts_px"):
+        ti.pick_statistics(s, np.zeros((5, 2)), cfg)
+
+
+def test_pick_statistics_same_input_same_output():
+    """The same input twice gives the same readings, to the bit."""
+    cfg = _shipped_cfg()
+    s = ti.matched_score(_noise(510, (PICK_T, 96, 96)), np.ones((PICK_T, 96, 96), bool), 2.0, 3)
+    a, b = ti.pick_statistics(s, _pointing().astype(float), cfg), ti.pick_statistics(s, _pointing().astype(float), cfg)
+    assert a == b
+
+
+def test_spread_and_standardized_frames():
+    """The spread is half the 16th-to-84th percentile span; each standardized frame has median 0 and spread 1.
+
+    ``spread`` of 0, 1, ..., 100 at (0.25, 0.75) is (75 - 25) / 2 = 25
+    exactly (linear quantiles on whole numbers). A frame of noise times 4
+    plus 7 standardizes to median 0 and spread 1 within 1e-5 (float32
+    rounding); a frame with no score gets NaN statistics and zeros.
+    """
+    assert ti.spread(np.arange(101.0), (0.25, 0.75)) == 25.0
+    assert np.isnan(ti.spread(np.array([1.0]), (0.25, 0.75)))
+    s = (4.0 * _noise(97, (3, 32, 32)) + 7.0).astype(np.float32)
+    s[1] = np.nan
+    cfg = _cfg()
+    z, ok, st = ti.standardize_frames(s, cfg)
+    assert not ok[1].any() and (z[1] == 0).all() and np.isnan(st["spread"][1])
+    for t in (0, 2):
+        assert abs(float(np.median(z[t]))) <= 1e-5
+        assert ti.spread(z[t].ravel(), cfg.spread_quantiles) == pytest.approx(1.0, abs=1e-5)

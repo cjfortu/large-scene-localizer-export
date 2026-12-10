@@ -1,6 +1,6 @@
 """Tests for the v0.5 ``checkpoint_criterion`` selection logic.
 
-Per ``documents/history/specs/stage1_v0_5_design.md`` §5.1 and §9 step 4, v0.5
+Per ``Specs/history/stage1_v0_5_design.md`` §5.1 and §9 step 4, v0.5
 introduces an explicit ``checkpoint_criterion`` config field with two
 values:
 

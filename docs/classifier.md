@@ -1,5 +1,11 @@
 # Stage 2: the classifier (`localizer.classifier`)
 
+Words this page uses in a project sense (stage, chip, target and group, target-present and
+target-absent) are defined where first used and collected in [the glossary](glossary.md).
+A stage is one model or non-learned step of the detection cascade; Stage 1 is its
+region-proposal model (the record's "gate"). A target on this page is a group: a 3D
+connected component of the ground-truth mask, which can hold more than one mover.
+
 > **This package ships no trained weights.** The weights described on this
 > page (`classifier_baseline_30k_ep64.safetensors`) are not included; `checkpoints/classifier_baseline_30k_ep64.json`
 > is their manifest, and its `val_metrics` are the target for a retrain
@@ -9,9 +15,12 @@
 > against the manifest hash (`docs/runbook.md`, step 3), and everything else
 > on this page applies unchanged.
 
-Pipeline status: gate -> classifier is measured end to end on 512² synthetic
-data; the segmenter is validated standalone only (shipped weights: epoch-19
-checkpoint, val Dice 0.391), and its integration is open work.
+Pipeline status: Stage 1 -> classifier is measured end to end on 512² synthetic
+swarm data. Stage 3 uses the weights `segmenter_m3_t10_c2_ep135` (the checkpoint saved
+after interval 135, at 30 375 optimizer steps, of its run; an interval is 225
+optimizer steps), trained and
+scored on chips of synthetic layered scenes, and is not integrated behind
+Stage 1 and the classifier (`docs/segmenter.md`).
 
 | Item | Value |
 |---|---|
@@ -29,8 +38,8 @@ A binary mover / no-mover classifier for one 128 x 128 x 64 chip: a 3-stage
 self-attention block with relative position bias over the 8 x 16 x 16 = 2048
 bottleneck tokens, and an MLP head. Input `(B, 1, 64, 128, 128)` in `[0, 1]`;
 output `(B,)` probabilities (sigmoid inside `forward`). Threshold 0.5. In the
-pipeline it runs on every chip the gate proposes and is the stage that
-removes the gate's false firing.
+pipeline it runs on every chip Stage 1 proposes and is the stage that
+removes Stage 1's false positives.
 
 The input size is fixed: the head's linear layer assumes a 16 x 16 spatial
 bottleneck, so only 128 x 128 chips work.
@@ -75,15 +84,15 @@ metadata: the canonical dataset directory holds data_all and label_msk only
 |---|---|---|---|---|---|---|
 | 1494 | 1498 | 2 | 6 | 0.9987 | 0.9960 | 0.9973 |
 
-**In the system** (gate -> classifier on the 300-scene val split of
+**In the system** (Stage 1 -> classifier on the 300-scene val split of
 `multi_target_swarm_512x512x64`, 128² crops of 512² scenes):
 
 | Measure | Value |
 |---|---|
-| Rejects the gate's non-target proposals (specificity on gate hard negatives) | 0.988 (over 1,531 chips) |
+| Rejects Stage 1's non-target proposals (specificity on Stage 1 hard negatives) | 0.988 (over 1,531 chips) |
 | False detections per scene, absent / present (mean) | 0.00 / 0.08 (present max 2) |
-| Target groups lost to a classifier reject | 186 of 4,143 (87% of all 213 lost groups) |
-| Lost groups that span a single chip | 168 of 213 |
+| Target groups missed as false negatives at the classifier | 186 of 4,143 (87% of all 213 missed groups) |
+| Missed groups that span a single chip | 168 of 213 |
 
 The classifier is near perfect on the distribution it was trained on and
 very specific in the pipeline; its weakness is recall on off-distribution
@@ -112,11 +121,11 @@ validation_2026_11_05_export.md section 4. -->
 1. **Distribution mismatch (the largest lever in the system).** Trained on
    whole 128² scenes holding a single anomalous mover; deployed on 128²
    crops of 512² scenes, where targets are off-centre, cut by the chip edge,
-   sparse within the chip, or clustered. 87% of the system's lost target
-   groups are classifier rejects, and the lost groups are mostly
+   sparse within the chip, or clustered. 87% of the system's missed target
+   groups are false negatives at the classifier, and the missed groups are mostly
    single-chip groups, consistent with this. The fix is a retrain or
    fine-tune on deployment-style crops (128² crops of 512² scenes, cut on
-   the gate's 4 x 4 chip grid). Expect both the near-zero false-detection
+   Stage 1's 4 x 4 chip grid). Expect both the near-zero false-detection
    rate and the recall to move; the current operating point is not the
    system's ceiling.
 2. **No per-sample validation predictions or confusion matrix were saved**
@@ -139,7 +148,7 @@ exits with code 2 if they do not):
 python scripts/classifier/specificity.py
 ```
 
-In the system, with the gate (needs the 512² dataset and both weight files;
+In the system, with Stage 1 (needs the 512² dataset and both weight files;
 for retrained ones add `--gate-ckpt A=<path>` and `--classifier-ckpt <path>`):
 
 ```bash

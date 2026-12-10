@@ -82,7 +82,7 @@ def make_dataloaders(
         data_root: Directory containing ``data_all/`` (mirrors the segmenter).
         batch_size: DataLoader batch size.
         num_workers: DataLoader workers.
-        val_split: Fraction held out for validation.
+        val_split: Fraction put in the validation set.
         val_split_seed: ``random_state`` for stratified split. The original
             engineer used 91 — preserved.
         max_samples: Cap the dataset to the first N samples (sorted by

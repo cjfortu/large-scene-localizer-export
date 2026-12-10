@@ -1,0 +1,40 @@
+{
+  "indices": [
+    0,
+    85
+  ],
+  "chips_dir": "stand_in_train_chips_128",
+  "residuals_dir": "stand_in_train_residual_chips_128",
+  "every_voxel": {
+    "chips": 86,
+    "truth": 61784,
+    "total": 90177536,
+    "not_truth": 90115752,
+    "pos_weight": 1458.5613103716173
+  },
+  "present_chips": {
+    "chips": 78,
+    "truth": 61784,
+    "total": 81788928,
+    "not_truth": 81727144,
+    "pos_weight": 1322.788165220769
+  },
+  "valid_voxels": {
+    "a1": {
+      "chips": 86,
+      "truth": 59493,
+      "total": 83537199,
+      "not_truth": 83477706,
+      "pos_weight": 1403.1517321365538
+    },
+    "a3": {
+      "chips": 86,
+      "truth": 54477,
+      "total": 74953065,
+      "not_truth": 74898588,
+      "pos_weight": 1374.8662371275952
+    }
+  },
+  "used": "every_voxel",
+  "seconds": 0.35225096507929265
+}

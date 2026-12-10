@@ -1,0 +1,174 @@
+"""Measure the Stage 3 loss's ``pos_weight`` on the training chips and write it into the configs (spec_0005 D6).
+
+``pos_weight`` is the class balance of the training masks: the voxels of the
+training chips' masks that are not ground truth over those that are, absent chips
+included. The shipped rule, ``H * W / 13``, is the same ratio with the ground-truth
+count assumed from a disc of radius 2 px in every frame; here it is counted.
+One value serves all three input configurations (R4). The same counts over
+the voxels where the A1 and the A3 residual have an input are reported beside
+it, since those input configurations' loss runs over those voxels only, and
+they are not used.
+
+The value and its arithmetic replace the block between the
+``# BEGIN pos_weight`` and ``# END pos_weight`` lines of each config named,
+and the counts go to one JSON.
+
+With ``--no-residuals`` no residual chip is read and only the every-voxel
+count is made, which is the value written: for a chip set that has no
+residual chips, such as one meant for the raw input configuration alone.
+
+Usage:
+    python scripts/segmenter/pos_weight.py --indices 600-2399 \\
+        --configs configs/segmenter/chips_raw.yaml configs/segmenter/chips_a1.yaml configs/segmenter/chips_a3.yaml \\
+        --out <run>/pos_weight.json
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import re
+import time
+from collections.abc import Iterable
+from pathlib import Path
+
+import numpy as np
+
+from localizer.common.paths import add_root_args, resolve_under
+from localizer.segmenter.chip_data import RESIDUAL_ARMS, chip_stems, read_residual_chip
+
+logger = logging.getLogger("pos_weight")
+
+BEGIN = "# BEGIN pos_weight"
+END = "# END pos_weight"
+PROGRESS_EVERY = 200   # a progress line every this many chips
+
+
+def class_balance(pairs: Iterable[tuple[np.ndarray, np.ndarray | None]]) -> dict:
+    """Ground-truth and total voxels over masks, each optionally restricted to a valid mask.
+
+    Args:
+        pairs: ``(mask, valid)`` per chip: ``mask`` any ``(T, H, W)`` array,
+            ground truth where > 0; ``valid`` bool of the same shape, or None for
+            every voxel.
+
+    Returns:
+        ``truth``, ``total``, ``not_truth`` voxel counts, ``chips``, and
+        ``pos_weight`` = ``not_truth`` / ``truth`` (None when no voxel
+        is ground truth).
+    """
+    truth = total = chips = 0
+    for mask, valid in pairs:
+        m = np.asarray(mask) > 0
+        if valid is not None:
+            v = np.asarray(valid, dtype=bool)
+            if v.shape != m.shape:
+                raise ValueError(f"valid {v.shape} and mask {m.shape} differ in shape")
+            truth += int(np.count_nonzero(m & v))
+            total += int(np.count_nonzero(v))
+        else:
+            truth += int(np.count_nonzero(m))
+            total += int(m.size)
+        chips += 1
+    nt = total - truth
+    return {"chips": chips, "truth": truth, "total": total, "not_truth": nt,
+            "pos_weight": (nt / truth) if truth else None}
+
+
+def sum_balances(parts: list[dict]) -> dict:
+    """``class_balance`` of several subsets of chips summed into one."""
+    truth = sum(b["truth"] for b in parts)
+    total = sum(b["total"] for b in parts)
+    nt = total - truth
+    return {"chips": sum(b["chips"] for b in parts), "truth": truth, "total": total, "not_truth": nt,
+            "pos_weight": (nt / truth) if truth else None}
+
+
+def _thousands(n: int) -> str:
+    """An integer with thin spaces as the record writes counts, e.g. ``1 887 436 800``."""
+    return f"{n:,}".replace(",", " ")
+
+
+def config_block(bal: dict, lo: int, hi: int) -> list[str]:
+    """The config lines holding ``pos_weight`` and its arithmetic."""
+    return [f"{BEGIN} (written by scripts/segmenter/pos_weight.py; do not edit by hand)",
+            f"# spec_0005 D6: class balance of the {bal['chips']} training masks, chips {lo} to {hi},",
+            "# absent chips included, every voxel. One value for all three arms.",
+            f"# truth voxels {_thousands(bal['truth'])} of {_thousands(bal['total'])};",
+            f"# pos_weight = ({_thousands(bal['total'])} - {_thousands(bal['truth'])}) / "
+            f"{_thousands(bal['truth'])} = {bal['pos_weight']:.6f}",
+            f"pos_weight: {bal['pos_weight']!r}",
+            END]
+
+
+def write_block(path: Path, lines: list[str]) -> None:
+    """Replace the ``BEGIN``/``END`` block of a config with ``lines``.
+
+    Raises:
+        ValueError: if the config does not hold exactly one such block.
+    """
+    text = path.read_text()
+    pat = re.compile(rf"^{re.escape(BEGIN)}.*?^{re.escape(END)}$", re.S | re.M)
+    if len(pat.findall(text)) != 1:
+        raise ValueError(f"{path} must hold exactly one '{BEGIN}' ... '{END}' block")
+    path.write_text(pat.sub("\n".join(lines), text))
+
+
+def _parse_range(text: str) -> tuple[int, int]:
+    """``"600-2399"`` -> ``(600, 2399)``."""
+    lo, hi = text.split("-")
+    return int(lo), int(hi)
+
+
+def main(argv: list[str] | None = None) -> None:
+    """Count, write the configs' blocks, write the JSON."""
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    p.add_argument("--indices", default="600-2399", help="Training chips, inclusive (spec_0005 D5).")
+    p.add_argument("--chips", default="layered_v2_128x128x64", help="Chip set, under the data root.")
+    p.add_argument("--residuals", default="layered_v2_residual_128x128x64", help="Residual chip set.")
+    p.add_argument("--no-residuals", action="store_true",
+                   help="Count every voxel only and read no residual chip: for a set with no residual chips "
+                        "(the raw input configuration, whose value is the every-voxel count); valid_voxels is then "
+                        "empty.")
+    p.add_argument("--configs", nargs="*", default=[], help="Configs whose pos_weight block is rewritten.")
+    p.add_argument("--out", required=True, help="JSON of the counts.")
+    add_root_args(p, ("data",))
+    a = p.parse_args(argv)
+    lo, hi = _parse_range(a.indices)
+    chips_dir = resolve_under("data", a.chips, a.data_root_dir)
+    res_dir = None if a.no_residuals else resolve_under("data", a.residuals, a.data_root_dir)
+    res_arms = () if a.no_residuals else RESIDUAL_ARMS
+    stems = chip_stems(chips_dir, lo, hi)
+    t0 = time.monotonic()
+    # Per-chip counts, summed after: holding 1800 masks and their valid masks
+    # would take about 6 GB.
+    per: dict[str, list[dict]] = {"every": [], "present": [], **{arm: [] for arm in res_arms}}
+    for n, (_, stem) in enumerate(stems, 1):
+        m = np.load(chips_dir / "label_msk" / f"{stem}_mask.npy", allow_pickle=False) > 0
+        per["every"].append(class_balance([(m, None)]))
+        if stem.endswith("_1"):
+            per["present"].append(per["every"][-1])
+        for arm in res_arms:
+            per[arm].append(class_balance([(m, read_residual_chip(res_dir, arm, stem)[1])]))
+        if n % PROGRESS_EVERY == 0:
+            logger.info("%d/%d chips read, %.0f s", n, len(stems), time.monotonic() - t0)
+    every = sum_balances(per["every"])
+    out = {"indices": [lo, hi], "chips_dir": chips_dir.name, "residuals_dir": res_dir.name if res_dir else None,
+           "every_voxel": every, "present_chips": sum_balances(per["present"]),
+           "valid_voxels": {arm: sum_balances(per[arm]) for arm in res_arms},
+           "used": "every_voxel", "seconds": time.monotonic() - t0}
+    if every["pos_weight"] is None:
+        raise SystemExit("no ground-truth voxel in the training masks")
+    for c in a.configs:
+        write_block(Path(c), config_block(every, lo, hi))
+        logger.info("wrote pos_weight %.6f into %s", every["pos_weight"], c)
+    Path(a.out).parent.mkdir(parents=True, exist_ok=True)
+    Path(a.out).write_text(json.dumps(out, indent=2))
+    logger.info("pos_weight = %.6f (%d truth of %d voxels); wrote %s", every["pos_weight"], every["truth"],
+                every["total"], a.out)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,8 +1,8 @@
-"""Re-score a saved Stage 1 checkpoint's detection/gate metrics under a
-chosen proposal-patch size (Phase 2 §5 item 7 / item 3).
+"""Re-score the detection/proposal metrics of a saved checkpoint of the Stage 1
+region-proposal model under a chosen proposal-patch size (Phase 2 §5 item 7 / item 3).
 
 The trainer's ``scripts/evaluate_stage1_seg.py`` is v0-only (hardcoded
-PureConvSegmenter3D); it cannot score the v0.6/v0.7 hybrid low-res arms
+PureConvSegmenter3D); it cannot score the v0.6/v0.7 hybrid low-res runs
 or take a configurable patch. This script rebuilds the model via the
 same factory dispatch the trainer uses, loads the state_dict, rebuilds
 the exact val split via ``make_dataloaders``, and runs the validation
@@ -15,7 +15,7 @@ Reports, native and full-res:
 
 Use at patch=128 to reproduce a run's logged (patch-128) metrics
 (plumbing regression guard); at patch=16 (128² rung) to read the
-1/8-of-field gate precision the Phase 2 verdict anchors on (the full-res
+1/8-of-field precision of Stage 1 the Phase 2 verdict anchors on (the full-res
 column is the faithful 1/8 estimate).
 """
 
@@ -123,7 +123,7 @@ def main() -> int:
 
     ns, fs = nat.summarize(), full.summarize()
     rk = f"recall@{secondary_k}"
-    print(f"== Re-score gate metrics @ patch {p}x{p} ==")
+    print(f"== Re-score Stage 1 metrics @ patch {p}x{p} ==")
     print(f"config={args.config}")
     print(f"checkpoint={Path(args.checkpoint).name}")
     print(f"val scenes: present={int(ns['n_present'])} absent={int(ns['n_absent'])} "

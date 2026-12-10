@@ -1,0 +1,475 @@
+"""Training chips without residuals, and scenes that have none (brief_0019 Note 1 item 2).
+
+A provided scene set can hold scenes the front end refused; the residual
+writer writes no file of them. ``cut_training_chips.py --no-residuals`` cuts
+the chip set alone, for the ``raw`` input configuration, and its files,
+index and ``j`` must be those of the cut with residuals over the same
+scenes. The cut with residuals leaves out a scene whose residual record is
+absent and counts it, with ``j`` contiguous over the rest. Later
+subcommands refuse an index range cut the other way.
+
+Tested on small scenes from the layered generator (64 x 64 x 16, a 2 x 2 grid
+of 32 px cells; ``tests/synth/layered_helpers.py``), with random residuals
+written by ``localizer.gate.residual_dataset``'s own writer, as
+``tests/synth/test_training_chips.py`` makes them (its helpers are reused).
+The config here has block A = scenes 4 to 7 and block B = 8 to 11 in
+sub-ranges of 2, so a whole chain runs on eight scenes.
+
+Every comparison of files is exact (bytes or ``np.array_equal``): a cut is
+an index operation and copies, so there is nothing to tolerate.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import shutil
+from pathlib import Path
+
+import numpy as np
+import pytest
+import yaml
+
+from localizer.gate import residual_dataset as rd
+from localizer.segmenter import chip_data as cd
+from localizer.synth import layered as L
+from localizer.synth import layered_chips as C
+from localizer.synth.layered_config import config_from_dict
+
+from tests.synth.layered_helpers import small_dict
+from tests.synth.test_training_chips import ARMS, COMMIT, READ_NOISE, K, T, _cfg_dict, _read_back, _write_residuals
+
+N_SCENES = 12
+"""Scenes 0 to 11 are generated: 0 to 3 excluded, block A 4 to 7, block B 8 to 11."""
+
+LEFT_OUT_SCENE = 6
+"""The block A scene whose residual record is removed in the tests of a left-out scene."""
+
+
+def _small_cfg(**over):
+    """Block A = 4 to 7, block B = 8 to 11 in sub-ranges of 2 (B01, B02), 0 to 3 excluded."""
+    return T.config_from_dict(_cfg_dict(block_a=[4, 8], block_b=[8, 12], block_b_size=2, **over))
+
+
+def _files(root: Path) -> dict[str, bytes]:
+    """Every file under ``root`` by relative path, with its bytes; empty when ``root`` does not exist."""
+    if not root.exists():
+        return {}
+    return {str(p.relative_to(root)): p.read_bytes() for p in sorted(root.rglob("*")) if p.is_file()}
+
+
+@pytest.fixture(scope="module")
+def scenes(tmp_path_factory) -> tuple[Path, Path]:
+    """Scenes 0 to 11 of a small set (a third target-following, rate-tracked pointing) and their random residuals: ``(scene_dir, residual_dir)``."""
+    root = tmp_path_factory.mktemp("nores_scenes")
+    scene_dir, res_dir = root / "layered_test", root / "layered_test_residual"
+    cfg = config_from_dict(small_dict(tracking__tracked_probability=1.0 / 3.0, render__field_period_px=192))
+    for i in range(N_SCENES):
+        L.generate_scene_files(cfg, i, scene_dir)
+        _write_residuals(scene_dir, res_dir, i)
+    return scene_dir, res_dir
+
+
+def _chain(cfg, scene_dir: Path, res_dir: Path | None, out: Path) -> None:
+    """Every index range cut, checked, listed, copied, read back, promoted and marked done; then closed.
+
+    ``res_dir`` None runs the chain without residuals. ``out/chips`` and
+    ``out/res`` stand for the canonical set folders, ``out/close`` for the
+    close's output.
+    """
+    state = out / "state"
+    with_res = res_dir is not None
+    roots = {cfg.dataset: out / "chips", **({cfg.residual_dataset: out / "res"} if with_res else {})}
+    for name, _, _ in T.blocks(cfg):
+        st = out / "stage" / name
+        ro = st / "res" if with_res else None
+        T.run_cut(cfg, name, scene_dir, res_dir, st / "chips", ro, state, COMMIT)
+        assert T.run_check(cfg, name, scene_dir, res_dir, st / "chips", ro, state)["all_ok"]
+        T.write_block_files(cfg, name, state, st / "chips", ro)
+        for sub in ("chips", "res") if with_res else ("chips",):
+            shutil.copytree(st / sub, out / sub, dirs_exist_ok=True)
+        shutil.rmtree(st)
+        if name == "A":
+            # D7 check 3 is not what these tests are about; an all-equal stand-in lets block A be promoted.
+            (state / "A" / "against_v2.json").write_text(json.dumps({"all_equal": True, "counts": {}}))
+        _read_back(cfg, name, state, roots)
+        T.promotion_record(cfg, name, state, with_res)
+        T.mark_done(cfg, name, state, "test")
+    T.close_lists(cfg, state, out / "close", with_res)
+
+
+@pytest.fixture(scope="module")
+def chains(scenes, tmp_path_factory) -> tuple[Path, Path]:
+    """The whole chain run twice on the same scenes, with residuals and without: ``(with_out, without_out)``."""
+    scene_dir, res_dir = scenes
+    cfg = _small_cfg()
+    with_out = tmp_path_factory.mktemp("with_res")
+    without_out = tmp_path_factory.mktemp("without_res")
+    _chain(cfg, scene_dir, res_dir, with_out)
+    _chain(cfg, scene_dir, None, without_out)
+    return with_out, without_out
+
+
+# ---------------------------------------------------------------------------
+# The cut without residuals
+# ---------------------------------------------------------------------------
+
+def test_cut_without_residuals_gives_the_chip_set_of_the_cut_with_them(scenes, tmp_path):
+    """One index range cut both ways: the chip set's files and chip_index.csv byte-equal; no residual file written.
+
+    Without residuals the residual folder is never read: the cut is run with
+    a residual folder that does not exist beside it, and nothing but the
+    chip set appears under the staging folder.
+    """
+    scene_dir, res_dir = scenes
+    cfg = _small_cfg()
+    a, b = tmp_path / "a", tmp_path / "b"
+    info_a = T.run_cut(cfg, "A", scene_dir, res_dir, a / "stage" / "chips", a / "stage" / "res", a / "state", COMMIT)
+    info_b = T.run_cut(cfg, "A", scene_dir, None, b / "stage" / "chips", None, b / "state", COMMIT, workers=2)
+    chips_a, chips_b = _files(a / "stage" / "chips"), _files(b / "stage" / "chips")
+    assert chips_a and chips_a == chips_b
+    assert sorted(p.name for p in (b / "stage").iterdir()) == ["chips"]
+    assert (a / "state" / "A" / T.INDEX_FILE).read_bytes() == (b / "state" / "A" / T.INDEX_FILE).read_bytes()
+    assert info_a["n_chips"] == info_b["n_chips"] and info_a["j_start"] == info_b["j_start"] == 0
+    assert info_a["residuals"] is True and info_b["residuals"] is False
+    assert info_b["residual_dir"] is None and info_b["residual_out"] is None
+    assert info_a["scenes_left_out"] == info_b["scenes_left_out"] == [] and info_b["n_scenes_left_out"] == 0
+    assert json.loads((b / "state" / "A" / T.CUT_FILE).read_text())["residuals"] is False
+
+
+def test_whole_chain_without_residuals_equals_the_chip_set_with_them(chains):
+    """Every index range through to the close: index, chip set files, the lists of each range and SHA256SUMS
+    byte-equal.
+
+    The close without residuals writes the chip set's folder alone, and its
+    ``close.json`` says so; the promotion records say which way each index
+    range was cut.
+    """
+    with_out, without_out = chains
+    cfg = _small_cfg()
+    assert _files(with_out / "chips") == _files(without_out / "chips")
+    assert not (without_out / "res").exists()
+    w, wo = with_out / "close", without_out / "close"
+    assert (w / T.INDEX_FILE).read_bytes() == (wo / T.INDEX_FILE).read_bytes()
+    assert (w / cfg.dataset / "SHA256SUMS").read_bytes() == (wo / cfg.dataset / "SHA256SUMS").read_bytes()
+    assert sorted(p.name for p in wo.iterdir()) == sorted([T.INDEX_FILE, "close.json", cfg.dataset])
+    close_w = json.loads((w / "close.json").read_text())
+    close_wo = json.loads((wo / "close.json").read_text())
+    assert "residuals" not in close_w and close_wo["residuals"] is False
+    assert set(close_wo["sets"]) == {cfg.dataset} and close_wo["sets"][cfg.dataset] == close_w["sets"][cfg.dataset]
+    for name, _, _ in T.blocks(cfg):
+        prom = json.loads((without_out / "state" / name / T.promotion_name(name)).read_text())
+        assert prom["ok"] and prom["residuals"] is False and set(prom["readback"]) == {cfg.dataset}
+        assert json.loads((with_out / "state" / name / T.promotion_name(name)).read_text())["residuals"] is True
+        bf = json.loads((without_out / "state" / name / T.BLOCK_FILES_FILE).read_text())
+        assert bf["residuals"] is False and set(bf["sets"]) == {cfg.dataset}
+
+
+def test_raw_arm_reads_the_set_without_residuals(chains):
+    """The raw input configuration's loader (``residual_root`` None) reads the chip set cut without residuals, chip for chip."""
+    _, without_out = chains
+    rows = T.read_index(without_out / "close" / T.INDEX_FILE)
+    n = len(rows)
+    ds = cd.LayeredChipDataset(without_out / "chips", None, "raw", (0, n - 1), READ_NOISE)
+    assert len(ds) == n
+    for i in (0, n - 1):
+        item = ds[i]
+        counts = np.load(without_out / "chips" / "data_all" / f"{rows[i]['stem']}.npy")
+        assert item["stem"] == rows[i]["stem"] and np.array_equal(item["input"][0], cd.raw_input(counts, READ_NOISE))
+
+
+# ---------------------------------------------------------------------------
+# Its checks
+# ---------------------------------------------------------------------------
+
+def test_block_check_without_residuals_finds_a_changed_voxel_and_a_stray_file(scenes, tmp_path):
+    """The check of an index range without residuals passes as cut, and fails on one changed volume voxel and on a
+    stray file."""
+    scene_dir, _ = scenes
+    cfg = _small_cfg()
+    chips, state = tmp_path / "chips", tmp_path / "state"
+    T.run_cut(cfg, "A", scene_dir, None, chips, None, state, COMMIT)
+    rep = T.run_check(cfg, "A", scene_dir, None, chips, None, state)
+    assert rep["all_ok"] and rep["residuals"] is False and list(rep["file_lists"]) == [str(chips)]
+    assert not any(k.startswith(("residual_", "valid_")) for k in rep["equal_counts"])
+    rows = T.read_index(state / "A" / T.INDEX_FILE)
+    p = chips / "data_all" / f"{rows[0]['stem']}.npy"
+    v = np.load(p)
+    v[0, 0, 0] += 1
+    np.save(p, v)
+    res = T.check_chip((rows[0], scene_dir, None, chips, None))
+    assert res["volume"] is False and res["ok"] is False and "residual_a1" not in res
+    (chips / "data_all" / "vid999_1.npy").write_bytes(b"x")
+    rep = T.run_check(cfg, "A", scene_dir, None, chips, None, state)
+    assert not rep["all_ok"] and rep["n_failing"] == 1
+    assert rep["file_lists"][str(chips)]["extra"] == ["data_all/vid999_1.npy"]
+
+
+def test_index_check_without_residuals(chains, tmp_path):
+    """``index`` checks the chip folder alone against the index: passes, then fails on a stray and a missing file."""
+    _, without_out = chains
+    index, chips = without_out / "close" / T.INDEX_FILE, without_out / "chips"
+    rep = K.index_check(index, chips, None, None)
+    assert rep["all_ok"] and rep["residual_set"] is None and rep["residuals"] is False
+    assert rep["chip_set"]["equal"] and rep["chip_set"]["files"] == 4 * rep["chips"]
+    out = tmp_path / "index.json"
+    assert K.main(["index", "--index", str(index), "--chip-dir", str(chips), "--no-residuals",
+                   "--out", str(out)]) == 0
+    assert json.loads(out.read_text())["all_ok"]
+    work = tmp_path / "chips"
+    shutil.copytree(chips, work)
+    (work / "label_msk" / "vid999_0_mask.npy").write_bytes(b"x")
+    rep = K.index_check(index, work, None, None)
+    assert not rep["all_ok"] and rep["chip_set"]["extra"] == ["label_msk/vid999_0_mask.npy"]
+    (work / "label_msk" / "vid999_0_mask.npy").unlink()
+    first = T.read_index(index)[0]["stem"]
+    (work / "pointing" / f"{first}.npy").unlink()
+    rep = K.index_check(index, work, None, None)
+    assert not rep["all_ok"] and rep["chip_set"]["missing"] == [f"pointing/{first}.npy"]
+    with pytest.raises(ValueError, match="both given or both None"):
+        K.index_check(index, chips, None, ["A1"])
+
+
+def test_index_check_with_residuals_report_is_unchanged(chains):
+    """With residuals the ``index`` report has the members it had: no ``residuals`` key, both sets checked."""
+    with_out, _ = chains
+    rep = K.index_check(with_out / "close" / T.INDEX_FILE, with_out / "chips", with_out / "res", list(ARMS))
+    assert rep["all_ok"] and "residuals" not in rep and rep["residual_set"]["equal"]
+    assert list(rep) == ["index", "index_sha256", "chips", "j_contiguous_from_0", "stems_unique",
+                         "label_disagreements", "n_label_disagreements", "chip_set", "residual_set", "all_ok"]
+
+
+def test_against_v2_without_residuals_compares_volume_and_mask(scenes, chains, tmp_path):
+    """D7 check 3 without residuals compares volume and mask alone and still finds a changed byte."""
+    scene_dir, res_dir = scenes
+    _, without_out = chains
+    cfg = _small_cfg()
+    ccfg = C.ChipConfig(dataset="v2_test", source_dataset="layered_test", chip_seed=3, cells_per_side=2, chip_px=32,
+                        followed_cell_probability=0.5)
+    v2 = tmp_path / "v2"
+    for i in range(4, 8):
+        C.cut_chip(ccfg, i, scene_dir, v2)
+    index = without_out / "state" / "A" / T.INDEX_FILE
+    rep = K.against_v2(index, without_out / "chips", None, v2, None, list(range(4, 8)), cfg.block_a)
+    assert rep["all_equal"] and rep["residuals"] is False and set(rep["counts"]) == {
+        "present", "absent_not_compared", "found", "volume", "mask"}
+    assert rep["counts"]["present"] == rep["counts"]["volume"] == rep["counts"]["mask"] > 0
+    with pytest.raises(ValueError, match="both given or both None"):
+        K.against_v2(index, without_out / "chips", res_dir, v2, None, list(range(4, 8)), cfg.block_a)
+    work = tmp_path / "chips"
+    shutil.copytree(without_out / "chips", work)
+    i = next(i for i in range(4, 8) if K.stem_of(v2, i).endswith("_1"))
+    with np.load(v2 / "scene_meta" / f"{K.stem_of(v2, i)}.npz") as z:
+        cell = int(z["cell_flat"])
+    row = next(r for r in T.read_index(index) if int(r["scene_idx"]) == i and int(r["cell_flat"]) == cell)
+    p = work / "label_msk" / f"{row['stem']}_mask.npy"
+    raw = bytearray(p.read_bytes())
+    raw[-1] ^= 1
+    p.write_bytes(bytes(raw))
+    bad = K.against_v2(index, work, None, v2, None, list(range(4, 8)), cfg.block_a)
+    assert not bad["all_equal"] and bad["n_failures"] == 1 and "mask differs" in bad["failures"][0]
+
+
+# ---------------------------------------------------------------------------
+# Mismatches are refused
+# ---------------------------------------------------------------------------
+
+def test_subcommands_refuse_a_block_cut_the_other_way(scenes, chains, tmp_path):
+    """check, block-files, promote-record, close and the cut of the next index range each refuse the other mode, by
+    name."""
+    scene_dir, res_dir = scenes
+    with_out, without_out = chains
+    cfg = _small_cfg()
+    # An index range cut without residuals, then asked for with them.
+    chips, state = tmp_path / "n" / "chips", tmp_path / "n" / "state"
+    T.run_cut(cfg, "A", scene_dir, None, chips, None, state, COMMIT)
+    with pytest.raises(RuntimeError, match=r"block A was cut without residuals \(--no-residuals\)"):
+        T.run_check(cfg, "A", scene_dir, res_dir, chips, tmp_path / "n" / "res", state)
+    T.run_check(cfg, "A", scene_dir, None, chips, None, state)
+    with pytest.raises(RuntimeError, match="block A was cut without residuals"):
+        T.write_block_files(cfg, "A", state, chips, tmp_path / "n" / "res")
+    with pytest.raises(RuntimeError, match="block A was cut without residuals"):
+        T.promotion_record(cfg, "A", without_out / "state", True)
+    with pytest.raises(RuntimeError, match="block A was cut with residuals"):
+        T.promotion_record(cfg, "A", with_out / "state", False)
+    with pytest.raises(RuntimeError, match="block A was cut with residuals"):
+        T.close_lists(cfg, with_out / "state", tmp_path / "close_w", False)
+    with pytest.raises(RuntimeError, match="block A was cut without residuals"):
+        T.close_lists(cfg, without_out / "state", tmp_path / "close_wo", True)
+    # An index range cut with residuals, then checked without them.
+    c2, s2 = tmp_path / "w" / "chips", tmp_path / "w" / "state"
+    T.run_cut(cfg, "A", scene_dir, res_dir, c2, tmp_path / "w" / "res", s2, COMMIT)
+    with pytest.raises(RuntimeError, match="block A was cut with residuals"):
+        T.run_check(cfg, "A", scene_dir, None, c2, None, s2)
+    # The cut of the next index range may not change mode: B01 after a done block A cut the other way.
+    mixed = tmp_path / "mixed"
+    shutil.copytree(with_out / "state" / "A", mixed / "A")
+    with pytest.raises(RuntimeError, match="block A was cut with residuals"):
+        T.run_cut(cfg, "B01", scene_dir, None, tmp_path / "b" / "chips", None, mixed, COMMIT)
+    # Half a pair of residual folders is refused before anything is read.
+    with pytest.raises(ValueError, match="both given or both None"):
+        T.run_cut(cfg, "A", scene_dir, res_dir, tmp_path / "h" / "chips", None, tmp_path / "h" / "state", COMMIT)
+
+
+def test_command_line_refuses_mixed_residual_arguments(scenes, tmp_path, capsys):
+    """``--no-residuals`` with a residual argument, or neither, exits 2 with the argument named."""
+    scene_dir, res_dir = scenes
+    cfg_path = tmp_path / "cfg.yaml"
+    cfg_path.write_text(yaml.safe_dump(_cfg_dict(block_a=[4, 8], block_b=[8, 12], block_b_size=2)))
+    base = ["--config", str(cfg_path), "--block", "A", "--scene-dir", str(scene_dir), "--chip-out",
+            str(tmp_path / "c"), "--state-dir", str(tmp_path / "s")]
+    cases = [
+        (["cut", *base, "--commit", "x", "--no-residuals", "--residual-dir", str(res_dir)],
+         "--no-residuals is refused with --residual-dir"),
+        (["cut", *base, "--commit", "x", "--no-residuals", "--residual-out", str(tmp_path / "r")],
+         "--no-residuals is refused with --residual-out"),
+        (["cut", *base, "--commit", "x", "--residual-dir", str(res_dir)],
+         "--residual-out required unless --no-residuals"),
+        (["check", *base], "--residual-dir and --residual-out required unless --no-residuals"),
+        (["block-files", "--config", str(cfg_path), "--block", "A", "--chip-out", str(tmp_path / "c"),
+          "--state-dir", str(tmp_path / "s")], "--residual-out required unless --no-residuals"),
+        (["smoke", "--config", str(cfg_path), "--indices", "4-5", "--scene-dir", str(scene_dir), "--stage",
+          str(tmp_path / "st"), "--state-dir", str(tmp_path / "s"), "--commit", "x"],
+         "--residual-dir required unless --no-residuals"),
+    ]
+    for argv, msg in cases:
+        with pytest.raises(SystemExit) as e:
+            T.main(argv)
+        assert e.value.code == 2 and msg in capsys.readouterr().err, argv
+    assert not (tmp_path / "c").exists() and not (tmp_path / "s").exists()
+    for argv, msg in (
+            (["index", "--index", "i.csv", "--chip-dir", "c", "--out", "o.json", "--no-residuals", "--residual-dir",
+              "r"], "--no-residuals is refused with --residual-dir"),
+            (["index", "--index", "i.csv", "--chip-dir", "c", "--out", "o.json", "--no-residuals", "--arms", "A1"],
+             "--no-residuals is refused with --arms"),
+            (["index", "--index", "i.csv", "--chip-dir", "c", "--out", "o.json"],
+             "--residual-dir required unless --no-residuals")):
+        with pytest.raises(SystemExit) as e:
+            K.main(argv)
+        assert e.value.code == 2 and msg in capsys.readouterr().err, argv
+
+
+def test_smoke_command_without_residuals(scenes, tmp_path, caplog):
+    """``smoke --no-residuals`` cuts, checks and lists the chip set alone, and its summary line says so."""
+    scene_dir, _ = scenes
+    cfg_path = tmp_path / "cfg.yaml"
+    cfg_path.write_text(yaml.safe_dump(_cfg_dict(block_a=[4, 8], block_b=[8, 12], block_b_size=2)))
+    cfg = _small_cfg()
+    with caplog.at_level(logging.INFO, logger="cut_training_chips"):
+        assert T.main(["smoke", "--config", str(cfg_path), "--indices", "4-7", "--scene-dir", str(scene_dir),
+                       "--no-residuals", "--stage", str(tmp_path / "stage"), "--state-dir", str(tmp_path / "state"),
+                       "--commit", COMMIT]) == 0
+    assert sorted(p.name for p in (tmp_path / "stage").iterdir()) == [cfg.dataset]
+    assert (tmp_path / "stage" / cfg.dataset / T.block_list_name("smoke")).exists()
+    line = next(r.getMessage() for r in caplog.records if r.getMessage().startswith("smoke:"))
+    assert "residuals False" in line and "0 scenes left out" in line
+
+
+# ---------------------------------------------------------------------------
+# A scene without a residual record is left out and counted
+# ---------------------------------------------------------------------------
+
+def _without_record(res_dir: Path, scene_dir: Path, work: Path, idx: int) -> Path:
+    """A copy of the residual set with scene ``idx``'s record removed and its method-variant files kept.
+
+    The method-variant files are kept to show that the record's absence alone makes a
+    scene "without residuals".
+    """
+    shutil.copytree(res_dir, work)
+    (work / rd.RECORD_DIR / f"vid{idx}_{C.source_label(scene_dir, idx)}.npz").unlink()
+    return work
+
+
+def test_scene_without_a_residual_record_is_left_out_and_counted(scenes, tmp_path, caplog):
+    """Block A with scene 6's record absent: 6 left out and logged once, ``j`` contiguous, the rest unchanged.
+
+    Every chip of the other scenes is the full cut's chip of the same scene
+    and cell, byte for byte in volume, mask, pointing, A1 and A3 (exact: a
+    crop is an index operation); the check passes and the promotion record
+    and ``check.json`` carry the left-out scene.
+    """
+    scene_dir, res_dir = scenes
+    cfg = _small_cfg()
+    res = _without_record(res_dir, scene_dir, tmp_path / "res_in", LEFT_OUT_SCENE)
+    full, part = tmp_path / "full", tmp_path / "part"
+    T.run_cut(cfg, "A", scene_dir, res_dir, full / "chips", full / "res", full / "state", COMMIT)
+    with caplog.at_level(logging.INFO, logger="cut_training_chips"):
+        info = T.run_cut(cfg, "A", scene_dir, res, part / "chips", part / "res", part / "state", COMMIT, workers=2)
+    assert info["scenes"] == 4 and info["scenes_left_out"] == [LEFT_OUT_SCENE] and info["n_scenes_left_out"] == 1
+    on_disk = json.loads((part / "state" / "A" / T.CUT_FILE).read_text())
+    assert on_disk["scenes_left_out"] == [LEFT_OUT_SCENE] and on_disk["residuals"] is True
+    lines = [r.getMessage() for r in caplog.records if "left out of the cut" in r.getMessage()]
+    assert len(lines) == 1 and lines[0].startswith(f"scene {LEFT_OUT_SCENE}: no residual record")
+    rows_full = T.read_index(full / "state" / "A" / T.INDEX_FILE)
+    rows = T.read_index(part / "state" / "A" / T.INDEX_FILE)
+    want = [r for r in rows_full if int(r["scene_idx"]) != LEFT_OUT_SCENE]
+    assert len(want) < len(rows_full) and info["n_chips"] == len(rows) == len(want)
+    assert [int(r["j"]) for r in rows] == list(range(len(rows)))
+    assert [(r["scene_idx"], r["cell_flat"], r["label"]) for r in rows] == [
+        (r["scene_idx"], r["cell_flat"], r["label"]) for r in want]
+    for r, f in zip(rows, want):
+        for sub, rel in (("chips", "data_all/{}.npy"), ("chips", "label_msk/{}_mask.npy"),
+                         ("chips", "pointing/{}.npy"), ("res", "data_a1/{}.npy"), ("res", "data_a3/{}.npy")):
+            assert ((part / sub / rel.format(r["stem"])).read_bytes()
+                    == (full / sub / rel.format(f["stem"])).read_bytes()), (r["stem"], rel)
+    assert not any(f"vid{LEFT_OUT_SCENE}_" in str(z["source_stem"])
+                   for z in (np.load(p) for p in (part / "chips" / "scene_meta").glob("*.npz")))
+    rep = T.run_check(cfg, "A", scene_dir, res, part / "chips", part / "res", part / "state")
+    assert rep["all_ok"] and rep["scenes_left_out"] == [LEFT_OUT_SCENE]
+
+
+def test_left_out_scene_in_smoke_summary_and_promotion(scenes, tmp_path, caplog):
+    """The smoke's summary line counts and names the left-out scene; the record of a promoted index range lists it."""
+    scene_dir, res_dir = scenes
+    cfg = _small_cfg()
+    res = _without_record(res_dir, scene_dir, tmp_path / "res_in", LEFT_OUT_SCENE)
+    cfg_path = tmp_path / "cfg.yaml"
+    cfg_path.write_text(yaml.safe_dump(_cfg_dict(block_a=[4, 8], block_b=[8, 12], block_b_size=2)))
+    with caplog.at_level(logging.INFO, logger="cut_training_chips"):
+        assert T.main(["smoke", "--config", str(cfg_path), "--indices", "4-7", "--scene-dir", str(scene_dir),
+                       "--residual-dir", str(res), "--stage", str(tmp_path / "stage"), "--state-dir",
+                       str(tmp_path / "sstate"), "--commit", COMMIT]) == 0
+    line = next(r.getMessage() for r in caplog.records if r.getMessage().startswith("smoke:"))
+    assert f"1 scenes left out for want of a residual record: {LEFT_OUT_SCENE}" in line
+    out = tmp_path / "chain"
+    state = out / "state"
+    T.run_cut(cfg, "A", scene_dir, res, out / "chips", out / "res", state, COMMIT)
+    assert T.run_check(cfg, "A", scene_dir, res, out / "chips", out / "res", state)["all_ok"]
+    T.write_block_files(cfg, "A", state, out / "chips", out / "res")
+    (state / "A" / "against_v2.json").write_text(json.dumps({"all_equal": True, "counts": {}}))
+    _read_back(cfg, "A", state, {cfg.dataset: out / "chips", cfg.residual_dataset: out / "res"})
+    rec = T.promotion_record(cfg, "A", state)
+    assert rec["ok"] and rec["scenes_left_out"] == [LEFT_OUT_SCENE] and rec["residuals"] is True
+
+
+def test_record_present_but_arm_missing_still_raises(scenes, tmp_path):
+    """A scene whose record exists but whose A3 file is gone is a fault, not a refusal: the cut raises."""
+    scene_dir, res_dir = scenes
+    cfg = _small_cfg()
+    res = tmp_path / "res_in"
+    shutil.copytree(res_dir, res)
+    stem = f"vid5_{C.source_label(scene_dir, 5)}"
+    (res / rd.arm_dir("A3") / f"{stem}.npy").unlink()
+    with pytest.raises(FileNotFoundError, match=stem):
+        T.run_cut(cfg, "A", scene_dir, res, tmp_path / "c", tmp_path / "r", tmp_path / "s", COMMIT)
+
+
+def test_wrong_arms_still_raise(scenes, tmp_path):
+    """A record present with other method variants than the config's raises and names the scene, as before."""
+    scene_dir, res_dir = scenes
+    cfg = _small_cfg(residual_arms=["A1"])
+    with pytest.raises(ValueError, match=r"scene 4: residual record holds method variants \['A1', 'A3'\]"):
+        T.run_cut(cfg, "A", scene_dir, res_dir, tmp_path / "c", tmp_path / "r", tmp_path / "s", COMMIT)
+
+
+def test_every_scene_without_a_record_raises(scenes, tmp_path):
+    """No scene of the cut has a residual record: a wrong folder, refused before any chip is written."""
+    scene_dir, _ = scenes
+    cfg = _small_cfg()
+    empty = tmp_path / "empty_res"
+    (empty / rd.RECORD_DIR).mkdir(parents=True)
+    with pytest.raises(RuntimeError, match="none of the 4 scenes 4 to 7 has a residual record"):
+        T.run_cut(cfg, "A", scene_dir, empty, tmp_path / "c", tmp_path / "r", tmp_path / "s", COMMIT)
+    assert not (tmp_path / "c").exists() and not (tmp_path / "r").exists()
+    with pytest.raises(RuntimeError, match="none of the 2 scenes 4 to 5 has a residual record"):
+        T.cut_range(cfg, [4, 5], 0, "X", scene_dir, tmp_path / "missing", tmp_path / "c", tmp_path / "r", COMMIT)

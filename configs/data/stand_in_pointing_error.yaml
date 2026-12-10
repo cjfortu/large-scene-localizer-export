@@ -1,0 +1,45 @@
+# The pointing-path errors of scripts/data/probe_pointing_error.py (brief_0019 section
+# 4.3): the terrain alignment of the front end run on a target-following scene with its
+# exact pointing path, with no path, and with the path in error, since a pointing path
+# made from a real line-of-sight record will not be exact to the pixel as the generator's
+# is.
+# A report of what was seen on a handful of scenes, not a tolerance.
+#
+# p(t) is the pointing file, (T, 2) px, (row, col), the line of sight's displacement
+# over the ground since frame 0. Each error is added to every frame's p(t). Units: px.
+
+# Seed of the jitter draws: frame t of scene idx draws from
+# default_rng(SeedSequence([seed, idx, kind number, size number])), so each case of each
+# scene has its own stream and a rerun draws the same.
+seed: 20261209
+
+# Direction of the offset and of the drift, degrees from the column axis toward the row
+# axis. 30 degrees puts a part of the error on both axes, unequal, so neither axis alone
+# carries it.
+direction_deg: 30.0
+
+# Each kind at two sizes. The alignment (configs/gate/terrain_alignment.yaml) seeds each
+# frame by phase correlation on 64 px tiles, which reaches +/- 32 px, and refines with a
+# linear step whose reach is about one PSF FWHM, 2 px; the pointing path's whole-pixel
+# part cuts every frame to the ground all frames share before it measures.
+errors:
+  # A constant offset c added to every frame: p(t) + c. The alignment uses p(t) - p(ref)
+  # only (pointed_front_end.pointing_shifts), so a constant offset leaves its input
+  # unchanged; the diagnostic run shows that on the scenes rather than assuming it.
+  offset: [2.0, 16.0]     # px: one PSF FWHM; half the seed tile's reach
+  # A drift growing linearly from 0 at frame 0 to this at the last frame:
+  # p(t) + s * t / (T - 1) along the direction. Over 64 frames 16 px is 0.25 px/frame.
+  drift: [2.0, 16.0]      # px at the last frame: as the offset's sizes
+  # Jitter drawn anew each frame, independent normal per axis with this std: p(t) + e(t).
+  jitter: [0.5, 2.0]      # px: within the refinement's reach; frame steps of several px
+
+# A scene's alignment lines the terrain up when the RMS of its error against the
+# recorded terrain displacement, mean removed (score_front_ends._shift_error "rms"),
+# is under this, px: the line between aligned and failed of the front end's record,
+# where a target-following scene "over 1 px" is a failure
+# (tests/gate/test_pointed_front_end.py asserts over 1.0 px for the alignment without its
+# path on a scene it fails).
+aligned_below_px: 1.0
+# The front end's record also counts scenes under this, px, as registered well
+# (the "under 0.1 px" column of its alignment table).
+fine_below_px: 0.1

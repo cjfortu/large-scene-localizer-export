@@ -1,0 +1,39 @@
+# Variants of the stand-in scene set (configs/data/stand_in_512x512x64.yaml) at
+# another scene size or frame count (brief_0019 section 4.3). Each variant
+# changes only the keys it names; every other value, the seed included, is
+# the base config's. scripts/data/make_stand_in_scenes.py --variant <name>
+# writes the resolved config into its run folder and generates from it.
+#
+# Units: px, frames, px/frame.
+
+# Every target of a stand-in must move faster than this over the ground,
+# px/frame: the instantaneous cap of configs/data/layered_512_v2.yaml, the
+# fastest any model here was trained on. The maker reads each scene's record
+# and refuses a set with a target step at or under it.
+speed_floor_px_per_frame: 2.0
+
+# The field period of each variant is set by the same sum as the base's:
+# side + 2 * 8 (margin) + 7.0 px/frame * (T - 1) (a cloud of 2.0 px/frame
+# against a followed target of up to 5.0) + 12 (episode jitter) < period,
+# with the period's factors 2 and 3 only, so the FFT sizes stay fast.
+variants:
+  "384x384x64":
+    dataset: stand_in_384x384x64
+    image_size: [384, 384]       # 3 x 3 cells of 128 px; 384 is a multiple of targets.chip_size
+    n_frames: 64
+    field_period_px: 864         # 384 + 16 + 441 + 12 = 853 < 864 = 2^5 * 27
+  "640x640x64":
+    dataset: stand_in_640x640x64
+    image_size: [640, 640]       # 5 x 5 cells of 128 px
+    n_frames: 64
+    field_period_px: 1152        # 640 + 16 + 441 + 12 = 1109 < 1152 = 2^7 * 9
+  "512x512x48":
+    dataset: stand_in_512x512x48
+    image_size: [512, 512]
+    n_frames: 48                 # a quarter fewer frames than the 64 every model here saw
+    field_period_px: 1024        # 512 + 16 + 329 + 12 = 869 < 1024 = 2^10
+  "512x512x96":
+    dataset: stand_in_512x512x96
+    image_size: [512, 512]
+    n_frames: 96                 # half again as many frames as the 64 every model here saw
+    field_period_px: 1296        # 512 + 16 + 665 + 12 = 1205 < 1296 = 2^4 * 3^4

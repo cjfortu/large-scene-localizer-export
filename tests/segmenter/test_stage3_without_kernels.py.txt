@@ -1,0 +1,122 @@
+"""The Stage 3 path imports without the compiled Mamba kernels of the Stage 1 region-proposal model.
+
+The proposal model's Mamba blocks (``localizer.gate.blocks``) load ``mamba_ssm`` and
+``causal_conv1d`` when they are installed. Those are compiled CUDA
+extensions, the hardest part of an environment to build on a new machine.
+Stage 3 (the chip loader, the chip trainer, the chip scorer) and the front
+end that writes its residual inputs use none of them. These tests hold that
+fact, so the environment documents can say that the Stage 3 path needs a
+CUDA build of torch and no compiled extension, and so a later import that
+pulls the kernels in fails here rather than on a machine that lacks them.
+
+Each import runs in a fresh interpreter: the test process itself may have
+loaded the kernels through another test, and ``sys.modules`` would then
+say nothing about the modules under test.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+REPO = Path(__file__).resolve().parents[2]
+
+PACKAGE_MODULES = (
+    "localizer.segmenter.chip_data",
+    "localizer.segmenter.chip_train",
+    "localizer.gate.sensor_artifacts",
+    "localizer.gate.terrain_alignment",
+    "localizer.gate.scene_predictor",
+    "localizer.gate.front_end_arms",
+)
+"""The chip loader, the chip trainer, and the four front-end modules."""
+
+SCRIPTS = (
+    "scripts/segmenter/train_chips.py",
+    "scripts/segmenter/score_chips.py",
+    "scripts/segmenter/pos_weight.py",
+    "scripts/data/write_front_end_residuals.py",
+    "scripts/data/cut_layered_chips.py",
+    "scripts/data/cut_residual_chips.py",
+    "scripts/data/cut_training_chips.py",
+    "scripts/data/score_layered_chips.py",
+)
+"""The trainer's and the scorer's command lines, and the other steps from a scene folder to a scored chip."""
+
+FORBIDDEN_PREFIXES = ("mamba_ssm", "causal_conv1d", "selective_scan_cuda", "localizer.gate.blocks")
+"""Module names whose presence in ``sys.modules`` means the compiled-kernel path was imported."""
+
+_CHILD = r'''
+import importlib, importlib.abc, importlib.util, json, sys
+from pathlib import Path
+
+repo, block, modules, scripts, forbidden = sys.argv[1], sys.argv[2] == "1", json.loads(sys.argv[3]), json.loads(sys.argv[4]), tuple(json.loads(sys.argv[5]))
+
+class _Block(importlib.abc.MetaPathFinder):
+    """Refuse the compiled kernels, as on a machine where they were never built."""
+    def find_spec(self, name, path=None, target=None):
+        if name.split(".")[0] in ("mamba_ssm", "causal_conv1d", "selective_scan_cuda"):
+            raise ImportError(f"blocked for the test: {name}")
+        return None
+
+if block:
+    sys.meta_path.insert(0, _Block())
+for m in modules:
+    importlib.import_module(m)
+for i, s in enumerate(scripts):
+    p = Path(repo) / s
+    sys.path.insert(0, str(p.parent))
+    name = f"_stage3_script_{i}"
+    spec = importlib.util.spec_from_file_location(name, p)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod  # a dataclass in a script looks its module up here
+    spec.loader.exec_module(mod)
+print(json.dumps(sorted(k for k in sys.modules if k.startswith(forbidden))))
+'''
+
+
+def _run_child(block: bool, modules: tuple[str, ...], scripts: tuple[str, ...]) -> list[str]:
+    """Import ``modules`` and ``scripts`` in a fresh interpreter and return the forbidden modules it loaded.
+
+    Args:
+        block: If true, the child refuses any import of the compiled kernels
+            before importing anything, so an import that needs them fails
+            with ``ImportError`` instead of passing because they happen to
+            be installed here.
+        modules: Dotted package modules to import.
+        scripts: Script paths relative to the repository root, each loaded
+            as a module with its own folder first on ``sys.path`` (how the
+            scripts import their siblings).
+
+    Returns:
+        The sorted names in the child's ``sys.modules`` that start with one
+        of ``FORBIDDEN_PREFIXES``.
+    """
+    env = dict(os.environ, CUDA_VISIBLE_DEVICES="")
+    out = subprocess.run(
+        [sys.executable, "-c", _CHILD, str(REPO), "1" if block else "0", json.dumps(list(modules)),
+         json.dumps(list(scripts)), json.dumps(list(FORBIDDEN_PREFIXES))],
+        capture_output=True, text=True, env=env, cwd=str(REPO), timeout=600)
+    assert out.returncode == 0, f"import failed (block={block}):\n{out.stderr[-4000:]}"
+    return json.loads(out.stdout.strip().splitlines()[-1])
+
+
+def test_stage3_modules_do_not_load_kernels() -> None:
+    """Importing the chip loader, trainer, and the four front-end modules loads no Mamba kernel or block."""
+    assert _run_child(False, PACKAGE_MODULES, ()) == []
+
+
+@pytest.mark.parametrize("script", SCRIPTS)
+def test_stage3_scripts_do_not_load_kernels(script: str) -> None:
+    """Each command line on the path from a scene folder to a scored chip loads no Mamba kernel or block."""
+    assert _run_child(False, (), (script,)) == []
+
+
+def test_stage3_path_imports_with_kernels_absent() -> None:
+    """With the compiled kernels made unimportable, every module and script of the path still imports."""
+    assert _run_child(True, PACKAGE_MODULES, SCRIPTS) == []

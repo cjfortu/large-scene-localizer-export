@@ -1,0 +1,391 @@
+"""Tests for the registered-residual proposal baseline (brief_0002 section 6 item 5).
+
+Scenes here are small. Most are built by hand: a binary 2x2-block background on
+a canvas, cut into frames by a known integer shift sequence, with 2x2 movers
+stamped on top, which is the structure the multi-target generator produces.
+Two tests use ``DataGenerator`` itself with the ``grf_cluster`` sampler. Every
+assertion is exact (integer counts, boolean arrays), so no tolerance applies
+unless one is stated.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import numpy as np
+import pytest
+from scipy import ndimage
+
+from localizer.gate.registered_residual import (
+    PerCellScoreConfig,
+    RegisteredResidualConfig,
+    aggregate_scenes,
+    as_binary_scene,
+    candidate_shifts,
+    cell_counts,
+    chip_flags,
+    cumulative_shifts,
+    estimate_pair_shifts,
+    registered_residual,
+    residual_vs_truth,
+    score_scene,
+)
+from localizer.synth.swarm import DataGenerator
+
+_REPO = Path(__file__).resolve().parents[2]
+_CONFIG_YAML = _REPO / "configs" / "gate" / "registered_residual.yaml"
+CFG = RegisteredResidualConfig(max_shift_px=2, min_valid_frames=9, tie_margin=0.01)
+# Background member density per integer position of the 512x512 dataset:
+# 480000 members over a 1536 x 1536 start window.
+BG_DENSITY = 480000 / 1536 ** 2
+
+
+# ---------------------------------------------------------------------------
+# Scene builders
+# ---------------------------------------------------------------------------
+
+def _background(rng: np.random.Generator, hc: int, wc: int) -> np.ndarray:
+    """Binary 2x2-block pattern ``(hc, wc)`` at the dataset's member density."""
+    seeds = rng.random((hc + 1, wc + 1)) < BG_DENSITY
+    lit = seeds[1:, 1:] | seeds[:-1, 1:] | seeds[1:, :-1] | seeds[:-1, :-1]
+    return lit
+
+
+def _render(pair_shifts: list[tuple[int, int]], h: int, w: int, seed: int = 0):
+    """Frames ``(T, h, w)`` of one background under the given per-pair ``(dy, dx)``.
+
+    Frame ``t`` shows canvas rows ``m - C[t, 0] + y``, so its content has moved
+    by ``+C[t]`` from frame 0.
+
+    Returns:
+        ``(frames, cum)``: bool frames and the ``(T, 2)`` cumulative shifts.
+    """
+    cum = cumulative_shifts(np.asarray(pair_shifts, dtype=np.int64).reshape(-1, 2))
+    m = int(np.abs(cum).max()) + 1
+    pattern = _background(np.random.default_rng(seed), h + 2 * m, w + 2 * m)
+    frames = np.stack([pattern[m - cy: m - cy + h, m - cx: m - cx + w] for cy, cx in cum])
+    return frames, cum
+
+
+def _stamp(frames: np.ndarray, mask: np.ndarray, tracks: list[list[tuple[int, int]]]) -> None:
+    """Stamp 2x2 movers in place; ``tracks[i][t]`` is mover i's top-left ``(y, x)`` at frame t.
+
+    Out-of-frame pixels are clipped, as the generator does.
+    """
+    t_n, h, w = frames.shape
+    for track in tracks:
+        for t, (y, x) in enumerate(track):
+            r0, r1 = max(0, y), min(h, y + 2)
+            c0, c1 = max(0, x), min(w, x + 2)
+            if r0 < r1 and c0 < c1:
+                frames[t, r0:r1, c0:c1] = True
+                mask[t, r0:r1, c0:c1] = True
+
+
+def _linear_track(y0: float, x0: float, vy: float, vx: float, t_n: int) -> list[tuple[int, int]]:
+    """Generator-style track: position accumulated in float, drawn at ceil."""
+    pos = np.array([x0, y0], dtype=np.float64)
+    out = []
+    for _ in range(t_n):
+        pos += (vx, vy)
+        out.append((int(np.ceil(pos[1])), int(np.ceil(pos[0]))))
+    return out
+
+
+def _bg_track(cum: np.ndarray, y_bg: int, x_bg: int) -> list[tuple[int, int]]:
+    """A point fixed to the background: frame-0 position plus the cumulative shift."""
+    return [(int(y_bg + cy), int(x_bg + cx)) for cy, cx in cum]
+
+
+# ---------------------------------------------------------------------------
+# Shift recovery
+# ---------------------------------------------------------------------------
+
+def test_shift_recovery_exact_on_known_sequence():
+    """Zero, negative, and two-axis shifts are recovered exactly, with no tie."""
+    seq = [(0, 0), (1, 0), (0, -1), (-1, 1), (1, 1), (0, 0), (-1, -1), (2, -2), (0, 2), (-2, 0)]
+    frames, cum = _render(seq, 64, 64, seed=3)
+    pair = estimate_pair_shifts(frames, max_shift_px=2, tie_margin=0.01)
+    assert pair.shifts.tolist() == [list(d) for d in seq]
+    assert not pair.tied.any()
+    assert np.all(pair.mismatch_best == 0.0)
+    assert np.array_equal(cumulative_shifts(pair.shifts), cum)
+
+
+def test_candidate_order_prefers_smallest_shift():
+    """The tie-break order starts at (0, 0) and covers the full square once."""
+    c = candidate_shifts(2)
+    assert c.shape == (25, 2)
+    assert c[0].tolist() == [0, 0]
+    assert len({tuple(v) for v in c.tolist()}) == 25
+    norms = np.abs(c).sum(axis=1)
+    assert np.all(np.diff(norms) >= 0)
+
+
+def test_blank_scene_is_all_tied_and_resolves_to_zero():
+    """A scene with nothing in it cannot be registered: every pair ties, at (0, 0)."""
+    frames = np.zeros((10, 32, 32), dtype=bool)
+    pair = estimate_pair_shifts(frames, 2, 0.01)
+    assert pair.tied.all()
+    assert np.all(pair.shifts == 0)
+    res = registered_residual(frames, CFG)
+    assert not res.residual.any()
+
+
+def _gen_scene(tmp_path: Path, idx: int, seed: int, n_frames: int = 20):
+    """One grf_cluster scene of 64 x 64 px from ``DataGenerator`` and its background velocity.
+
+    The background count keeps the dataset's member density on the generator's
+    start window of 3W x 3H = 192 x 192 positions.
+    """
+    gen = DataGenerator(
+        n_frames=n_frames, n_circles=int(round(BG_DENSITY * 192 * 192)), image_size=(64, 64),
+        radius=2, speeds=[0.25, 0.5, 1.0], dat_lab_paths=[tmp_path / "d", tmp_path / "m"],
+        samedir=True, shape="square", square_edge=2, target_sampler="grf_cluster",
+        chip_size=32, grf_corr_length=(0.75, 0.75), grf_count_range=(1, 3),
+    )
+    (vid, msk), = gen.generate_data_samples(batch_size=1, start_idx=idx,
+                                            rng=np.random.default_rng(seed))
+    # The first two draws of a scene are the background direction and speed
+    # (DataGenerator._generate_video_grf_cluster, steps 1 and 2).
+    bg_vel, _, _ = gen._sample_bg_velocity(np.random.default_rng(seed))
+    return np.load(vid), np.load(msk), bg_vel
+
+
+def _implied_pair_shifts(bg_vel: tuple[float, float], n_frames: int) -> np.ndarray:
+    """Pair shifts ``(T - 1, 2)`` as ``(dy, dx)`` implied by the generator's ceil draw.
+
+    Frame t shows every member displaced by ``ceil((t + 1) v)`` from its
+    integer start, with ``v`` accumulated in float64 as the generator does.
+    """
+    vx, vy = bg_vel
+    disp = np.ceil(np.cumsum(np.tile([vy, vx], (n_frames, 1)), axis=0)).astype(np.int64)
+    return np.diff(disp, axis=0)
+
+
+@pytest.mark.parametrize("seed", list(range(8)))
+def test_shifts_match_generator_background_velocity(tmp_path, seed):
+    """On generated scenes the estimated shifts equal the sampled background velocity's."""
+    vol, mask, bg_vel = _gen_scene(tmp_path, idx=seed % 3, seed=seed)
+    res = registered_residual(vol, CFG)
+    assert res.pair.shifts.tolist() == _implied_pair_shifts(bg_vel, vol.shape[0]).tolist()
+    assert not res.pair.tied.any()
+    # Every background-subtracted voxel lies inside the ground-truth mask:
+    # the residual stays aligned with the mask through the shifts.
+    assert not (res.residual & (mask == 0)).any()
+
+
+def test_generated_absent_scene_has_no_residual(tmp_path):
+    """idx % 4 == 3 is target-absent under the grf_absent_modulo rule; it leaves no residual."""
+    vol, mask, _ = _gen_scene(tmp_path, idx=3, seed=11)
+    assert not mask.any()
+    res = registered_residual(vol, CFG)
+    assert not res.residual.any()
+    assert not chip_flags(res.residual, 32).any()
+
+
+# ---------------------------------------------------------------------------
+# Edge cases from conventions section 6
+# ---------------------------------------------------------------------------
+
+SEQ = [(0, 1)] * 6 + [(1, 0)] * 6 + [(0, 0)] * 6 + [(-1, -1)] * 5   # 24 frames
+
+
+def test_no_movers_gives_no_residual_or_flags():
+    """A target-absent scene: no background-subtracted voxel, no predicted-positive cell, no proposed chip."""
+    frames, _ = _render(SEQ, 64, 64, seed=1)
+    res = registered_residual(frames, CFG)
+    assert not res.residual.any()
+    assert not (cell_counts(res.residual, 32) >= 1).any()
+    assert not chip_flags(res.residual, 64).any()
+
+
+def test_single_mover():
+    """One mover moving against the background shows, inside its mask and its cell."""
+    frames, cum = _render(SEQ, 64, 64, seed=2)
+    mask = np.zeros_like(frames)
+    _stamp(frames, mask, [_linear_track(20, 10, 0.0, 1.0, frames.shape[0])])
+    res = registered_residual(frames, CFG)
+    assert res.residual.any()
+    assert not (res.residual & ~mask).any()
+    truth_cells = cell_counts(mask, 32) >= 1
+    assert np.array_equal(cell_counts(res.residual, 32) >= 1, truth_cells)
+
+
+def test_mover_starting_on_the_border():
+    """A mover entering through the left edge (clipped at frame 0) is detected in the edge cell."""
+    frames, cum = _render(SEQ, 64, 64, seed=4)
+    mask = np.zeros_like(frames)
+    _stamp(frames, mask, [_linear_track(40, -2, 0.0, 0.5, frames.shape[0])])
+    res = registered_residual(frames, CFG)
+    assert not (res.residual & ~mask).any()
+    assert res.residual[:, :, :32].any()
+    assert (cell_counts(res.residual, 32) >= 1)[1, 0]
+
+
+def test_two_movers_whose_tracks_cross():
+    """Crossing tracks merge into one 3D group; the residual stays inside it and shows it."""
+    t_n = len(SEQ) + 1
+    frames, cum = _render(SEQ, 64, 64, seed=5)
+    mask = np.zeros_like(frames)
+    a = _linear_track(10, 10, 1.0, 1.0, t_n)
+    b = _linear_track(10, 40, 1.0, -1.0, t_n)
+    _stamp(frames, mask, [a, b])
+    _, n_groups = ndimage.label(mask, structure=ndimage.generate_binary_structure(3, 1))
+    assert n_groups == 1
+    rec = score_scene(frames, mask, 1, CFG, 32, (1, 2), 64)
+    assert rec["groups"] == 1 and rec["groups_with_residual"] == 1
+    assert rec["counts"]["residual"] == rec["counts"]["residual_in_truth"] > 0
+
+
+def test_mover_fixed_to_the_background_never_shows():
+    """A 'mover' with the background's velocity is part of the background; the baseline cannot
+    see it.
+
+    The generator never makes one (every target differs from the background by
+    at least 0.25 px/frame); this documents the assumption the method rests on.
+    """
+    frames, cum = _render(SEQ, 64, 64, seed=6)
+    mask = np.zeros_like(frames)
+    _stamp(frames, mask, [_bg_track(cum, 30, 30)])
+    res = registered_residual(frames, CFG)
+    assert not res.residual.any()
+
+
+def test_under_observed_pixels_are_not_scored():
+    """Canvas pixels seen in fewer than min_valid_frames frames produce no residual."""
+    frames, cum = _render([(0, 1)] * 15, 32, 32, seed=7)
+    res = registered_residual(frames, CFG)
+    # 16 frames moving 1 px per frame make a canvas 32 + 15 = 47 columns wide;
+    # column j is seen min(j + 1, 16, 47 - j) times, so columns 0 to 7 and
+    # 39 to 46 are seen fewer than 9 times: 8 columns at each end.
+    assert res.n_observed.min() == 1
+    assert int((res.n_observed < 9).sum()) == 2 * 8 * 32
+    assert not res.scored.all()
+    assert not res.residual[~res.scored].any()
+    counts = residual_vs_truth(res, np.zeros_like(frames))
+    assert counts["unscored"] == int((~res.scored).sum())
+
+
+# ---------------------------------------------------------------------------
+# Shapes, dtypes, determinism, validation
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("hw", [(32, 32), (64, 64), (48, 80)])
+def test_output_shape_and_dtype(hw):
+    """Square and non-square scenes give residual and scored volumes aligned with the input."""
+    h, w = hw
+    frames, _ = _render([(1, 0), (0, 1)] * 6, h, w, seed=8)
+    res = registered_residual(frames, CFG)
+    assert res.residual.shape == frames.shape and res.residual.dtype == np.bool_
+    assert res.scored.shape == frames.shape and res.scored.dtype == np.bool_
+    assert res.pair.shifts.shape == (frames.shape[0] - 1, 2)
+    assert cell_counts(res.residual, 16).shape == (h // 16, w // 16)
+
+
+def test_cell_size_that_does_not_divide_raises_with_shape():
+    """Pooling into cells that do not tile the scene names the offending sizes."""
+    with pytest.raises(ValueError, match="48x80"):
+        cell_counts(np.zeros((2, 48, 80), dtype=bool), 32)
+
+
+def test_same_input_twice_is_byte_identical():
+    """The method has no randomness: two runs give the same bytes."""
+    frames, cum = _render(SEQ, 64, 64, seed=9)
+    mask = np.zeros_like(frames)
+    _stamp(frames, mask, [_linear_track(5, 5, 0.5, 0.25, frames.shape[0])])
+    a = registered_residual(frames, CFG)
+    b = registered_residual(frames.copy(), CFG)
+    assert a.residual.tobytes() == b.residual.tobytes()
+    assert a.pair.shifts.tobytes() == b.pair.shifts.tobytes()
+    assert a.background_lit.tobytes() == b.background_lit.tobytes()
+
+
+def test_input_forms_agree():
+    """bool, float {0, 1} (the loader's form) and uint8 {0, 255} (on disk) give one result."""
+    frames, _ = _render(SEQ, 32, 32, seed=10)
+    ref = registered_residual(frames, CFG).residual
+    for form in (frames.astype(np.float32), frames.astype(np.uint8) * 255, frames.astype(np.int64)):
+        assert np.array_equal(registered_residual(form, CFG).residual, ref)
+
+
+@pytest.mark.parametrize("bad, match", [
+    (np.zeros((4, 4)), r"3D"),
+    (np.zeros((1, 4, 4, 4)), r"3D"),
+    (np.zeros((1, 8, 8)), r"at least 2 frames"),
+    (np.full((3, 4, 4), 0.5), r"binary"),
+    (np.array([[[0, 1], [255, 0]]] * 3, dtype=np.uint8), r"binary"),
+    (np.full((3, 4, 4), np.nan), r"binary"),
+    (np.zeros((3, 4, 4), dtype=np.complex64), r"dtype"),
+])
+def test_bad_input_raises_and_names_it(bad, match):
+    """Non-3D, too-short, or non-binary input fails loudly with what it got."""
+    with pytest.raises(ValueError, match=match):
+        as_binary_scene(bad)
+
+
+def test_shift_bound_must_fit_the_scene():
+    """A search bound as large as the scene leaves no overlap and is refused."""
+    with pytest.raises(ValueError, match="max_shift_px=4"):
+        estimate_pair_shifts(np.zeros((3, 4, 4), dtype=bool), 4, 0.01)
+
+
+# ---------------------------------------------------------------------------
+# Config
+# ---------------------------------------------------------------------------
+
+def test_config_yaml_holds_the_brief_defaults():
+    """The committed YAML carries brief 5.2 and 5.4's defaults and the 8 x 8 grid's cell."""
+    assert RegisteredResidualConfig.from_yaml(_CONFIG_YAML) == CFG
+    pc = PerCellScoreConfig.from_yaml(_CONFIG_YAML)
+    assert pc.cell_px == 64 and pc.k_sweep == (1, 2, 4, 8)
+
+
+@pytest.mark.parametrize("mapping, match", [
+    ({"max_shift_px": 2, "min_valid_frames": 9}, "missing"),
+    ({"max_shift_px": 2, "min_valid_frames": 9, "tie_margin": 0.01, "x": 1}, "unknown"),
+    ({"max_shift_px": -1, "min_valid_frames": 9, "tie_margin": 0.01}, "max_shift_px"),
+    ({"max_shift_px": 2, "min_valid_frames": 0, "tie_margin": 0.01}, "min_valid_frames"),
+    ({"max_shift_px": 2, "min_valid_frames": 9, "tie_margin": 1.5}, "tie_margin"),
+])
+def test_bad_config_raises(mapping, match):
+    """A config with a missing, unknown or out-of-range key fails at load."""
+    with pytest.raises(ValueError, match=match):
+        RegisteredResidualConfig.from_mapping(mapping)
+
+
+# ---------------------------------------------------------------------------
+# Aggregation (the per_k fields of rescore_percell.py)
+# ---------------------------------------------------------------------------
+
+def _record(label, truth_cells, flagged, residual=0, in_truth=0, truth=0):
+    """Minimal per-scene record for ``aggregate_scenes``."""
+    return {"label": label, "method_seconds": 0.5,
+            "counts": {"voxels": 100, "residual": residual, "residual_in_truth": in_truth,
+                       "truth": truth, "unscored": 1, "truth_unscored": 0},
+            "truth_cells": truth_cells, "flagged_cells": {"1": flagged},
+            "chip_flags": [[0]], "pair_shifts": [[0, 1], [0, 0]], "tied_pairs": 0,
+            "min_gap": 0.3, "max_best_mismatch": 0.0, "groups": 2, "groups_with_residual": 1}
+
+
+def test_aggregate_scenes_math():
+    """Scene-level recall, per-cell recall and the false positives per scene, on hand-counted records."""
+    recs = [
+        _record(1, [[1, 1], [0, 0]], [[1, 0], [1, 0]], residual=4, in_truth=3, truth=6),
+        _record(1, [[0, 1], [0, 0]], [[0, 0], [0, 0]], residual=0, in_truth=0, truth=2),
+        _record(0, [[0, 0], [0, 0]], [[1, 1], [0, 0]]),
+    ]
+    agg = aggregate_scenes(recs, (1,))
+    k1 = agg["per_k"]["1"]
+    assert agg["n_present"] == 2 and agg["n_absent"] == 1
+    assert agg["present_truth_cells_total"] == 3
+    assert k1["caught_rate"] == 0.5                       # scene 1 detected, scene 2 not
+    assert k1["per_cell_recall_strict"] == 1 / 3          # 1 of 3 ground-truth cells predicted positive
+    assert k1["absent_cells_flagged"]["mean"] == 2.0
+    assert k1["absent_cells_flagged_rate64"]["mean"] == 2 / 4   # 4 cells per scene here
+    assert k1["present_nontarget_cells_flagged"]["mean"] == 0.5
+    m1 = agg["m1"]
+    assert m1["voxel_precision"] == 3 / 4 and m1["voxel_recall"] == 3 / 8
+    assert m1["groups_total"] == 4 and m1["groups_with_residual"] == 2
+    assert m1["pair_shift_hist_dy_dx"] == {"0,0": 3, "0,1": 3}
+    assert m1["absent_scenes_with_residual"] == 0

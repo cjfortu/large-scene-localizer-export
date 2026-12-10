@@ -1,0 +1,221 @@
+"""Per-cell score of the registered-residual proposal baseline on the val split.
+
+Runs ``localizer.gate.registered_residual`` over the val scenes of a dataset and
+writes the same ``per_k`` fields as ``scripts/gate/rescore_percell.py``
+(scene-level recall, per-cell recall, absent-scene and present non-target cells
+predicted positive, on an 8 x 8 grid of 64 px cells for a 512 x 512 scene), plus the
+reading of the generator it tests: per-pair shifts and ties, absent-scene
+residual, voxel precision and recall, the share of ground-truth target groups with at
+least one voxel in the residual (``group_show_rate``), and the fractions
+of voxels left unscored. It exists so the non-learned baseline is scored by
+the own rule of the Stage 1 region-proposal model on that model's own scenes.
+
+The val split is taken from the same ``make_dataloaders`` call
+``rescore_percell.py`` makes (``subset_size=3000``, ``val_split=0.1``,
+``val_split_seed=0``). Scenes are read from that dataset's files as uint8
+(the loader's float volume is the same array divided by 255) and processed in
+parallel by ``--workers`` processes; records are combined in val-split order,
+so the output does not depend on the worker count.
+
+  python scripts/gate/rescore_registered_residual.py \\
+      --config configs/gate/registered_residual.yaml --out rr_percell.json
+
+Data locations resolve under ``$LSL_DATA_ROOT`` (or ``--data-root``).
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import resource
+import socket
+import time
+import tracemalloc
+from multiprocessing import get_context
+from pathlib import Path
+
+import numpy as np
+
+from localizer.common.data import make_dataloaders
+from localizer.common.paths import add_root_args, resolve_under
+from localizer.gate.registered_residual import (
+    PerCellScoreConfig,
+    RegisteredResidualConfig,
+    aggregate_scenes,
+    score_scene,
+)
+
+# Val split of the shipped evaluations (rescore_percell.py, system_eval.py).
+SUBSET_SIZE = 3000
+VAL_SPLIT = 0.1
+VAL_SPLIT_SEED = 0
+LOW_RES_POOL = (2, 4, 4)
+# Chip side of the pipeline evaluations, px (system_eval.CHIP_IN).
+CHIP_PX = 128
+
+_WORKER_STATE: dict = {}
+
+
+def val_files(data_root: str) -> tuple[Path, Path, list[str]]:
+    """Val membership from the same call ``rescore_percell.py`` makes.
+
+    Args:
+        data_root: Dataset directory holding ``data_all/`` and ``label_msk/``.
+
+    Returns:
+        ``(data_dir, label_dir, file_list)``; ``file_list`` holds the val
+        basenames in the loader dataset's index order.
+    """
+    _, val_loader, _ = make_dataloaders(
+        data_root=data_root, subset_size=SUBSET_SIZE, batch_size=1, num_workers=0,
+        val_split=VAL_SPLIT, val_split_seed=VAL_SPLIT_SEED,
+        output_resolution="low_res", soft_target=False, low_res_pool=LOW_RES_POOL,
+    )
+    ds = val_loader.dataset
+    return Path(ds.data_dir), Path(ds.label_dir), list(ds.file_list)
+
+
+def _init_worker(data_dir: str, label_dir: str, cfg: dict, cell_px: int,
+                 k_sweep: tuple[int, ...], measure_memory: bool) -> None:
+    """Hold the read-only inputs in each worker process."""
+    _WORKER_STATE.update(data_dir=Path(data_dir), label_dir=Path(label_dir),
+                         cfg=RegisteredResidualConfig.from_mapping(cfg),
+                         cell_px=cell_px, k_sweep=k_sweep, measure_memory=measure_memory)
+
+
+def _score_file(file_name: str) -> dict:
+    """Load one val scene and its mask and score it; see ``score_scene``.
+
+    The label is the filename suffix, as ``MoverDataset`` parses it. With
+    memory measurement on, the record also carries ``method_peak_bytes``,
+    the tracemalloc peak of the scoring call (NumPy reports its buffers to
+    tracemalloc).
+    """
+    st = _WORKER_STATE
+    vol = np.load(st["data_dir"] / file_name)                      # (T, H, W) uint8 {0, 255}
+    stem = file_name[:-len(".npy")]
+    mask = np.load(st["label_dir"] / f"{stem}_mask.npy")           # (T, H, W) uint8 {0, 255}
+    label = int(stem.split("_")[-1][0])
+    if st["measure_memory"]:
+        tracemalloc.start()
+    rec = score_scene(vol, mask, label, st["cfg"], st["cell_px"], st["k_sweep"], CHIP_PX)
+    if st["measure_memory"]:
+        rec["method_peak_bytes"] = int(tracemalloc.get_traced_memory()[1])
+        tracemalloc.stop()
+    rec["file_name"] = file_name
+    return rec
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    """Command-line interface; see the module docstring."""
+    p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    p.add_argument("--dataset", default="multi_target_swarm_512x512x64",
+                   help="dataset name under the data root, or an absolute path")
+    p.add_argument("--config", required=True, help="registered-residual YAML")
+    p.add_argument("--out", required=True, help="output JSON path")
+    p.add_argument("--per-scene-out", default=None,
+                   help="optional JSON of the per-scene records (per-chip positive predictions, shifts, counts)")
+    p.add_argument("--workers", type=int, default=None,
+                   help="worker processes; default the number of CPUs in this process's "
+                        "affinity mask. 1 runs in-process.")
+    p.add_argument("--limit", type=int, default=None,
+                   help="score only the first N val scenes (smoke runs)")
+    p.add_argument("--measure-memory", action="store_true",
+                   help="record the tracemalloc peak of each scene's scoring call")
+    add_root_args(p, ("data",))
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Score the val split and write the JSON.
+
+    Args:
+        argv: Argument list (default ``sys.argv[1:]``).
+
+    Returns:
+        Process exit code, 0 on success.
+    """
+    args = build_arg_parser().parse_args(argv)
+    data_root = str(resolve_under("data", args.dataset, args.data_root_dir))
+    cfg = RegisteredResidualConfig.from_yaml(args.config)
+    pc = PerCellScoreConfig.from_yaml(args.config)
+    affinity = sorted(os.sched_getaffinity(0))
+    workers = args.workers or len(affinity)
+    if workers < 1:
+        raise ValueError(f"--workers must be >= 1; got {workers}")
+    print(f"host={socket.gethostname()} affinity={affinity} workers={workers}", flush=True)
+
+    data_dir, label_dir, files = val_files(data_root)
+    if args.limit is not None:
+        files = files[:args.limit]
+    print(f"val scenes={len(files)} config={cfg} percell={pc}", flush=True)
+
+    init = (str(data_dir), str(label_dir),
+            dict(max_shift_px=cfg.max_shift_px, min_valid_frames=cfg.min_valid_frames,
+                 tie_margin=cfg.tie_margin), pc.cell_px, pc.k_sweep, args.measure_memory)
+    t0 = time.perf_counter()
+    records: list[dict] = []
+    rss_before_kib = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+
+    def progress(i: int) -> None:
+        if i == len(files) or i % 25 == 0:
+            el = time.perf_counter() - t0
+            print(f"[{time.strftime('%H:%M:%S')}] {i}/{len(files)} scenes, {el:.1f} s", flush=True)
+
+    if workers == 1:
+        _init_worker(*init)
+        for i, f in enumerate(files, 1):
+            records.append(_score_file(f)); progress(i)
+    else:
+        with get_context("spawn").Pool(workers, initializer=_init_worker, initargs=init) as pool:
+            for i, rec in enumerate(pool.imap(_score_file, files, chunksize=1), 1):
+                records.append(rec); progress(i)
+    wall = time.perf_counter() - t0
+
+    agg = aggregate_scenes(records, pc.k_sweep)
+    agg["timing"]["wall_seconds_total"] = wall
+    agg["timing"]["workers"] = workers
+    if args.measure_memory:
+        peaks = [r["method_peak_bytes"] for r in records]
+        agg["memory"] = {
+            "method_tracemalloc_peak_bytes_max": int(max(peaks)),
+            "process_maxrss_kib_before_scoring": int(rss_before_kib),
+            "process_maxrss_kib_after_scoring": int(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss),
+            "note": "maxrss is of the scoring process; meaningful for --workers 1 only",
+        }
+    payload = {
+        "meta": {
+            "proposer": "registered_residual",
+            "method_config": {"max_shift_px": cfg.max_shift_px,
+                              "min_valid_frames": cfg.min_valid_frames,
+                              "tie_margin": cfg.tie_margin},
+            "config_path": str(args.config),
+            "grid": "8x8 at 512x512" if pc.cell_px == 64 else f"{pc.cell_px} px cells",
+            "cell_px": pc.cell_px, "k_sweep": list(pc.k_sweep),
+            "k_unit": "full-resolution residual voxels over all frames of the cell",
+            "truth_cell_rule": "any truth voxel in the cell in any frame",
+            "val_split": VAL_SPLIT, "val_split_seed": VAL_SPLIT_SEED, "subset_size": SUBSET_SIZE,
+            "data_root": data_root, "n_scenes": len(files), "limit": args.limit,
+            "host": socket.gethostname(), "cpu_affinity": affinity,
+        },
+        "results": {"registered_residual": agg},
+    }
+    out = Path(args.out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(payload, indent=2))
+    print(f"wrote {out}", flush=True)
+    if args.per_scene_out:
+        ps = Path(args.per_scene_out)
+        ps.parent.mkdir(parents=True, exist_ok=True)
+        ps.write_text(json.dumps({"meta": payload["meta"], "scenes": records}))
+        print(f"wrote {ps}", flush=True)
+    k1 = agg["per_k"][str(pc.k_sweep[0])]
+    print(f"sceneRecall={k1['caught_rate']:.4f} cellRecall={k1['per_cell_recall_strict']:.4f} "
+          f"absentFlag mean={k1['absent_cells_flagged']['mean']:.3f} "
+          f"ground-truth cells={agg['present_truth_cells_total']} wall={wall:.1f} s", flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

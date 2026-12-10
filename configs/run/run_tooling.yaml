@@ -1,0 +1,79 @@
+# Tunables of the run tooling under scripts/run/ (launch_run.py,
+# supervise_job.py, watch_run.py, run_status.py). Every command loads this
+# file unless given --settings <yaml>; every key is required and no other key
+# is accepted, so a typo fails loud instead of falling back to a default.
+#
+# The rules these values carry are those of the project's long-job practice:
+# a job reports progress at least every five minutes, a job silent for twenty
+# minutes is stalled, and a job past 1.5 times its stated wall is failed until
+# shown otherwise.
+
+# Seconds between two watcher lines. A job's progress is read at least every
+# five minutes, so a stall is seen within one interval of the silence limit.
+poll_interval_s: 300
+
+# Seconds the job's log may go unwritten while the job runs before the watcher
+# raises ALERT. Twenty minutes of silence is the stall line; a trainer logs a
+# step line within minutes and a line at the end of every epoch, or for the
+# Stage 3 chip trainer under its stream keys every interval of 225 optimizer
+# steps. A launch may set its own (launch_run.py --silence-s) for a command
+# that logs less often, and the value is kept in the run record.
+silence_limit_s: 1200
+
+# A job past this many times its stated wall is treated as failed until shown
+# otherwise. 1.5 leaves room for a rate measured on a smoke to be off by half
+# without crying wolf.
+wall_factor: 1.5
+
+# Hours the watcher keeps watching past the fail line (wall_factor times the
+# stated wall) before it stops on its own bound. Two hours lets a slow but
+# live job finish under watch; a job still running then needs a person.
+bound_grace_h: 2.0
+
+# Hard cap on the watcher's checks, whatever the wall. 2016 checks at 300 s is
+# seven days, longer than any job this project has stated; the cap stops a
+# watcher whose run record names a wrong wall from running forever.
+max_checks: 2016
+
+# Seconds between two looks at the exit file while the watcher waits for its
+# next check, so it reports a job's end within this time and not a whole
+# interval later.
+sentinel_poll_s: 5
+
+# Seconds the watcher waits for the run record to appear when started before
+# the launcher has written it. Writing the record takes a few seconds (git and
+# pip freeze); two minutes covers a slow shared filesystem.
+record_wait_s: 120
+
+# Seconds any one call of git, pip freeze or nvidia-smi may take before the
+# launcher gives up and refuses to start. Each takes well under ten seconds on
+# a healthy host; a hung call is a host problem to look at before launching.
+subprocess_timeout_s: 120
+
+# Regular expression for the last finished epoch or interval in a job's log.
+# Its first group is that epoch's or interval's number. It matches the line
+# the Stage 3 chip trainer (src/localizer/segmenter/chip_train.py, run by
+# scripts/segmenter/train_chips.py) logs once an epoch or interval is
+# trained, scored on the validation set, and checkpointed; the line calls
+# either an epoch:
+#   "<time> INFO <logger>: [epoch 12] wall train=812.3s dev=95.1s"
+# The per-step lines ("[epoch 12] step 40/400 running loss=...") are not
+# matched, so the number counts finished epochs or intervals only. A scoring
+# job logs neither and shows "-".
+epoch_regex: '\[epoch (\d+)\] wall train='
+
+# Bytes read from the end of the log to find the last such line before the
+# whole log is scanned. Four MiB holds thousands of step lines, so the whole
+# file is read only when an epoch or interval is longer than that.
+log_tail_bytes: 4194304
+
+# Folder levels below the runs root that run_status.py searches for run
+# folders. A run folder is not searched below itself. Four levels holds
+# <root>/<workstream>/<phase>/<run>; deeper trees are searched only when asked
+# (--max-depth), since a runs root on a shared filesystem can hold folders of
+# thousands of chip files.
+status_max_depth: 4
+
+# The nvidia-smi executable, a name looked up on PATH or a path. Read only on
+# the host the launcher runs on, for the GPU it is given.
+nvidia_smi: nvidia-smi

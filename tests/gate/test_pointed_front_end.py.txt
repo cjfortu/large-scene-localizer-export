@@ -1,0 +1,528 @@
+"""The front end with the pointing path in front (``localizer.gate.pointed_front_end``).
+
+brief_0014 section 9: the pointing path in front of the alignment (a
+textured scene travelling tens of pixels with jitter, with and without a
+second pattern that travels less than the terrain in the frame; a zero path
+gives today's shifts); one resampling by the sum; ground that not every
+frame sees (every voxel the geometry allows has a residual, and the count
+of those without one is what the geometry gives); the sensor's frame (a
+point fixed in the sensor while the terrain travels stays at its sensor
+position in every method variant's residual); a target-following layered
+scene (rate-tracked pointing) beside its ground-stabilized counterpart; a
+residual chip is the crop of its scene's residual at the recorded cell; and the
+scorer's two new counts on a hand-made case.
+"""
+
+from __future__ import annotations
+
+import argparse
+import dataclasses
+import importlib.util
+
+import numpy as np
+import pytest
+from scipy import ndimage
+
+from localizer.gate import front_end_arms as fe
+from localizer.gate import pointed_front_end as pf
+from localizer.gate import registered_median as rgm
+from localizer.gate import residual_dataset as rd
+from localizer.gate import scene_predictor as sp
+from localizer.gate import sensor_artifacts as sa
+from localizer.gate import terrain_alignment as ta
+from localizer.synth import layered as L
+from localizer.synth import layered_chips as C
+
+from tests.gate.test_terrain_alignment import SIGMA, _err, _shifted, _texture
+from tests.synth.layered_helpers import REPO, tracked_small_config
+
+CONFIGS = REPO / "configs" / "gate"
+ARMS = ("A1", "A3", "A4", "A5")
+
+
+def _pieces() -> fe.PieceConfigs:
+    """The shipped configs of the four components."""
+    return fe.PieceConfigs(cleaning=sa.load_config(CONFIGS / "sensor_artifacts.yaml"),
+                           alignment=ta.load_config(CONFIGS / "terrain_alignment.yaml"),
+                           median=rgm.load_config(CONFIGS / "registered_median.yaml"),
+                           predictor=sp.load_config(CONFIGS / "scene_predictor.yaml"))
+
+
+def _arms(names=ARMS) -> tuple[fe.ArmSpec, ...]:
+    """The shipped variant table's rows for ``names``."""
+    cfg = fe.load_config(CONFIGS / "front_end_arms.yaml")
+    return tuple(cfg.arm(n) for n in names)
+
+
+def _travelling_scene(cloud: bool, seed: int = 5, n_t: int = 24, size: int = 256):
+    """A textured terrain whose content travels tens of pixels along a known path, with jitter on top.
+
+    The pointing path is ``p(t) = (1.7 t, 25 sin(pi t / (T - 1)))`` px, so
+    the terrain travels 39 px down and 25 px across and back over 24 frames,
+    and each frame's content sits at ``D_t = -p(t) + j(t)`` with ``j``
+    uniform in [-1.5, 1.5] px per axis: the residual of the following,
+    which only the alignment can measure. Terrain and cloud are
+    ``test_terrain_alignment._scene``'s (std 10 sigma at 2 px; the cloud an
+    attenuating pattern with its own brighter texture, 18 percent of the
+    frame under half the terrain's light). The cloud moves over the ground
+    at 0.6 of the line of sight's velocity, so in the frame it sits at
+    ``-0.4 p(t) + j(t)``: it travels less in the frame than the terrain does,
+    the case the pointing path exists for (brief_0014 section 3).
+
+    Returns:
+        ``(volume, pointing, D)``: ``(T, H, W)`` counts with read noise,
+        ``(T, 2)`` px, ``(T, 2)`` px.
+    """
+    rng = np.random.default_rng(seed)
+    big = 2 * size
+    terrain = 100 * SIGMA + _texture(rng, big, 2.0, 10 * SIGMA)
+    t = np.arange(n_t)
+    p = np.stack([1.7 * t, 25.0 * np.sin(np.pi * t / (n_t - 1))], axis=1)
+    j = rng.uniform(-1.5, 1.5, size=(n_t, 2))
+    d = -p + j
+    if cloud:
+        g = _texture(rng, big, 10.0, 1.0)
+        g = (g - g.min()) / (g.max() - g.min())
+        emis = 150 * SIGMA + _texture(rng, big, 3.0, 20 * SIGMA)
+    vol = np.empty((n_t, size, size))
+    for k in range(n_t):
+        frame = _shifted(terrain, d[k], size)
+        if cloud:
+            dc = -0.4 * p[k] + j[k]
+            a = np.exp(-3.0 * np.maximum(_shifted(g, dc, size) - 0.6, 0.0) / 0.4)
+            frame = frame * a + _shifted(emis, dc, size) * (1.0 - a)
+        vol[k] = frame + rng.normal(0.0, SIGMA, size=(size, size))
+    return vol, p, d
+
+
+# ---------------------------------------------------------------------------
+# 4.1: the pointing path in front
+# ---------------------------------------------------------------------------
+
+def test_pointing_shifts_sign_and_reference():
+    """Content displaced by -p(t) gives shifts -(p(t) - p(ref)), zero at the reference frame."""
+    p = np.array([[0.0, 0.0], [1.0, -2.0], [3.5, 4.0]])
+    s = pf.pointing_shifts(p, 1)
+    assert np.array_equal(s, np.array([[1.0, -2.0], [0.0, 0.0], [-2.5, -6.0]]))
+
+
+def test_common_ground_is_the_window_every_frame_covers():
+    """Whole-pixel shifts k: rows [max(-k), min(H - k)) and the same for columns; no common ground raises."""
+    k = np.array([[0, 0], [5, -3], [-2, 7]])
+    assert pf.common_ground(k, 100, 50) == ((2, 95), (3, 43))
+    with pytest.raises(ValueError, match="share no ground"):
+        pf.common_ground(np.array([[0, 0], [60, 0]]), 50, 50)
+
+
+def test_path_in_front_recovers_the_jitter_on_a_travelling_terrain():
+    """Terrain travelling tens of px with jitter, given the path: error under 0.02 px RMS.
+
+    The tolerance of ``test_terrain_alignment``'s no-cloud test (the read-noise
+    limit of a 32 px tile on this texture is about 0.01 px; the rest is the
+    cubic spline's error at the texture's 2 px scale). The cut to common
+    ground leaves 217 x 231 px of the 256 px frame (measured 0.0025 px).
+    """
+    vol, p, d = _travelling_scene(cloud=False)
+    cfg = ta.load_config(CONFIGS / "terrain_alignment.yaml")
+    res = pf.measure_shifts(vol, p, cfg)
+    ref = cfg.reference_index(vol.shape[0])
+    assert _err(res.shifts, d - d[ref]) < 0.02
+    assert np.array_equal(res.shifts, res.whole_px + res.alignment.shifts)
+
+
+def test_path_in_front_holds_where_a_cloud_travels_less_than_the_terrain():
+    """A cloud travelling less in the frame than the terrain: given the path, error under 0.05 px RMS.
+
+    0.05 px is ``test_terrain_alignment``'s bound under a cloud (measured
+    here 0.013 px). Without the path, the frozen alignment keeps the motion
+    with the least travel in the frames as they arrive, which is the
+    cloud's, and is off by more than 1 px (measured 10.1 px): the scene
+    tests what the path is for.
+    """
+    vol, p, d = _travelling_scene(cloud=True)
+    cfg = ta.load_config(CONFIGS / "terrain_alignment.yaml")
+    ref = cfg.reference_index(vol.shape[0])
+    given = pf.measure_shifts(vol, p, cfg)
+    without = pf.measure_shifts(vol, np.zeros_like(p), cfg)
+    assert _err(given.shifts, d - d[ref]) < 0.05
+    assert _err(without.shifts, d - d[ref]) > 1.0
+
+
+def test_zero_path_gives_the_frozen_shifts_exactly():
+    """With a zero path the window is the whole frame and the shifts equal the frozen alignment's bit for bit."""
+    vol, _, _ = _travelling_scene(cloud=True)
+    cfg = ta.load_config(CONFIGS / "terrain_alignment.yaml")
+    res = pf.measure_shifts(vol, np.zeros((vol.shape[0], 2)), cfg)
+    assert res.window == ((0, vol.shape[1]), (0, vol.shape[2]))
+    assert np.array_equal(res.shifts, ta.estimate_terrain_shifts(vol, cfg).shifts)
+
+
+def test_bad_pointing_path_is_refused():
+    """A path of the wrong shape or with a non-finite value is refused with the offending value named."""
+    vol = np.zeros((4, 8, 8))
+    cfg = ta.load_config(CONFIGS / "terrain_alignment.yaml")
+    with pytest.raises(ValueError, match=r"shape \(4, 2\)"):
+        pf.measure_shifts(vol, np.zeros((3, 2)), cfg)
+    bad = np.zeros((4, 2))
+    bad[1, 0] = np.nan
+    with pytest.raises(ValueError, match="non-finite"):
+        pf.measure_shifts(vol, bad, cfg)
+
+
+# ---------------------------------------------------------------------------
+# 4.1: one resampling
+# ---------------------------------------------------------------------------
+
+def test_one_resampling_by_the_sum():
+    """Registration by the sum equals one direct resampling, and differs from two in succession.
+
+    One direct resampling: ``scipy.ndimage.map_coordinates`` of the frame at
+    ``c + origin + d_t`` (cubic, mirror, its own prefilter); the canvas
+    agrees to 1e-3 counts, the float32 rounding of values near 3000 counts
+    (3000 x 2^-24 = 1.8e-4) with room. Two in succession, by half the shift
+    and then by the other half, each a cubic spline: the second
+    interpolation smooths the texture again, and on a texture at the PSF's
+    2 px scale the two differ by far more than rounding: asserted over 0.05
+    counts, fifty times the bound the single resampling meets, inside the
+    frame away from the mirror boundary (measured 0.29 counts).
+    """
+    rng = np.random.default_rng(2)
+    n_t, size = 4, 96
+    field = 100 * SIGMA + _texture(rng, 2 * size, 2.0, 10 * SIGMA)
+    vol = np.stack([_shifted(field, np.array([0.3 * t, -0.7 * t]), size) for t in range(n_t)])
+    d = np.array([[0.0, 0.0], [3.4, -2.3], [-1.6, 4.7], [7.5, 0.5]])
+    canvas, ok, origin = pf.line_up_on_canvas(vol, d, 3, 4)
+    hc, wc = canvas.shape[1:]
+    gy, gx = np.meshgrid(np.arange(hc) + origin[0], np.arange(wc) + origin[1], indexing="ij")
+    for t in range(n_t):
+        direct = ndimage.map_coordinates(vol[t], [gy + d[t, 0], gx + d[t, 1]], order=3, mode="mirror")
+        assert np.max(np.abs(canvas[t][ok[t]] - direct[ok[t]])) < 1e-3
+    t = 3
+    half = d[t] / 2                                   # (3.75, 0.25): both steps fractional
+    fy, fx = np.meshgrid(np.arange(size) + half[0], np.arange(size) + half[1], indexing="ij")
+    step1 = ndimage.map_coordinates(vol[t], [fy, fx], order=3, mode="mirror")       # frame(c + half)
+    two = ndimage.map_coordinates(step1, [gy + d[t, 0] - half[0], gx + d[t, 1] - half[1]], order=3,
+                                  mode="mirror")      # step1(c + d - half) = frame(c + d), resampled twice
+    inner = ndimage.binary_erosion(ok[t], iterations=8)
+    assert inner.sum() > 1000
+    assert np.max(np.abs(canvas[t][inner] - two[inner])) > 0.05
+
+
+def test_pipeline_lines_up_once_by_the_summed_shifts():
+    """A predictor variant's canvas residual is the fit applied to frames registered once by the state's summed shifts."""
+    vol, p, _ = _travelling_scene(cloud=False, n_t=24, size=256)
+    pieces = _pieces()
+    out, state = pf.run_pointed_arms(vol, p, _arms(("A3",)), pieces, keep_lined=True)
+    assert np.array_equal(state.shifts, state.alignment.whole_px + state.alignment.alignment.shifts)
+    frames, ok, origin = pf.line_up_on_canvas(state.cleaning.cleaned, state.shifts, pieces.alignment.spline_order,
+                                              pieces.alignment.edge_margin_px)
+    r, v = sp.apply_predictor(np.where(ok, frames, 0.0), ok, out["A3"].fit)
+    lined = out["A3"].lined
+    assert lined.origin == origin and np.array_equal(lined.valid, v)
+    assert np.array_equal(lined.residual[v], r[v])
+
+
+# ---------------------------------------------------------------------------
+# 4.2: ground that not every frame sees
+# ---------------------------------------------------------------------------
+
+def _integer_travel_scene(n_t: int = 24, size: int = 96, seed: int = 4):
+    """A terrain moved by whole-pixel steps far across the frame, so the geometry is exact.
+
+    Content of frame ``t`` sits at ``d_t = (2 t - 23, t - 12)`` px: 46 px of
+    travel down and 23 across over 24 frames of 96 px, so no two frames far
+    apart in time see the same ground. Read noise added; no cloud, no
+    artifacts.
+    """
+    rng = np.random.default_rng(seed)
+    field = 100 * SIGMA + _texture(rng, 4 * size, 2.0, 10 * SIGMA)
+    t = np.arange(n_t)
+    d = np.stack([2 * t - 23, t - 12], axis=1).astype(np.float64)
+    o = (4 * size - size) // 2
+    vol = np.stack([field[o - int(d[k, 0]):o - int(d[k, 0]) + size, o - int(d[k, 1]):o - int(d[k, 1]) + size]
+                    for k in range(n_t)]) + rng.normal(0.0, SIGMA, size=(n_t, size, size))
+    return vol, d
+
+
+def _expected_median_valid(d: np.ndarray, h: int, w: int, margin: int, min_frames: int, reach: int) -> np.ndarray:
+    """The median variant's residual validity from the geometry alone, for whole-pixel shifts.
+
+    Frame ``t`` covers reference coordinates ``c`` with ``margin <= c + d_t
+    <= H - 1 - margin`` per axis; the background is defined where at least
+    ``min_frames`` frames cover it; a frame pixel ``y`` samples the canvas
+    at ``y - d_t`` exactly, and has a residual when the canvas pixels at
+    ``y - d_t`` and ``y - d_t + 1`` per axis lie at least ``reach`` inside
+    the defined region (``registered_median``'s rule).
+    """
+    di = d.astype(np.int64)
+    lo = (-di).min(axis=0)
+    hi = (np.array([h - 1, w - 1]) - di).max(axis=0)
+    hc, wc = hi - lo + 1
+    count = np.zeros((hc, wc), dtype=np.int64)
+    for t in range(d.shape[0]):
+        r0, r1 = margin - di[t, 0] - lo[0], h - 1 - margin - di[t, 0] - lo[0]
+        c0, c1 = margin - di[t, 1] - lo[1], w - 1 - margin - di[t, 1] - lo[1]
+        count[r0:r1 + 1, c0:c1 + 1] += 1
+    core = ndimage.minimum_filter(count >= min_frames, size=2 * reach + 1, mode="constant", cval=False)
+    core = np.pad(core, ((0, 1), (0, 1)))
+    out = np.zeros((d.shape[0], h, w), dtype=bool)
+    for t in range(d.shape[0]):
+        ry = np.arange(h) - di[t, 0] - lo[0]
+        rx = np.arange(w) - di[t, 1] - lo[1]
+        out[t] = core[ry][:, rx] & core[ry + 1][:, rx] & core[ry][:, rx + 1] & core[ry + 1][:, rx + 1]
+    return out
+
+
+def _expected_predictor_count(d: np.ndarray, h: int, w: int, gaps: tuple[int, int], half_window: int,
+                              margin: int, reach: int) -> int:
+    """Residual voxels of a registering predictor variant from the geometry alone, for whole-pixel shifts.
+
+    Everything is an interval per axis in reference coordinates. Frame
+    ``s`` is defined on ``[margin - d_s, H - 1 - margin - d_s]``; frame ``t``
+    is predictable where it is defined and the window of half-size ``h_w``
+    of each of its four neighbours ``t -/+ a, t -/+ b`` is defined, i.e. on
+    the intersection of its own interval with each neighbour's shrunk by
+    ``h_w``; carried back, frame pixel ``y`` has a residual when ``y - d_t``
+    and ``y - d_t + 1`` lie at least ``reach`` inside that interval. The
+    count is the product of the two axes' lengths, summed over frames.
+    """
+    a, b = gaps
+    n_t = d.shape[0]
+    di = d.astype(np.int64)
+    total = 0
+    for t in range(b, n_t - b):
+        size = []
+        for ax, n in ((0, h), (1, w)):
+            lo, hi = margin - di[t, ax], n - 1 - margin - di[t, ax]
+            for g in (-b, -a, a, b):
+                lo = max(lo, margin - di[t + g, ax] + half_window)
+                hi = min(hi, n - 1 - margin - di[t + g, ax] - half_window)
+            lo, hi = lo + reach, hi - reach - 1                 # y - d_t and y - d_t + 1 inside the core
+            size.append(max(0, hi - lo + 1))
+        total += size[0] * size[1]
+    return total
+
+
+def test_ground_not_seen_by_every_frame_gets_a_residual_where_the_geometry_allows():
+    """Every voxel the geometry gives a residual has one, and the count without one is the geometry's.
+
+    Exact counts: the shifts are whole pixels, so every interval is exact.
+    Also: frames far from the reference frame have residual voxels whose
+    reference coordinates lie off the reference frame's grid, which the
+    frozen variants (held on that grid) would drop.
+    """
+    vol, d = _integer_travel_scene()
+    n_t, h, w = vol.shape
+    pieces = _pieces()
+    ref = pieces.alignment.reference_index(n_t)
+    shifts = d - d[ref]
+    out, _ = pf.run_pointed_arms(vol, np.zeros((n_t, 2)), _arms(), pieces, shifts=shifts)
+    m = pieces.median
+    exp_a1 = _expected_median_valid(shifts, h, w, m.edge_margin_px, m.min_valid_frames,
+                                    (m.spline_order + 1) // 2 + m.edge_margin_px)
+    assert np.array_equal(out["A1"].valid, exp_a1)
+    al = pieces.alignment
+    reach = (al.spline_order + 1) // 2 + al.edge_margin_px
+    for name in ("A3", "A4", "A5"):
+        spec = _arms((name,))[0]
+        n_exp = _expected_predictor_count(shifts, h, w, spec.gaps, pieces.predictor.window_px // 2,
+                                          al.edge_margin_px, reach)
+        assert int(out[name].valid.sum()) == n_exp
+        assert int((~out[name].valid).sum()) == n_t * h * w - n_exp
+    # Off the reference grid: frame 2 (the first with a residual for gaps (1, 2)) is shifted -20 rows, so
+    # its rows past 75 lie below the reference frame's last row; they have residuals all the same.
+    ys, _ = np.nonzero(out["A3"].valid[2])
+    assert shifts[2, 0] == -20 and (ys - shifts[2, 0]).max() > h - 1
+
+
+# ---------------------------------------------------------------------------
+# 4.3: the sensor's frame
+# ---------------------------------------------------------------------------
+
+def test_point_fixed_in_the_sensor_stays_at_its_sensor_position_in_every_arm():
+    """A point fixed in the sensor while the terrain travels: every variant's residual peaks at its pixel in every frame.
+
+    The point (a pixel-integrated Gaussian of FWHM 2 px, 60 sigma) sits at
+    (70.2, 90.3) in every frame; the terrain travels 4 px a frame down and
+    2 across, so in the registered frames the point moves 4.5 px a frame and
+    lies outside a predictor's 7 px window in every neighbour frame. In
+    every frame where the variant has a residual at the point, the residual's
+    maximum over the 9 x 9 box around it is at the point's nearest pixel
+    (70, 90): a tolerance of 0 px on the pixel grid, since the point lies
+    0.2 and 0.3 px from that pixel's centre and an interpolating spline
+    moves a peak by far less than the 0.2 px that would carry it to a
+    neighbour.
+    """
+    n_t, size = 24, 192
+    rng = np.random.default_rng(9)
+    field = 100 * SIGMA + _texture(rng, 2 * size, 2.0, 10 * SIGMA)
+    t = np.arange(n_t)
+    p = np.stack([4.0 * t, 2.0 * t], axis=1)
+    sig_psf = 2.0 / (2 * np.sqrt(2 * np.log(2)))
+    y0, x0 = 70.2, 90.3
+    yy, xx = np.mgrid[0:size, 0:size].astype(np.float64)
+    blob = np.exp(-((yy - y0) ** 2 + (xx - x0) ** 2) / (2 * sig_psf ** 2))
+    blob *= 60 * SIGMA / blob.max()
+    vol = np.stack([_shifted(field, -p[k], size) for k in range(n_t)]) + blob[None] \
+        + rng.normal(0.0, SIGMA, size=(n_t, size, size))
+    pieces = _pieces()
+    ref = pieces.alignment.reference_index(n_t)
+    out, _ = pf.run_pointed_arms(vol, p, _arms(), pieces, shifts=pf.pointing_shifts(p, ref))
+    for name, o in out.items():
+        checked = 0
+        for k in range(n_t):
+            box_r = o.residual[k, 66:75, 86:95]
+            if not np.isfinite(box_r).all():
+                continue
+            iy, ix = np.unravel_index(np.argmax(box_r), box_r.shape)
+            assert (iy + 66, ix + 86) == (70, 90), (name, k)
+            checked += 1
+        assert checked >= 8, name                     # A5 (gaps 4, 8) has residuals in frames 8 to 15 only
+
+
+# ---------------------------------------------------------------------------
+# A target-following layered scene and its ground-stabilized counterpart
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("layer_probs", [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], ids=["no_cloud", "one_layer"])
+def test_tracked_scene_and_its_ground_stabilized_twin_agree(layer_probs):
+    """The same layered scene target-following and ground-stabilized: each variant's residual RMS agrees within 10 percent.
+
+    192 x 192 x 32 scenes of the layered generator (scene 2 of the small
+    target-following config: the line of sight travels 21 px down), the
+    ground-stabilized counterpart built with ``force_tracked=False``, which draws the same terrain, cloud,
+    targets, artifacts and noise (spec_0003 D4). Given the path, each variant's
+    residual RMS over its valid voxels agrees with the counterpart's to 10 percent:
+    the largest difference measured on these scenes was 4.1 percent (A5,
+    cloud-free), which comes from the target-following frames seeing ground near the
+    edges that the counterpart's do not; 10 percent is about twice that.
+    """
+    cfg = tracked_small_config(image_size=[192, 192], n_frames=32, render__field_period_px=512,
+                               cloud__layer_count_probs=layer_probs, targets__chip_size=64)
+    tracked = L.build_scene(cfg, 2, force_label=1)
+    twin = L.build_scene(cfg, 2, force_label=1, force_tracked=False)
+    assert tracked.tracked and not twin.tracked
+    pieces = _pieces()
+    rms = {}
+    for name, sc in (("tracked", tracked), ("twin", twin)):
+        vol = L.render_scene(sc).volume
+        out, _ = pf.run_pointed_arms(vol, sc.los, _arms(), pieces)
+        rms[name] = {k: float(np.sqrt(np.mean((o.residual[o.valid].astype(np.float64) / 16.0) ** 2)))
+                     for k, o in out.items()}
+    for arm in ARMS:
+        assert abs(rms["tracked"][arm] / rms["twin"][arm] - 1.0) < 0.10, (arm, rms)
+
+
+# ---------------------------------------------------------------------------
+# Residual chips
+# ---------------------------------------------------------------------------
+
+def test_residual_chip_is_the_crop_at_the_recorded_cell(tmp_path):
+    """A target-following scene's A1 residual, cut by its chip's record, equals the crop at the recorded cell.
+
+    The chip is cut by the chip cutter itself from a generated scene, and
+    the residual is the front end's on the same scene, so the test holds
+    the residual chip to the same cell as the chip's volume and mask.
+    """
+    cfg = tracked_small_config()
+    src, dst = tmp_path / "scenes", tmp_path / "chips"
+    idx = 1
+    L.generate_scene_files(cfg, idx, src)
+    chip_cfg = C.chip_config_from_dict({"dataset": "layered_test_chips", "source_dataset": "layered_test",
+                                        "chip_seed": 20261126, "cells_per_side": 2, "chip_px": 32,
+                                        "followed_cell_probability": 0.5})
+    C.cut_chip(chip_cfg, idx, src, dst)
+    label = C.source_label(src, idx)
+    vol = np.load(src / "data_all" / f"vid{idx}_{label}.npy")
+    pnt = np.load(L.pointing_path(src, idx, label))
+    chip_rec = L.load_scene_record(dst / "scene_meta" / f"vid{idx}_{label}.npz")
+    pieces = _pieces()
+    ref = pieces.alignment.reference_index(vol.shape[0])
+    out, _ = pf.run_pointed_arms(vol, pnt, _arms(("A1",)), pieces, shifts=pf.pointing_shifts(pnt, ref))
+    res = rd.encode_residual(out["A1"].residual, out["A1"].valid, 16.0)
+    chip_r, chip_v = rd.residual_chip(res, out["A1"].valid, chip_rec)
+    r0, c0 = int(chip_rec["cell_row"]) * 32, int(chip_rec["cell_col"]) * 32
+    assert (int(chip_rec["origin_row"]), int(chip_rec["origin_col"])) == (r0, c0)
+    assert chip_r.dtype == res.dtype and chip_r.shape == (vol.shape[0], 32, 32)
+    assert np.array_equal(chip_r, res[:, r0:r0 + 32, c0:c0 + 32])
+    assert np.array_equal(chip_v, out["A1"].valid[:, r0:r0 + 32, c0:c0 + 32])
+    assert np.array_equal(np.load(dst / "data_all" / f"vid{idx}_{label}.npy"), vol[:, r0:r0 + 32, c0:c0 + 32])
+    with pytest.raises(ValueError, match="does not lie inside"):
+        rd.residual_chip(res, out["A1"].valid, {"origin_row": 48, "origin_col": 0, "chip_px": 32})
+
+
+# ---------------------------------------------------------------------------
+# The scorer's new counts
+# ---------------------------------------------------------------------------
+
+def _scorer():
+    """``scripts/data/score_pointed_front_ends.py`` as a module."""
+    spec = importlib.util.spec_from_file_location("score_pointed_front_ends",
+                                                  REPO / "scripts/data/score_pointed_front_ends.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _args(**over) -> argparse.Namespace:
+    """The scorer's defaults that the counts read."""
+    d = {"floor": 2.0, "bin_width": 0.1, "mark_sigma": 6.0, "edge_px": 12.0, "rates": [0.1, 1.0, 10.0]}
+    d.update(over)
+    return argparse.Namespace(**d)
+
+
+def test_no_residual_counts_target_frames_in_the_counted_region_without_a_score():
+    """Three target-frames: one with a score, one without (counted apart), one in the edge band (neither)."""
+    sc = _scorer()
+    score = np.full((2, 64, 64), 1.0, dtype=np.float32)
+    score[1, 20:40, 20:40] = np.nan
+    tr = {"tpos": np.array([[[30.0, 30.0], [30.0, 30.0]], [[5.0, 30.0], [5.0, 30.0]]]),
+          "ii": np.array([0, 0, 1]), "tt": np.array([0, 1, 1]), "hot": np.zeros((0, 2)),
+          "hit_t": np.zeros(0, dtype=np.int64), "hit_pos": np.zeros((0, 2))}
+    assert sc._no_residual(score, tr, None, _args()).tolist() == [False, True, False]
+    # In a variant's registered coordinates the position moves by -d_t first: with d_1 = (-15, 0) target 0
+    # moves to (45, 30), which has a score, and target 1 out of the edge band to (20, 30), which has none.
+    d = np.array([[0.0, 0.0], [-15.0, 0.0]])
+    assert sc._no_residual(score, tr, d, _args()).tolist() == [False, False, True]
+
+
+def _scene_record(followed: int, tf_target, tf_value, tf_counted, tf_no_res, hist_count: int) -> dict:
+    """A hand-made per-scene record: one target-following present scene, one variant ``X`` over 10 frames.
+
+    False positives: ``hist_count`` candidate detections in the bin of 6.0
+    to 6.1 sigma (bin 40 above the 2.0 floor at 0.1). With 11 of them over
+    10 frames the lowest edge with at most one false positive a frame at or
+    above it is 6.1, the scene's per-scene threshold ``T_1``
+    (``mark_scoring.threshold_at_rate``).
+    """
+    return {"idx": 0, "label": 1, "mode": "tracked", "followed_target": followed, "n_layers": 1,
+            "tf_target": tf_target, "tf_followed": [int(t == followed) for t in tf_target],
+            "arms": {"X": {"frames": 10, "hist": {"hot_pixel": [[], []], "hit": [[], []], "neither": [[40], [hist_count]]},
+                           "tf_value": tf_value, "tf_counted": tf_counted, "tf_no_residual": tf_no_res}}}
+
+
+def test_followed_target_is_counted_apart_at_the_scene_own_T1():
+    """Followed target 0: detected in 2 of its 3 counted frames; target 1: in 1 of 2; one frame of each without a score.
+
+    The per-scene T_1 is 6.1 sigma (eleven false positives in the 6.0 bin
+    over ten frames); a target-frame at 6.5 is detected, at 3.0 not.
+    Expected: recall of the followed target 2/3, others 1/2; the followed
+    target is detected in at least half its frames, target 1 in exactly half
+    (counts as at least half); no-residual target-frames are 1 of 4 in the
+    evaluation region for each, and they are not in recall's denominators.
+    """
+    sc = _scorer()
+    s = _scene_record(0, tf_target=[0, 0, 0, 0, 1, 1, 1], tf_value=[6.5, 6.5, 3.0, None, 6.5, 3.0, None],
+                      tf_counted=[1, 1, 1, 0, 1, 1, 0], tf_no_res=[0, 0, 0, 1, 0, 0, 1], hist_count=11)
+    get = (lambda r: r["arms"].get("X"))
+    a = _args()
+    assert sc.sfe._scene_own(s["arms"]["X"], a)["T1"] == pytest.approx(6.1)
+    f = sc._followed_view([s], a, get)
+    assert f["pooled_recall_at_own_T1"]["followed"] == {"hit": 2, "counted": 3, "recall": pytest.approx(2 / 3)}
+    assert f["pooled_recall_at_own_T1"]["others"] == {"hit": 1, "counted": 2, "recall": pytest.approx(0.5)}
+    assert f["share_targets_marked_in_half_their_frames"] == {"followed": 1.0, "followed_targets": 1,
+                                                               "others": 1.0, "other_targets": 1}
+    nr = sc._no_residual_view([s], get)
+    assert nr["followed"] == {"no_residual": 1, "in_counted_region": 4, "share": 0.25}
+    assert nr["others"] == {"no_residual": 1, "in_counted_region": 3, "share": pytest.approx(1 / 3)}
+    assert nr["all"]["no_residual"] == 2

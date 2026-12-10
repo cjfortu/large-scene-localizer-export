@@ -1,0 +1,445 @@
+"""Cut a residual dataset of scenes into chips at the cells a chip set recorded, and check the cut (brief_0014 section 8 step 4).
+
+A chip set (``layered_v2_128x128x64``) is one 128 px cell of each scene of its
+source set, all frames, with the cell in each chip's record. A learned stage
+that trains on chips of residuals needs each residual chip to cover the same
+pixels as the chip's volume and ground-truth mask. This script writes, for every
+scene of a residual dataset of scenes (``layered_v2_residual_512x512x64``),
+the crop of each method variant's residual and of its valid mask at the cell
+the chip set recorded for that scene, as a residual chip set
+(``layered_v2_residual_128x128x64``). The scene residuals are in each frame's
+own coordinates, as the chips are, so the crop is an index operation and a
+chip equals its scene's residual there exactly
+(``localizer.gate.residual_dataset.residual_chip``).
+
+A residual is a front end's output: the input frames minus its prediction of
+the background, in read-noise sigma, the front end being the non-learned
+preprocessing that suppresses background. A method variant is one of the
+front end's variants (A1 to A5).
+
+Layout under ``--out``, the stem the chip set's (``vid{idx}_{label}``, the
+source scene's):
+
+| Path | What it holds |
+|---|---|
+| ``data_<arm>/<stem>.npy`` | ``float16`` ``(T, chip_px, chip_px)`` residual chip in read-noise sigma; 0 where the method variant has none |
+| ``front_end/<stem>.npz`` | the chip's record: the cell, the scene record's commits and shifts, per variant: frame, ``valid_<arm>`` (packed), ``has_residual_<arm>`` |
+
+``--check`` reads every chip back and compares it, and its valid mask, with
+the crop of the scene file taken here by direct slicing at the chip set's
+recorded origin (not through ``residual_chip``), and writes one JSON.
+
+Scenes without residuals (brief_0019 Note 1 item 3). The residual writer
+skips a scene the front end refuses and writes no file of it, so a residual
+dataset of scenes can lack some scenes. A chip whose scene has no residual
+record (``front_end/vid{idx}_{label}.npz`` absent under ``--scenes``) is
+left out of the cut: no file is written for it, one log line names it, a
+line ``{"idx", "stem", "left_out"}`` goes to ``--log`` (and is not read as
+done on a resume), and the closing line counts the left-out chips. The
+check verifies that ``--out`` holds no residual file of a left-out chip and
+lists the left-out chips in its report. A record present with a method
+variant's file missing still raises. When every chip asked for is left out,
+the cut and the check fail: that is a wrong folder, not refusals.
+
+Usage:
+    python scripts/data/cut_residual_chips.py --scenes $LSL_DATA_ROOT/layered_v2_residual_512x512x64 \\
+        --chips $LSL_DATA_ROOT/layered_v2_128x128x64 --out $LSL_DATA_ROOT/layered_v2_residual_128x128x64 \\
+        --indices 0-2999 --commit $(git rev-parse HEAD) --workers 8 --log <run>/logs/chips.jsonl
+    python scripts/data/cut_residual_chips.py --check --scenes ... --chips ... --out ... --indices 0-2999 \\
+        --workers 8 --report <run>/chip_check.json
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import os
+import sys
+import time
+from multiprocessing import Pool
+from pathlib import Path
+
+for _var in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
+    os.environ.setdefault(_var, "1")
+
+import numpy as np  # noqa: E402
+
+from localizer.gate import residual_dataset as rd  # noqa: E402
+
+PROGRESS_SECONDS = 60.0   # a progress line at least this often, s (conventions 4.3 asks for five minutes)
+CHIP_KEYS = ("origin_row", "origin_col", "chip_px", "cell_row", "cell_col", "cell_flat", "holds_followed",
+             "followed_target", "mode", "n_layers", "label", "idx", "source_stem")
+"""Members of the chip set's record carried into a residual chip's record, so the chip names its cell itself."""
+SCENE_KEYS = ("shifts_px", "reference_index", "read_noise_counts", "units", "commit", "frozen_commit",
+              "pointing_px", "pointing_whole_px")
+"""Members of the scene's residual record carried into the chip's (scene-wide facts, not cropped)."""
+
+logger = logging.getLogger("cut_residual_chips")
+
+
+def parse_indices(text: str) -> list[int]:
+    """``"0-2999"`` or ``"0,5,8-10"`` -> sorted ints."""
+    out: set[int] = set()
+    for part in text.split(","):
+        part = part.strip()
+        if "-" in part:
+            lo, hi = part.split("-")
+            out.update(range(int(lo), int(hi) + 1))
+        elif part:
+            out.add(int(part))
+    return sorted(out)
+
+
+def scene_stem(scenes: Path, idx: int) -> str:
+    """The stem ``vid{idx}_{label}`` of scene ``idx`` in a residual dataset, found from its record file."""
+    hits = sorted((scenes / rd.RECORD_DIR).glob(f"vid{idx}_*.npz"))
+    if len(hits) != 1:
+        raise ValueError(f"scene {idx}: expected one record under {scenes / rd.RECORD_DIR}, found {len(hits)}")
+    return hits[0].stem
+
+
+def residual_stem_or_none(scenes: Path, idx: int) -> str | None:
+    """The stem of scene ``idx`` in a residual dataset, or None when it has no residual record.
+
+    No record is how the residual writer leaves a scene the front end
+    refused (module docstring), so None is a left-out chip, not a fault.
+
+    Raises:
+        ValueError: when more than one record names the index, which no
+            writer makes.
+    """
+    hits = sorted((scenes / rd.RECORD_DIR).glob(f"vid{idx}_*.npz"))
+    if len(hits) > 1:
+        raise ValueError(f"scene {idx}: expected one record under {scenes / rd.RECORD_DIR}, found {len(hits)}")
+    return hits[0].stem if hits else None
+
+
+def chip_stem(chips: Path, idx: int) -> str:
+    """The stem ``vid{idx}_{label}`` of chip ``idx`` in the chip set, from its record ``scene_meta/<stem>.npz``.
+
+    Used for a left-out chip, whose stem cannot come from a residual record.
+
+    Raises:
+        ValueError: unless exactly one record names the index.
+    """
+    hits = sorted((chips / "scene_meta").glob(f"vid{idx}_*.npz"))
+    if len(hits) != 1:
+        raise ValueError(f"chip {idx}: expected one record under {chips / 'scene_meta'}, found {len(hits)}")
+    return hits[0].stem
+
+
+def residual_files_of(out: Path, stem: str) -> list[str]:
+    """Every residual chip file of ``stem`` under a residual chip set, as paths relative to it.
+
+    Globbed over every ``data_<arm>/`` folder and ``front_end/``, since a
+    left-out chip has no scene record to name its method variants.
+    """
+    found = list(out.glob(f"data_*/{stem}.npy")) + list(out.glob(f"{rd.RECORD_DIR}/{stem}.npz"))
+    return sorted(str(p.relative_to(out)) for p in found)
+
+
+LEFT_OUT_REASON = "no residual record of its scene"
+"""What a left-out chip's log line and report entry say, so a reader can grep for it."""
+
+
+def chip_record(chips: Path, stem: str) -> dict[str, np.ndarray]:
+    """The chip set's record of one chip (``scene_meta/<stem>.npz``), every member loaded."""
+    with np.load(chips / "scene_meta" / f"{stem}.npz", allow_pickle=False) as z:
+        return {k: z[k] for k in z.files}
+
+
+def load_scene_arms(scenes: Path, stem: str, srec: dict[str, np.ndarray]) -> dict[str, tuple[np.ndarray, np.ndarray]]:
+    """Every method variant's residual of one scene with where it is valid, refusing a residual not in the sensor's frame.
+
+    A chip is a crop in the sensor's frame, so a residual in any other frame
+    would put a chip's residual on other pixels than its volume and mask.
+
+    Args:
+        scenes: The residual dataset of scenes.
+        stem: The scene's stem, ``vid{idx}_{label}``.
+        srec: The scene's ``front_end`` record (``residual_dataset.load_record``).
+
+    Returns:
+        Method variant name -> ``(residual, valid)``: ``float16`` ``(T, H, W)`` read-noise
+        sigma and bool ``(T, H, W)``.
+
+    Raises:
+        ValueError: when a method variant's residual is not in the sensor's frame.
+    """
+    out = {}
+    for arm in (str(x) for x in np.atleast_1d(srec["arms"])):
+        res, valid, frame = rd.load_residual(scenes, arm, stem, srec)
+        if frame != rd.FRAME_SENSOR:
+            raise ValueError(f"{stem} {arm}: residual is in the {frame!r} frame; a chip is cut from the sensor's")
+        out[arm] = (res, valid)
+    return out
+
+
+def crop_arms(arms: dict[str, tuple[np.ndarray, np.ndarray]],
+              crec: dict[str, np.ndarray]) -> tuple[dict[str, np.ndarray], dict[str, dict]]:
+    """Each method variant's residual and valid mask cut at the cell a chip record names (``residual_dataset.residual_chip``).
+
+    Args:
+        arms: From ``load_scene_arms``.
+        crec: The chip's record, holding ``origin_row``, ``origin_col`` and ``chip_px``.
+
+    Returns:
+        ``(residuals, info)``: method variant -> ``float16`` ``(T, chip_px, chip_px)``,
+        and method variant -> ``{"frame": FRAME_SENSOR, "valid": bool (T, chip_px, chip_px)}``.
+    """
+    residuals, info = {}, {}
+    for arm, (res, valid) in arms.items():
+        residuals[arm], v = rd.residual_chip(res, valid, crec)
+        info[arm] = {"frame": rd.FRAME_SENSOR, "valid": v}
+    return residuals, info
+
+
+def residual_chip_record(stem: str, srec: dict[str, np.ndarray], crec: dict[str, np.ndarray], info: dict[str, dict],
+                         commit: str, source_residual_dataset: str, chip_dataset: str) -> dict[str, np.ndarray]:
+    """The ``front_end`` record of one residual chip.
+
+    The chip names its own cell (the chip record's ``CHIP_KEYS`` as
+    ``chip_<key>``), carries the scene-wide facts of the scene's residual
+    record (``SCENE_KEYS`` as ``scene_<key>``, not cropped), and for each
+    method variant its frame, its packed valid mask and the frames holding a
+    residual.
+    Without one writer for it, a second chip set's records would drift from
+    this one's and a reader could not treat the two alike.
+
+    Args:
+        stem: The residual chip's stem, the chip set's own.
+        srec: The scene's ``front_end`` record.
+        crec: The chip's record in its chip set.
+        info: From ``crop_arms``.
+        commit: Commit the chips are cut from.
+        source_residual_dataset: Name of the residual dataset of scenes.
+        chip_dataset: Name of the chip set whose records name the cells.
+
+    Returns:
+        Name -> array, for ``residual_dataset.write_scene``.
+    """
+    cp = int(crec["chip_px"])
+    shape = (int(srec["shape"][0]), cp, cp)
+    record: dict[str, np.ndarray] = {
+        "stem": np.array(stem), "shape": np.asarray(shape, dtype=np.int64), "arms": np.array(sorted(info)),
+        "cut_commit": np.array(commit), "source_residual_dataset": np.array(source_residual_dataset),
+        "chip_dataset": np.array(chip_dataset)}
+    for k in CHIP_KEYS:
+        record[f"chip_{k}"] = np.asarray(crec[k])
+    for k in SCENE_KEYS:
+        if k in srec:
+            record[f"scene_{k}"] = np.asarray(srec[k])
+    for arm, d in info.items():
+        key = arm.lower()
+        record[f"frame_{key}"] = np.array(d["frame"])
+        record[f"has_residual_{key}"] = d["valid"].any(axis=(1, 2))
+        record[f"valid_{key}"] = rd.pack_valid(d["valid"])
+        for extra in (f"resampled_twice_{key}", f"resampling_{key}"):
+            if extra in srec:
+                record[extra] = np.asarray(srec[extra])
+    return record
+
+
+def cut_one(scenes: Path, chips: Path, out: Path, idx: int, commit: str) -> dict:
+    """Cut every method variant's residual of scene ``idx`` at its chip's cell and write the residual chips and the chip's record.
+
+    Args:
+        scenes: The residual dataset of scenes.
+        chips: The chip set whose records name each chip's cell.
+        out: The residual chip set's folder.
+        idx: Scene index.
+        commit: Commit the chips are cut from, stored in the record.
+
+    Returns:
+        ``{"idx", "stem", "files": path -> bytes, "valid_voxels": arm -> int}``;
+        or, when the scene has no residual record, ``{"idx", "stem",
+        "left_out"}`` with the chip set's stem and nothing written.
+    """
+    stem = residual_stem_or_none(scenes, idx)
+    if stem is None:
+        return {"idx": idx, "stem": chip_stem(chips, idx), "left_out": LEFT_OUT_REASON}
+    crec = chip_record(chips, stem)
+    if str(crec["source_stem"]) != stem:
+        raise ValueError(f"chip {stem}: its record names source scene {crec['source_stem']!s}")
+    srec = rd.load_record(scenes, stem)
+    residuals, info = crop_arms(load_scene_arms(scenes, stem, srec), crec)
+    record = residual_chip_record(stem, srec, crec, info, commit, scenes.name, chips.name)
+    files = rd.write_scene(out, stem, residuals, record)
+    return {"idx": idx, "stem": stem, "files": files,
+            "valid_voxels": {arm: int(d["valid"].sum()) for arm, d in info.items()}}
+
+
+def check_one(scenes: Path, chips: Path, out: Path, idx: int) -> dict:
+    """Compare every residual chip of scene ``idx`` and its valid mask with a direct slice of the scene's files.
+
+    The slice is taken here at the chip set's recorded origin from the
+    scene's residual file (memory-mapped) and its record's mask, without
+    ``residual_chip``, so a fault in the cutter's crop shows.
+
+    Returns:
+        ``{"idx", "stem", "arms": arm -> {"residual_equal", "valid_equal", "dtype", "shape"}}``;
+        or, when the scene has no residual record, ``{"idx", "stem",
+        "left_out", "residual_files_in_out"}``, the last the residual files
+        of the chip found under ``out`` (none when the cut left it out).
+    """
+    stem = residual_stem_or_none(scenes, idx)
+    if stem is None:
+        cstem = chip_stem(chips, idx)
+        return {"idx": idx, "stem": cstem, "left_out": LEFT_OUT_REASON,
+                "residual_files_in_out": residual_files_of(out, cstem)}
+    crec = chip_record(chips, stem)
+    r0, c0, cp = (int(crec[k]) for k in ("origin_row", "origin_col", "chip_px"))
+    srec = rd.load_record(scenes, stem)
+    shape = tuple(int(x) for x in srec["shape"])
+    orec = rd.load_record(out, stem)
+    res = {}
+    for arm in (str(x) for x in np.atleast_1d(srec["arms"])):
+        key = arm.lower()
+        scene = np.load(scenes / rd.arm_dir(arm) / f"{stem}.npy", mmap_mode="r", allow_pickle=False)
+        chip = np.load(out / rd.arm_dir(arm) / f"{stem}.npy", allow_pickle=False)
+        sv = rd.unpack_valid(srec[f"valid_{key}"], shape)[:, r0:r0 + cp, c0:c0 + cp]
+        cv = rd.unpack_valid(orec[f"valid_{key}"], (shape[0], cp, cp))
+        res[arm] = {"residual_equal": bool(chip.dtype == scene.dtype and chip.shape == (shape[0], cp, cp)
+                                           and np.array_equal(chip, scene[:, r0:r0 + cp, c0:c0 + cp])),
+                    "valid_equal": bool(np.array_equal(cv, sv)),
+                    "origin_equal": bool(int(orec["chip_origin_row"]) == r0 and int(orec["chip_origin_col"]) == c0),
+                    "dtype": str(chip.dtype), "shape": list(chip.shape)}
+    return {"idx": idx, "stem": stem, "arms": res}
+
+
+def _cut(job: tuple) -> dict:
+    """``cut_one`` in a worker (picklable entry point)."""
+    return cut_one(*job)
+
+
+def _check(job: tuple) -> dict:
+    """``check_one`` in a worker (picklable entry point)."""
+    return check_one(*job)
+
+
+def main(argv: list[str] | None = None) -> None:
+    """Cut, or with ``--check`` check, the residual chips of the chosen scenes.
+
+    Args:
+        argv: The arguments; None reads the command line.
+
+    Raises:
+        SystemExit: 1 when the check finds a chip unequal, a left-out chip
+            with residual files in ``--out``, or every chip left out; and on
+            a cut in which every chip is left out.
+    """
+    p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    p.add_argument("--scenes", required=True, type=Path, help="The residual dataset of scenes.")
+    p.add_argument("--chips", required=True, type=Path, help="The chip set whose records name the cells.")
+    p.add_argument("--out", required=True, type=Path, help="The residual chip set's folder.")
+    p.add_argument("--indices", required=True)
+    p.add_argument("--commit", default=None, help="Commit the chips are cut from; required to cut.")
+    p.add_argument("--workers", type=int, default=1,
+                   help="Worker processes; at most the CPUs in this process's affinity mask.")
+    p.add_argument("--log", type=Path, default=None, help="Per-chip JSON lines of the cut (resumes from it).")
+    p.add_argument("--check", action="store_true", help="Check the cut chips instead of cutting.")
+    p.add_argument("--report", type=Path, default=None, help="With --check: the JSON report.")
+    a = p.parse_args(argv)
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    n_cpu = len(os.sched_getaffinity(0))
+    if not 1 <= a.workers <= n_cpu:
+        raise SystemExit(f"--workers must be in [1, {n_cpu}] (the CPUs in this process's affinity mask)")
+    idxs = parse_indices(a.indices)
+    t0 = last = time.perf_counter()
+    if a.check:
+        if a.report is None:
+            raise SystemExit("--check needs --report")
+        rows = []
+        with Pool(a.workers) as pool:
+            for n, r in enumerate(pool.imap_unordered(_check, [(a.scenes, a.chips, a.out, i) for i in idxs]), 1):
+                rows.append(r)
+                now = time.perf_counter()
+                if now - last >= PROGRESS_SECONDS or n == len(idxs):
+                    last = now
+                    logger.info("checked %d/%d, wall %.0f s", n, len(idxs), now - t0)
+        rows.sort(key=lambda r: r["idx"])
+        left = [r for r in rows if "left_out" in r]
+        rows = [r for r in rows if "left_out" not in r]
+        for r in left:
+            logger.warning("chip %d (%s): %s; left out, %d residual files of it in --out", r["idx"], r["stem"],
+                           r["left_out"], len(r["residual_files_in_out"]))
+        arms = sorted({arm for r in rows for arm in r["arms"]})
+        per_arm = {arm: {"chips": sum(arm in r["arms"] for r in rows),
+                         "residual_equal": sum(r["arms"].get(arm, {}).get("residual_equal", False) for r in rows),
+                         "valid_equal": sum(r["arms"].get(arm, {}).get("valid_equal", False) for r in rows),
+                         "origin_equal": sum(r["arms"].get(arm, {}).get("origin_equal", False) for r in rows)}
+                   for arm in arms}
+        bad = [r["stem"] for r in rows if not all(v["residual_equal"] and v["valid_equal"] and v["origin_equal"]
+                                                  for v in r["arms"].values())]
+        # A left-out chip fails when the cut wrote any residual file of it anyway.
+        bad += [r["stem"] for r in left if r["residual_files_in_out"]]
+        every_left_out = bool(left) and not rows
+        rep = {"how": "every residual chip and its valid mask read back and compared with np.array_equal to the "
+                      "scene residual file and the scene record's mask sliced at the chip set's recorded origin; "
+                      "a chip whose scene has no residual record is left out and must have no residual file in "
+                      "--out",
+               "scenes": str(a.scenes), "chips": str(a.chips), "out": str(a.out), "indices": a.indices,
+               "chips_checked": len(rows), "per_arm": per_arm, "failing_stems": bad,
+               "chips_left_out": [{k: r[k] for k in ("idx", "stem", "left_out", "residual_files_in_out")}
+                                  for r in left],
+               "n_chips_left_out": len(left), "every_chip_left_out": every_left_out,
+               "all_equal": not bad and not every_left_out,
+               "wall_seconds": time.perf_counter() - t0}
+        a.report.parent.mkdir(parents=True, exist_ok=True)
+        a.report.write_text(json.dumps(rep, indent=1))
+        logger.info("all_equal %s; %d chips checked, %d left out for want of a residual record%s%s; %s",
+                    rep["all_equal"], len(rows), len(left), ": " if left else "",
+                    ", ".join(str(r["idx"]) for r in left), per_arm)
+        if every_left_out:
+            logger.error("none of the %d chips has a residual record under %s: a wrong folder, not refused scenes",
+                         len(left), a.scenes / rd.RECORD_DIR)
+        if bad or every_left_out:
+            raise SystemExit(1)
+        return
+    if not a.commit:
+        raise SystemExit("cutting needs --commit")
+    done: set[int] = set()
+    if a.log is not None and a.log.exists():
+        for line in a.log.read_text().splitlines():
+            try:
+                row = json.loads(line)
+                # A left-out chip is not done: if its scene's residual appears later, a resume cuts it.
+                if "left_out" not in row:
+                    done.add(int(row["idx"]))
+            except (json.JSONDecodeError, KeyError):
+                continue
+    todo = [i for i in idxs if i not in done]
+    logger.info("%d chips, %d already cut, %d to cut on %d workers", len(idxs), len(idxs) - len(todo), len(todo),
+                a.workers)
+    fh = open(a.log, "a") if a.log is not None else None
+    left: list[int] = []
+    try:
+        with Pool(a.workers, maxtasksperchild=50) as pool:
+            jobs = [(a.scenes, a.chips, a.out, i, a.commit) for i in todo]
+            for n, r in enumerate(pool.imap_unordered(_cut, jobs), 1):
+                if "left_out" in r:
+                    left.append(r["idx"])
+                    logger.warning("chip %d (%s): %s under %s; left out, nothing written", r["idx"], r["stem"],
+                                   r["left_out"], a.scenes / rd.RECORD_DIR)
+                if fh is not None:
+                    fh.write(json.dumps(r) + "\n")
+                    fh.flush()
+                now = time.perf_counter()
+                if now - last >= PROGRESS_SECONDS or n == len(todo):
+                    last = now
+                    logger.info("cut %d/%d, wall %.0f s, eta %.0f s", n, len(todo), now - t0,
+                                (now - t0) / n * (len(todo) - n))
+    finally:
+        if fh is not None:
+            fh.close()
+    left.sort()
+    logger.info("%d chips cut, %d left out for want of a residual record%s%s", len(todo) - len(left), len(left),
+                ": " if left else "", ", ".join(str(i) for i in left))
+    if todo and len(left) == len(idxs):
+        raise SystemExit(f"none of the {len(idxs)} chips has a residual record under {a.scenes / rd.RECORD_DIR}: "
+                         "a wrong folder, not refused scenes")
+
+
+if __name__ == "__main__":
+    sys.exit(main())

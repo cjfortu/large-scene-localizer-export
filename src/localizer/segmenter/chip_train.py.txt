@@ -1,0 +1,1363 @@
+"""Training of the Stage 3 model on the layered chips, one input configuration at a time (spec_0005 D6 to D8, D11).
+
+Terms. A chip is a 128x128x64 crop of a scene. A residual input is the
+front end's output, the front end being the non-learned preprocessing that
+suppresses background: the frames minus its prediction of the background,
+in read-noise sigma. A present chip holds a target and an absent chip holds
+none (target-present and target-absent samples). The validation chips are
+the ones the code names ``dev``. The trainer's unit is the interval, which
+the code, its file names and its logs call an epoch (``num_epochs``,
+``epoch_chips``, ``epNNN.pth``, the ``epoch`` of a training-log entry). Under
+``train_order: shuffle`` an interval is one pass over the training set, an
+epoch in the usual sense. Under ``train_order: permutation_stream`` it is an
+interval of 225 optimizer steps (``epoch_chips`` = 1800 chips at batch 8)
+whatever the training set's size, and in general not a pass over the
+training set; ``epNNN.pth`` is then the checkpoint after NNN intervals.
+
+A second entry point beside ``localizer.segmenter.train``, which stays as it
+is for the swarm sets (spec_0005 D14). What differs here, and why:
+
+- **Split by index.** Training on chips 600 to 2399, the scheduler and
+  checkpoint selection on the validation chips 0 to 599 (the owner's split of
+  2026-11-27); ``make_dataloaders`` splits at random and cannot say it.
+- **A loss over the voxels where the input configuration has an input.**
+  ``BCEWithLogitsLoss`` with one ``pos_weight`` read from the config, averaged
+  over the valid voxels only, so a residual input configuration is not taught
+  to call a voxel it never saw
+  empty (D6). With every voxel valid it is ``BCEWithLogitsLoss`` itself.
+- **Micro metrics.** Precision, recall and Dice summed over all valid voxels
+  of a split, each interval, on training and validation chips, and the
+  predicted voxels a chip on absent chips. The per-sample Dice of
+  ``localizer.common.metrics`` is logged beside them for continuity and
+  leads nothing: on an absent chip it reads 1 or 0 (D9).
+- **Weights saved so every number has a file** (D8): the last interval's,
+  with the optimizer, scheduler, history and random state, so a run resumes
+  and a resumed run logs what an unbroken one would; the weights every
+  ``checkpoint_every`` intervals; and those of the best validation
+  micro-Dice. The validation loss does not select the checkpoint: under a
+  heavy ``pos_weight`` it bottomed at epoch 19 while Dice climbed for 130
+  epochs more (of the earlier swarm-set segmenter, whose epochs are passes
+  over its training set).
+- **Deterministic settings behind a key** (D11), as brief_0011 section 2
+  lists them.
+- **A progress line** at least every ``progress_seconds`` (conventions 4.3).
+- **A diagnostic run** of a fixed number of steps for the repeatability
+  check and the smoke test (P6.1 step 8): each step's loss as its float32
+  bits and its wall time, a validation pass's wall time, and the peak
+  memory.
+- **Two schedules behind the ``schedule`` key** (spec_0005 Note 2 item 3).
+  ``plateau``, the default, is ``ReduceLROnPlateau`` on the validation loss
+  as D7 had it and as the two runs with that schedule ran; a config without
+  the key runs exactly as before. ``exponential_anneal``, an exponential
+  learning-rate decay, sets the rate of interval ``e`` (1 to
+  ``E = num_epochs``) to
+  ``lr * (lr_end / lr) ** ((e - 1) / (E - 1))`` and holds it for the whole
+  interval (Note 2 item 2): a function of the interval alone, the same for
+  every input configuration, so a resumed run continues at the rate the
+  formula gives its next interval. Under ``ReduceLROnPlateau`` the
+  validation loss drove the rate on a clock once it stopped improving, and
+  at different intervals for each input configuration (Note 2, section
+  13.1).
+- **A training set of its own, and a stream of its chips** (spec_0005 Note 3
+  items 1, 4 and 5; Note 4 item 3), both behind keys whose absence leaves a
+  run as it was. ``train_chip_root``, ``train_residual_root`` and
+  ``train_index_file`` read the training chips from spec_0006's sets, chips
+  ``[0, N)``, the index range the index file lists, fixed when the run starts and
+  checked again at every resume, while the validation chips stay where
+  ``chip_root`` and ``dev_indices`` put them. ``train_order:
+  permutation_stream`` with ``epoch_chips`` gives interval ``e`` the chips
+  at positions ``[(e - 1) * epoch_chips, e * epoch_chips)`` of a stream that
+  walks one seeded permutation of the training set after another: every
+  chip once before any twice, and an interval's chips a function of the
+  seed and the interval alone, so a resume is exact and an interval keeps
+  its 225 steps of 8 whatever the set's size. Without these keys an
+  interval is one shuffle of ``train_indices`` of ``chip_root``, drawn as
+  before.
+- **Oversampling of the chips an index column flags** (spec_0005 Note 6
+  item 4), behind ``oversample_column`` and ``oversample_factor``, on the
+  stream only. The stream then permutes a draw list that holds each chip the
+  named 0/1 column of the range's index file flags ``oversample_factor``
+  times and every other chip once, in ``j`` order, so each walk of the list
+  uses an oversampled chip ``k`` times and any other chip once. Without the
+  keys the draw list is the index itself and the stream is the one every
+  run on T4 (the training set of 11 625 chips) trained on, position for
+  position (``epoch_stream_positions`` is not changed).
+- **A per-chip Dice over the valid voxels** (``sample_dice_valid``, Note 6
+  item 4), logged beside ``sample_dice``, which stays as it was so the
+  histories stay comparable. ``sample_dice`` counts every voxel of a chip,
+  and a residual input configuration's loss never constrains its logit
+  where it has no input, so for ``a3`` it counts mostly what the model
+  predicts positive there (Note 5 item 11). On the raw input configuration,
+  valid everywhere, the two are equal.
+- **A start from saved weights** (``init_weights``, spec_0005 Note 8 item
+  3), for a warm restart that continues a finished run with the schedule
+  reset. The model's tensors are the file's before the first step and the
+  optimizer is new; the run record and the log hold the file's path and
+  sha256, and a missing file refuses. Without the key a run starts from
+  the seed's random weights as before.
+- **An input configuration of more than one channel, fused at the first
+  convolution** (spec_0005 Note 10, D15 to D17): for ``raw_a3`` and
+  ``raw_a3_a1`` the model is built with the configuration's channel count
+  (``chip_data.arm_channels``, 3 or 5) and the loss runs over every voxel,
+  as the raw input configuration's does. For a single-channel input
+  configuration the model is built as before, with ``nfeats`` alone.
+
+Tensors follow ``(B, C, T, H, W)``: batch x channel x frames x rows x
+columns, ``C`` the input configuration's channel count for the input (1 for
+a single-channel configuration) and 1 for logits, ground truth and the valid mask.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import math
+import os
+import random
+import struct
+import time
+from collections.abc import Callable
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torch.utils.data import Subset
+
+from localizer.common.metrics import get_dice_batch_sum
+from localizer.segmenter.chip_data import (ALL_ARMS, LayeredChipDataset, TrainingBlock, arm_channels, arm_residuals,
+                                           block_marks, make_chip_loader, training_block)
+from localizer.segmenter.model import VolumetricUNet
+
+logger = logging.getLogger(__name__)
+
+LAST_FILE = "last.pt"
+"""Resume state: weights, optimizer, scheduler, interval, history, random state."""
+
+BEST_FILE = "best_dev_micro_dice.pth"
+"""Weights of the interval with the highest validation micro-Dice."""
+
+BEST_RECORD = "best_dev_micro_dice.json"
+"""Which interval ``BEST_FILE`` holds and its validation micro-Dice."""
+
+HISTORY_FILE = "history.jsonl"
+"""One line per finished interval, appended as it finishes."""
+
+CUBLAS_WORKSPACE = ":4096:8"
+"""``CUBLAS_WORKSPACE_CONFIG`` value of brief_0011 section 2's deterministic settings."""
+
+PLATEAU = "plateau"
+"""``ReduceLROnPlateau`` on the validation loss (spec_0005 D7); the default schedule."""
+
+ANNEAL = "exponential_anneal"
+"""The fixed exponential learning-rate decay of spec_0005 Note 2 item 2, a function of the interval alone."""
+
+SCHEDULES = (PLATEAU, ANNEAL)
+"""Every value the ``schedule`` key may take."""
+
+SHUFFLE = "shuffle"
+"""Each interval one shuffle of the whole training set (an epoch); the default ``train_order``, as every run before
+Note 3."""
+
+STREAM = "permutation_stream"
+"""Interval ``e`` takes positions ``[(e - 1) * epoch_chips, e * epoch_chips)`` of the stream (Note 3 item 4)."""
+
+TRAIN_ORDERS = (SHUFFLE, STREAM)
+"""Every value the ``train_order`` key may take."""
+
+STREAM_ENTROPY = 6_002_004
+"""First word of every stream permutation's ``SeedSequence`` (spec_0005 Note 3 item 4).
+
+A fixed constant, so the stream's draws are their own and no other seeded
+draw of the trainer (model initialization, ``_epoch_generator``) shares a
+sequence with them; its value means nothing else.
+"""
+
+
+def stream_permutation(seed: int, n_chips: int, k: int) -> np.ndarray:
+    """The ``k``-th permutation of the stream (0-based): a permutation of ``0 .. n_chips - 1``.
+
+    Drawn by NumPy's PCG64 from ``SeedSequence([STREAM_ENTROPY, seed, k])``,
+    so it depends on the seed, the set's size and ``k`` alone.
+
+    Args:
+        seed: The run's seed, >= 0.
+        n_chips: Chips in the training set, >= 1.
+        k: Which permutation, >= 0.
+
+    Returns:
+        int64 ``(n_chips,)``.
+    """
+    if n_chips < 1 or k < 0 or seed < 0:
+        raise ValueError(f"need n_chips >= 1, k >= 0 and seed >= 0; got {n_chips}, {k}, {seed}")
+    rng = np.random.Generator(np.random.PCG64(np.random.SeedSequence([STREAM_ENTROPY, int(seed), int(k)])))
+    return rng.permutation(int(n_chips)).astype(np.int64)
+
+
+def epoch_stream_positions(seed: int, n_chips: int, epoch_chips: int, epoch: int) -> np.ndarray:
+    """The training-set positions of interval ``epoch``'s chips under the permutation stream, in the order trained.
+
+    The stream is permutation 0, then permutation 1, and so on
+    (``stream_permutation``); interval ``e`` (1-based) takes its stream
+    positions ``[(e - 1) * epoch_chips, e * epoch_chips)``. So every chip is
+    used once before any is used twice, an interval may end inside one
+    permutation and the next begin there, and the chips of an interval
+    depend on the seed and the interval alone (spec_0005 Note 3 item 4).
+
+    Args:
+        seed: The run's seed.
+        n_chips: Chips in the training set.
+        epoch_chips: Chips an interval, >= 1.
+        epoch: The interval, >= 1.
+
+    Returns:
+        int64 ``(epoch_chips,)``: positions in the training set, ``0 .. n_chips - 1``.
+    """
+    if epoch < 1 or epoch_chips < 1 or n_chips < 1:
+        raise ValueError(f"need epoch >= 1, epoch_chips >= 1 and n_chips >= 1; got {epoch}, {epoch_chips}, {n_chips}")
+    start, stop = (int(epoch) - 1) * int(epoch_chips), int(epoch) * int(epoch_chips)
+    k0, k1 = start // n_chips, (stop - 1) // n_chips
+    walk = np.concatenate([stream_permutation(seed, n_chips, k) for k in range(k0, k1 + 1)])
+    return walk[start - k0 * n_chips: stop - k0 * n_chips]
+
+
+def draw_list(marks: np.ndarray, factor: int) -> np.ndarray:
+    """The draw list of a stream that draws oversampled chips ``factor`` times as often (spec_0005 Note 6 item 4).
+
+    Chip ``j`` appears ``factor`` times if oversampled and once if not, in
+    ``j`` order: ``[0, 1, 1, 1, 1, 2, ...]`` when chip 1 alone is oversampled
+    and ``factor`` is 4. The stream permutes this list as it would permute
+    the index, so each walk of it holds an oversampled chip ``factor`` times
+    and any other chip once, and an oversampled chip is ``factor * m / (n + (factor - 1)
+    * m)`` of the draws with ``m`` of ``n`` chips oversampled (0.143 at
+    ``holds_followed`` on T10, the training set of 31 001 chips, and
+    ``factor`` 4, against 0.040 without).
+
+    Args:
+        marks: bool ``(n,)``, chip ``j`` oversampled; from ``chip_data.block_marks``.
+        factor: Draws of an oversampled chip a walk, an integer >= 2.
+
+    Returns:
+        int64 ``(n + (factor - 1) * m,)``: training-set positions.
+    """
+    m = np.asarray(marks)
+    if m.dtype != bool or m.ndim != 1 or m.size < 1:
+        raise ValueError(f"marks must be a 1-D bool array of at least one chip; got {m.dtype} {m.shape}")
+    if isinstance(factor, bool) or not isinstance(factor, (int, np.integer)) or factor < 2:
+        raise ValueError(f"factor must be an integer >= 2; got {factor!r}")
+    return np.repeat(np.arange(m.size, dtype=np.int64), np.where(m, int(factor), 1))
+
+
+def epoch_draw_positions(seed: int, draws: np.ndarray, epoch_chips: int, epoch: int) -> np.ndarray:
+    """The training-set positions of interval ``epoch``'s chips under a stream over a draw list, in the order trained.
+
+    ``epoch_stream_positions`` over the draw list's length, each position
+    then read through the list: the stream walks one seeded permutation of
+    the draw list after another (spec_0005 Note 6 item 4). A draw list that
+    is the index itself (``arange(n)``) gives ``epoch_stream_positions``'s
+    positions unchanged.
+
+    Args:
+        seed: The run's seed.
+        draws: int64 ``(n_draws,)``, from ``draw_list``.
+        epoch_chips: Chips an interval, >= 1.
+        epoch: The interval of the stream, >= 1.
+
+    Returns:
+        int64 ``(epoch_chips,)``: positions in the training set.
+    """
+    d = np.asarray(draws, dtype=np.int64)
+    return d[epoch_stream_positions(seed, int(d.size), epoch_chips, epoch)]
+
+
+def epoch_checkpoint_name(epoch: int) -> str:
+    """File name of the numbered weights saved after interval ``epoch``, e.g. ``ep005.pth``."""
+    return f"ep{int(epoch):03d}.pth"
+
+
+def anneal_rate(epoch: int, lr_start: float, lr_end: float, num_epochs: int) -> float:
+    """The learning rate of interval ``epoch`` under the exponential learning-rate decay (spec_0005 Note 2 item 2).
+
+    ``lr_start * (lr_end / lr_start) ** ((epoch - 1) / (num_epochs - 1))``:
+    ``lr_start`` in interval 1, ``lr_end`` in interval ``num_epochs``, and the
+    same factor ``(lr_end / lr_start) ** (1 / (num_epochs - 1))`` from each
+    interval to the next (0.9696 at 1e-3, 1e-5 and 150 intervals, a halving
+    every 22.4 intervals). The rate is held for the whole interval. It
+    depends on the interval alone, so every input configuration gets one
+    schedule and a resumed run needs no scheduler state to continue on it.
+
+    Args:
+        epoch: The interval, counted from 1 to ``num_epochs``.
+        lr_start: Rate of interval 1, > 0.
+        lr_end: Rate of interval ``num_epochs``, > 0.
+        num_epochs: ``E``, the run's length in intervals, >= 2.
+
+    Returns:
+        The rate, as a Python float; the training-log entry records this value.
+    """
+    if num_epochs < 2:
+        raise ValueError(f"the exponential learning-rate decay needs num_epochs >= 2 to reach lr_end; got {num_epochs}")
+    if not 1 <= int(epoch) <= num_epochs:
+        raise ValueError(f"epoch must lie in 1..{num_epochs}; got {epoch}")
+    # Written as the spec writes it, so the same expression evaluated elsewhere
+    # (tests, the launch checker) gives the same float.
+    return lr_start * (lr_end / lr_start) ** ((int(epoch) - 1) / (num_epochs - 1))
+
+
+@dataclass
+class ChipTrainConfig:
+    """Everything one input configuration's run is set by; loaded from ``configs/segmenter/chips_<arm>.yaml``.
+
+    Attributes:
+        arm: The input configuration: ``raw``, ``a1`` or ``a3`` (spec_0005 D1), or ``raw_a3`` or
+            ``raw_a3_a1`` (Note 10, D15).
+        chip_root: ``layered_v2_128x128x64`` folder (resolved path).
+        residual_root: ``layered_v2_residual_128x128x64`` folder (resolved
+            path); unused by ``raw``, read by every other input configuration.
+        output_root: The run folder; checkpoints under ``models/``.
+        pos_weight: ``BCEWithLogitsLoss`` weight of a ground-truth voxel, from the
+            training chips' class balance (D6). Required.
+        read_noise_counts: Read noise, counts; the input's unit (D3).
+        train_indices: ``(lo, hi)`` inclusive, the training chips.
+        dev_indices: ``(lo, hi)`` inclusive, the validation chips.
+        seed: Model initialization and every shuffle.
+        nfeats: ``VolumetricUNet`` width (32 as shipped).
+        lr: AdamW learning rate: the start under either schedule, so the
+            exponential decay's start rate is this key.
+        weight_decay: AdamW weight decay.
+        scheduler_factor: ``ReduceLROnPlateau`` factor on the validation
+            loss; read under ``plateau`` only.
+        scheduler_patience: Its patience, intervals; read under ``plateau`` only.
+        schedule: ``plateau`` (default: ``ReduceLROnPlateau``, D7 as the runs
+            with that schedule ran) or ``exponential_anneal`` (exponential
+            learning-rate decay, Note 2 item 2).
+        lr_end: The decay's rate in interval ``num_epochs``. Required under
+            ``exponential_anneal``, > 0 and below ``lr``; must be absent
+            (None) under ``plateau``, which has no end rate, so a config
+            cannot carry an end rate that nothing reads.
+        batch_size: Chips a step.
+        num_epochs: Intervals to run.
+        num_workers: Loader workers.
+        checkpoint_every: Numbered weights every this many intervals.
+        deterministic: Turn on brief_0011 section 2's deterministic settings.
+        progress_seconds: A progress line at least this often within an interval, s.
+        prob_threshold: Probability at or above which a voxel is predicted
+            (``localizer.common.metrics``'s 0.5).
+        train_order: ``shuffle`` (default: each interval one shuffle of the
+            training set, an epoch, as before Note 3) or
+            ``permutation_stream`` (Note 3 item 4).
+        epoch_chips: Chips an interval under ``permutation_stream`` (1800, so
+            225 optimizer steps of 8, in general not a pass over the
+            training set); must be absent (None) under ``shuffle``, where
+            an interval is the whole set.
+        train_chip_root: Training chip set of its own (resolved path,
+            ``layered_v2_train_128x128x64``); None (default) trains on
+            ``train_indices`` of ``chip_root`` as before.
+        train_residual_root: Its residual set (resolved path); needed by the
+            residual input configurations when ``train_chip_root`` is set.
+        train_index_file: Name of the training range's index file at
+            ``train_chip_root`` (``chip_index_A.csv``); set exactly when
+            ``train_chip_root`` is. ``train_indices`` must then be the range
+            it lists, ``config_from_dict`` fills it from the file, and
+            ``build`` reads the file again at every start.
+        oversample_column: A 0/1 column of the range's index file
+            (``holds_followed``) that flags the chips the stream draws
+            ``oversample_factor`` times as often (Note 6 item 4); None
+            (default) draws every chip alike, the stream as before. Needs the
+            stream and ``train_index_file``.
+        oversample_factor: Draws of an oversampled chip a walk of the draw list,
+            an integer >= 2; set exactly when ``oversample_column`` is.
+        init_weights: A weights file (a ``state_dict`` of the model, as
+            ``epNNN.pth``; resolved path) the model starts from (Note 8 item
+            3); None (default) starts from the seed's random weights.
+    """
+
+    arm: str
+    chip_root: str
+    residual_root: str | None
+    output_root: str
+    pos_weight: float
+    read_noise_counts: float
+    train_indices: tuple[int, int]
+    dev_indices: tuple[int, int]
+    seed: int = 0
+    nfeats: int = 32
+    lr: float = 1e-3
+    weight_decay: float = 1e-2
+    scheduler_factor: float = 0.5
+    scheduler_patience: int = 10
+    batch_size: int = 8
+    num_epochs: int = 150
+    num_workers: int = 4
+    checkpoint_every: int = 5
+    deterministic: bool = False
+    progress_seconds: float = 60.0
+    prob_threshold: float = 0.5
+    schedule: str = PLATEAU
+    lr_end: float | None = None
+    train_order: str = SHUFFLE
+    epoch_chips: int | None = None
+    train_chip_root: str | None = None
+    train_residual_root: str | None = None
+    train_index_file: str | None = None
+    oversample_column: str | None = None
+    oversample_factor: int | None = None
+    init_weights: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.arm not in ALL_ARMS:
+            raise ValueError(f"arm must be one of {ALL_ARMS}; got {self.arm!r}")
+        if self.pos_weight is None or not (math.isfinite(float(self.pos_weight)) and float(self.pos_weight) > 0):
+            raise ValueError(f"pos_weight must be a finite number > 0 from the config; got {self.pos_weight!r}")
+        for name in ("train_indices", "dev_indices"):
+            v = getattr(self, name)
+            if len(v) != 2 or int(v[0]) > int(v[1]):
+                raise ValueError(f"{name} must be [lo, hi] with lo <= hi; got {v!r}")
+            setattr(self, name, (int(v[0]), int(v[1])))
+        if self.checkpoint_every < 1 or self.num_epochs < 1:
+            raise ValueError(f"checkpoint_every and num_epochs must be >= 1; got "
+                             f"{self.checkpoint_every}, {self.num_epochs}")
+        if not 0.0 < self.prob_threshold < 1.0:
+            raise ValueError(f"prob_threshold must lie in (0, 1); got {self.prob_threshold}")
+        if self.schedule not in SCHEDULES:
+            raise ValueError(f"schedule must be one of {SCHEDULES}; got {self.schedule!r}")
+        if self.schedule == PLATEAU and self.lr_end is not None:
+            raise ValueError(f"lr_end applies only to schedule {ANNEAL!r}; schedule is {PLATEAU!r} "
+                             f"and lr_end is {self.lr_end!r}")
+        if self.schedule == ANNEAL:
+            if self.lr_end is None:
+                raise ValueError(f"schedule {ANNEAL!r} needs its end rate lr_end (spec_0005 Note 2 item 2); "
+                                 f"the config has none")
+            for name in ("lr", "lr_end"):
+                v = getattr(self, name)
+                # A YAML number written without a dot ("1e-5") loads as a string; refuse it here.
+                if isinstance(v, bool) or not isinstance(v, (int, float)) or not (math.isfinite(v) and v > 0):
+                    raise ValueError(f"schedule {ANNEAL!r} needs {name} a finite number > 0; got {v!r}")
+            if not self.lr_end < self.lr:
+                raise ValueError(f"the exponential learning-rate decay falls from lr to lr_end; got lr={self.lr!r}, "
+                                 f"lr_end={self.lr_end!r}")
+            if self.num_epochs < 2:
+                raise ValueError(f"schedule {ANNEAL!r} needs num_epochs >= 2 to reach lr_end; "
+                                 f"got {self.num_epochs}")
+        if self.train_order not in TRAIN_ORDERS:
+            raise ValueError(f"train_order must be one of {TRAIN_ORDERS}; got {self.train_order!r}")
+        if self.train_order == STREAM:
+            v = self.epoch_chips
+            if isinstance(v, bool) or not isinstance(v, int) or v < 1:
+                raise ValueError(f"train_order {STREAM!r} needs epoch_chips, an integer >= 1; got {v!r}")
+        elif self.epoch_chips is not None:
+            raise ValueError(f"epoch_chips applies only to train_order {STREAM!r}; train_order is "
+                             f"{self.train_order!r} and epoch_chips is {self.epoch_chips!r}")
+        if (self.train_chip_root is None) != (self.train_index_file is None):
+            raise ValueError(f"train_chip_root and train_index_file go together; got train_chip_root="
+                             f"{self.train_chip_root!r}, train_index_file={self.train_index_file!r}")
+        if self.train_chip_root is None and self.train_residual_root is not None:
+            raise ValueError(f"train_residual_root applies only with train_chip_root; got "
+                             f"{self.train_residual_root!r}")
+        if self.train_chip_root is not None and arm_residuals(self.arm) and self.train_residual_root is None:
+            raise ValueError(f"input configuration {self.arm!r} reads residual chips; train_chip_root is set and "
+                             f"train_residual_root is None")
+        if (self.oversample_column is None) != (self.oversample_factor is None):
+            raise ValueError(f"oversample_column and oversample_factor go together; got oversample_column="
+                             f"{self.oversample_column!r}, oversample_factor={self.oversample_factor!r}")
+        if self.oversample_column is not None:
+            if not isinstance(self.oversample_column, str) or not self.oversample_column:
+                raise ValueError(f"oversample_column must name a column of the index file; got "
+                                 f"{self.oversample_column!r}")
+            k = self.oversample_factor
+            if isinstance(k, bool) or not isinstance(k, int) or k < 2:
+                raise ValueError(f"oversample_factor must be an integer >= 2; got {k!r}")
+            if self.train_order != STREAM or self.train_index_file is None:
+                raise ValueError(f"oversample_column applies to train_order {STREAM!r} with a train_index_file; "
+                                 f"got train_order={self.train_order!r}, train_index_file={self.train_index_file!r}")
+        if self.init_weights is not None and (not isinstance(self.init_weights, str) or not self.init_weights):
+            raise ValueError(f"init_weights must be the path of a weights file; got {self.init_weights!r}")
+
+    def epoch_rate(self, epoch: int) -> float | None:
+        """The rate the exponential decay sets for interval ``epoch`` (1-based).
+
+        None under ``plateau``, where no rate is set.
+        """
+        if self.schedule != ANNEAL:
+            return None
+        return anneal_rate(epoch, self.lr, self.lr_end, self.num_epochs)
+
+    def epoch_size(self, n_train_chips: int) -> int:
+        """Chips an interval trains on: ``epoch_chips`` under the stream, the whole training set otherwise."""
+        return int(self.epoch_chips) if self.train_order == STREAM else int(n_train_chips)
+
+    def block(self) -> TrainingBlock | None:
+        """The training index range its index file lists, read and checked now; None without ``train_index_file``."""
+        if self.train_index_file is None:
+            return None
+        return training_block(self.train_chip_root, self.train_residual_root, self.arm, self.train_index_file)
+
+    def draws(self, block: TrainingBlock | None) -> np.ndarray | None:
+        """The stream's draw list for ``block`` (``draw_list``), or None without ``oversample_column``."""
+        if self.oversample_column is None:
+            return None
+        if block is None:
+            raise ValueError("oversample_column needs the training index range of train_index_file")
+        return draw_list(block_marks(block, self.oversample_column), self.oversample_factor)
+
+
+def init_weights_record(path: str | Path) -> dict:
+    """The path, size and sha256 of a weights file a run starts from (spec_0005 Note 8 item 3).
+
+    Args:
+        path: The file.
+
+    Returns:
+        ``{"path", "bytes", "sha256"}``.
+
+    Raises:
+        ValueError: when the file does not exist, naming it; a run never falls
+            back to random weights when it was told to start from a file.
+    """
+    f = Path(path)
+    if not f.is_file():
+        raise ValueError(f"init_weights {f} does not exist; a run told to start from it does not start")
+    h = hashlib.sha256()
+    with open(f, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 24), b""):
+            h.update(chunk)
+    return {"path": str(f), "bytes": f.stat().st_size, "sha256": h.hexdigest()}
+
+
+def load_init_weights(model: nn.Module, path: str | Path) -> dict:
+    """Put a weights file's tensors into ``model``, every key and shape matched, and return the file's record.
+
+    The file is read on the CPU and copied into the model's own parameters
+    and buffers wherever they live, so an optimizer built afterwards holds
+    the same tensors and starts with no state (Note 8 item 3: the optimizer
+    is new).
+
+    Args:
+        model: The network, already on its device.
+        path: A ``state_dict`` saved by ``torch.save`` (``epNNN.pth``).
+
+    Returns:
+        ``init_weights_record(path)``.
+    """
+    rec = init_weights_record(path)
+    state = torch.load(rec["path"], map_location="cpu", weights_only=True)
+    model.load_state_dict(state, strict=True)
+    return rec
+
+
+def draw_record(cfg: ChipTrainConfig, draws: np.ndarray | None) -> dict:
+    """What a run record, a diagnostic run or a training-log entry holds of the draw list; empty without one.
+
+    ``draw_list_chips`` is the list's length (the draws a walk),
+    ``draw_marked_chips`` the chips the column flags, ``draw_marked_share``
+    their share of the draws, and ``draw_list_sha256`` the sha256 of the list
+    as little-endian int64, so a resume can show it draws from the same list.
+    """
+    if draws is None:
+        return {}
+    d = np.asarray(draws, dtype=np.int64)
+    n_chips = int(d.max()) + 1
+    marked = int((np.bincount(d, minlength=n_chips) > 1).sum())
+    return {"draw_column": cfg.oversample_column, "draw_factor": cfg.oversample_factor,
+            "draw_list_chips": int(d.size), "draw_marked_chips": marked,
+            "draw_marked_share": marked * cfg.oversample_factor / d.size,
+            "draw_list_sha256": hashlib.sha256(d.astype("<i8").tobytes()).hexdigest()}
+
+
+CONFIG_KEYS = frozenset(ChipTrainConfig.__dataclass_fields__)
+
+
+def config_from_dict(d: dict) -> ChipTrainConfig:
+    """A ``ChipTrainConfig`` from a resolved config dict, naming any missing or unknown key.
+
+    With ``train_index_file`` set the training range is the one its index file
+    lists (``chip_data.training_block``): filled in when the dict has no
+    ``train_indices``, refused when it has another.
+
+    Args:
+        d: Keys of ``ChipTrainConfig``; paths already resolved.
+
+    Returns:
+        The config.
+    """
+    if "pos_weight" not in d:
+        raise ValueError("the config has no pos_weight; run scripts/segmenter/pos_weight.py (spec_0005 D6)")
+    unknown = sorted(set(d) - CONFIG_KEYS)
+    if unknown:
+        raise ValueError(f"unknown config keys: {unknown}")
+    if d.get("train_index_file") is not None and d.get("train_chip_root") is not None:
+        blk = training_block(d["train_chip_root"], d.get("train_residual_root"), d.get("arm"), d["train_index_file"])
+        if "train_indices" not in d:
+            d = {**d, "train_indices": blk.index_range}
+        elif tuple(int(x) for x in d["train_indices"]) != blk.index_range:
+            raise ValueError(f"train_indices {list(d['train_indices'])} differ from the range "
+                             f"{list(blk.index_range)} that {blk.index_path} lists")
+    return ChipTrainConfig(**d)
+
+
+def apply_determinism(on: bool) -> dict:
+    """Set or leave torch's deterministic settings (brief_0011 section 2) and report them.
+
+    On: ``cudnn.deterministic = True``, ``cudnn.benchmark = False``,
+    ``use_deterministic_algorithms(True, warn_only=True)`` and
+    ``CUBLAS_WORKSPACE_CONFIG=:4096:8``, which must be in the environment
+    before cuBLAS starts, so this runs before the model reaches the GPU. Off:
+    nothing is changed; the trainer's defaults stand.
+
+    Args:
+        on: Whether to turn them on.
+
+    Returns:
+        The settings as they stand after the call.
+    """
+    if on:
+        os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", CUBLAS_WORKSPACE)
+        torch.backends.cudnn.deterministic = True
+        torch.backends.cudnn.benchmark = False
+        torch.use_deterministic_algorithms(True, warn_only=True)
+    return {"deterministic": bool(on), "cudnn_deterministic": torch.backends.cudnn.deterministic,
+            "cudnn_benchmark": torch.backends.cudnn.benchmark,
+            "deterministic_algorithms": torch.are_deterministic_algorithms_enabled(),
+            "CUBLAS_WORKSPACE_CONFIG": os.environ.get("CUBLAS_WORKSPACE_CONFIG")}
+
+
+def masked_bce_with_logits(logits: torch.Tensor, truth: torch.Tensor, valid: torch.Tensor,
+                           pos_weight: torch.Tensor) -> torch.Tensor:
+    """Mean ``BCEWithLogits`` with ``pos_weight`` over the voxels where the input configuration has an input.
+
+    A voxel outside ``valid`` takes no part: its term is replaced by 0 before
+    the sum (so neither a non-finite logit nor its ground truth there reaches the
+    loss or a gradient), and the mean divides by the valid count. With every
+    voxel valid this equals ``nn.BCEWithLogitsLoss(pos_weight=pos_weight)``.
+
+    Args:
+        logits: ``(B, 1, T, H, W)``.
+        truth: ``(B, 1, T, H, W)`` in {0, 1}.
+        valid: bool ``(B, 1, T, H, W)``.
+        pos_weight: ``(1,)``, the weight of a ground-truth voxel.
+
+    Returns:
+        Scalar tensor; 0 (with a graph) when no voxel is valid.
+    """
+    if logits.shape != truth.shape or logits.shape != valid.shape:
+        raise ValueError(f"logits, truth and valid must share a shape; got {tuple(logits.shape)}, "
+                         f"{tuple(truth.shape)}, {tuple(valid.shape)}")
+    v = valid.bool()
+    safe_logits = torch.where(v, logits, torch.zeros_like(logits))
+    safe_truth = torch.where(v, truth, torch.zeros_like(truth))
+    per_voxel = F.binary_cross_entropy_with_logits(safe_logits, safe_truth, pos_weight=pos_weight,
+                                                   reduction="none")
+    per_voxel = torch.where(v, per_voxel, torch.zeros_like(per_voxel))
+    return per_voxel.sum() / v.sum().clamp(min=1)
+
+
+def sample_dice_valid_batch_sum(logits: torch.Tensor, truth: torch.Tensor, valid: torch.Tensor) -> torch.Tensor:
+    """Sum over a batch of each chip's Dice over the voxels with an input (spec_0005 Note 6 item 4).
+
+    ``localizer.common.metrics.get_dice_batch_sum`` with the prediction and
+    the ground truth both set to 0 outside ``valid``: the same threshold
+    (``sigmoid(logit) > 0.5``), the same smoothing term (1e-6), the same sums
+    in the same order. A voxel outside ``valid`` then counts for nothing, so
+    on a chip valid everywhere (the raw input configuration) the value equals
+    ``get_dice_batch_sum``'s bit for bit, and on a residual input
+    configuration what the model predicts positive where it has no input does
+    not lower it. A chip with no ground truth and
+    nothing predicted inside ``valid`` reads 1, as in ``get_dice_batch_sum``.
+
+    Args:
+        logits: ``(B, 1, T, H, W)``.
+        truth: ``(B, 1, T, H, W)`` in {0, 1}.
+        valid: bool ``(B, 1, T, H, W)``.
+
+    Returns:
+        Scalar tensor: the sum of the ``B`` per-chip values.
+    """
+    if logits.shape != truth.shape or logits.shape != valid.shape:
+        raise ValueError(f"logits, truth and valid must share a shape; got {tuple(logits.shape)}, "
+                         f"{tuple(truth.shape)}, {tuple(valid.shape)}")
+    smooth = 1.0e-6
+    v = valid.float()
+    preds = (torch.sigmoid(logits) > 0.5).float() * v
+    truths = (truth > 0.5).float() * v
+    preds = preds.contiguous().view(preds.size(0), -1)
+    truths = truths.contiguous().view(truths.size(0), -1)
+    intersection = (preds * truths).sum(dim=1)
+    return ((2. * intersection + smooth) / (preds.sum(dim=1) + truths.sum(dim=1) + smooth)).sum()
+
+
+@dataclass
+class MicroCounts:
+    """Voxel counts of one pass over a split, summed over the voxels where the input configuration has an input.
+
+    Attributes:
+        tp, fp, fn: Voxels predicted and ground-truth positive, predicted and ground-truth
+            negative, and ground-truth positive and not predicted.
+        absent_chips: Absent chips seen.
+        absent_predicted: Voxels predicted on absent chips.
+        chips: Chips seen.
+        sample_dice_sum: Sum of ``localizer.common.metrics``'s per-sample Dice
+            over every voxel of a chip, valid or not; kept as it was so the
+            histories stay comparable, and not quoted for a residual input configuration
+            (spec_0005 Note 5 item 11).
+        loss_sum: Sum over batches of the batch loss times its chip count.
+        sample_dice_valid_sum: Sum of the per-chip Dice over the valid voxels
+            only (``sample_dice_valid_batch_sum``; Note 6 item 4).
+    """
+
+    tp: int = 0
+    fp: int = 0
+    fn: int = 0
+    absent_chips: int = 0
+    absent_predicted: int = 0
+    chips: int = 0
+    sample_dice_sum: float = 0.0
+    loss_sum: float = 0.0
+    sample_dice_valid_sum: float = 0.0
+
+    def add(self, logits: torch.Tensor, truth: torch.Tensor, valid: torch.Tensor, label: torch.Tensor,
+            loss: float, prob_threshold: float) -> None:
+        """Count one batch.
+
+        Args:
+            logits: ``(B, 1, T, H, W)``.
+            truth: ``(B, 1, T, H, W)`` in {0, 1}.
+            valid: bool ``(B, 1, T, H, W)``.
+            label: ``(B,)`` chip labels, 1 present, 0 absent.
+            loss: The batch's mean loss.
+            prob_threshold: Predicted where ``sigmoid(logit) >= prob_threshold``.
+        """
+        with torch.no_grad():
+            logit_thr = math.log(prob_threshold / (1.0 - prob_threshold))
+            pred = (logits >= logit_thr) & valid.bool()
+            t = (truth > 0.5) & valid.bool()
+            self.tp += int((pred & t).sum())
+            self.fp += int((pred & ~t).sum())
+            self.fn += int((~pred & t).sum())
+            absent = (label.to(pred.device) == 0)
+            if absent.any():
+                self.absent_chips += int(absent.sum())
+                self.absent_predicted += int(pred[absent].sum())
+            b = logits.shape[0]
+            self.chips += b
+            self.sample_dice_sum += float(get_dice_batch_sum(logits, truth))
+            self.loss_sum += float(loss) * b
+            self.sample_dice_valid_sum += float(sample_dice_valid_batch_sum(logits, truth, valid))
+
+    def summary(self) -> dict:
+        """Loss, micro precision, recall and Dice, absent chips' predicted voxels a chip, both per-sample Dice.
+
+        A ratio whose denominator is 0 is None: precision with nothing
+        predicted, recall and Dice with no ground truth.
+        """
+        p = self.tp / (self.tp + self.fp) if (self.tp + self.fp) else None
+        r = self.tp / (self.tp + self.fn) if (self.tp + self.fn) else None
+        d = 2 * self.tp / (2 * self.tp + self.fp + self.fn) if (self.tp + self.fn) else None
+        return {"loss": self.loss_sum / self.chips if self.chips else None,
+                "micro_precision": p, "micro_recall": r, "micro_dice": d,
+                "tp": self.tp, "fp": self.fp, "fn": self.fn,
+                "absent_predicted_voxels_per_chip": (self.absent_predicted / self.absent_chips
+                                                     if self.absent_chips else None),
+                "sample_dice": self.sample_dice_sum / self.chips if self.chips else None,
+                "sample_dice_valid": self.sample_dice_valid_sum / self.chips if self.chips else None,
+                "chips": self.chips}
+
+
+def _fmt(x: float | None, nd: int = 6) -> str:
+    """A metric for a log line; ``None`` as ``none``."""
+    return "none" if x is None else f"{x:.{nd}g}"
+
+
+def summary_line(epoch: int, split: str, s: dict, lr: float | None = None) -> str:
+    """The log line of one split of one interval: metrics only, so resumed and unbroken runs compare equal."""
+    line = (f"[epoch {epoch}] {split}: loss={_fmt(s['loss'], 8)} micro_p={_fmt(s['micro_precision'])} "
+            f"micro_r={_fmt(s['micro_recall'])} micro_dice={_fmt(s['micro_dice'])} "
+            f"sample_dice={_fmt(s['sample_dice'])} absent_pred_vox_per_chip="
+            f"{_fmt(s['absent_predicted_voxels_per_chip'])}")
+    if "sample_dice_valid" in s:
+        line += f" sample_dice_valid={_fmt(s['sample_dice_valid'])}"
+    if lr is not None:
+        line += f" lr={lr:.6g}"
+    return line
+
+
+def _epoch_generator(seed: int, epoch: int) -> torch.Generator:
+    """The generator of one interval's shuffle and worker seeds: a function of the seed and the interval alone."""
+    g = torch.Generator()
+    g.manual_seed(int(seed) * 1_000_003 + int(epoch))
+    return g
+
+
+def _batch_to(sample: dict, device: torch.device) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Input, ground truth, valid mask and label of a batch, on ``device``."""
+    return (sample["input"].to(device, non_blocking=True), sample["truth"].to(device, non_blocking=True),
+            sample["valid"].to(device, non_blocking=True), sample["label"])
+
+
+def _sync(device: torch.device) -> None:
+    """Wait for the GPU, so a wall time covers the work it times."""
+    if device.type == "cuda":
+        torch.cuda.synchronize(device)
+
+
+def evaluate(model: nn.Module, loader, device: torch.device, pos_weight: torch.Tensor,
+             prob_threshold: float) -> dict:
+    """One pass over a split with no gradient: loss and micro metrics.
+
+    Args:
+        model: The network, put in eval mode here.
+        loader: Batches of ``LayeredChipDataset`` items.
+        device: Where the model is.
+        pos_weight: ``(1,)`` on ``device``.
+        prob_threshold: Predicted where the probability is at or above it.
+
+    Returns:
+        ``MicroCounts.summary()``.
+    """
+    model.eval()
+    acc = MicroCounts()
+    with torch.no_grad():
+        for sample in loader:
+            x, y, v, lab = _batch_to(sample, device)
+            out = model(x)
+            loss = masked_bce_with_logits(out, y, v, pos_weight)
+            acc.add(out, y, v, lab, float(loss), prob_threshold)
+    return acc.summary()
+
+
+def _rng_state() -> dict:
+    """Every random state a resumed run needs: torch CPU and CUDA, Python, NumPy."""
+    st = {"torch": torch.get_rng_state(), "python": random.getstate(), "numpy": np.random.get_state()}
+    if torch.cuda.is_available():
+        st["cuda"] = torch.cuda.get_rng_state_all()
+    return st
+
+
+def _set_rng_state(st: dict) -> None:
+    """Restore ``_rng_state``'s states."""
+    torch.set_rng_state(st["torch"])
+    random.setstate(st["python"])
+    np.random.set_state(st["numpy"])
+    if "cuda" in st and torch.cuda.is_available():
+        torch.cuda.set_rng_state_all(st["cuda"])
+
+
+def _atomic_save(obj, path: Path) -> None:
+    """``torch.save`` to a temporary name and rename, so a crash never leaves a half-written file."""
+    tmp = path.with_name(path.name + ".tmp")
+    torch.save(obj, tmp)
+    os.replace(tmp, path)
+
+
+def _set_seeds(seed: int) -> None:
+    """Seed torch (CPU and CUDA), Python and NumPy's legacy state for the model's initialization."""
+    torch.manual_seed(seed)
+    random.seed(seed)
+    np.random.seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+
+
+@dataclass
+class RunParts:
+    """The pieces of a run, built once: model, loss weight, optimizer, scheduler, datasets, device.
+
+    ``scheduler`` is None under the exponential decay, whose rate
+    ``set_epoch_rate`` writes from the interval alone. ``draws`` is the stream's draw list under
+    ``oversample_column`` (``draw_list``), None otherwise. ``init`` is the
+    record of ``init_weights`` (``init_weights_record``), None without it.
+    """
+
+    model: nn.Module
+    pos_weight: torch.Tensor
+    optimizer: torch.optim.Optimizer
+    scheduler: torch.optim.lr_scheduler.ReduceLROnPlateau | None
+    train_set: LayeredChipDataset
+    dev_set: LayeredChipDataset
+    device: torch.device
+    determinism: dict = field(default_factory=dict)
+    train_block: TrainingBlock | None = None
+    draws: np.ndarray | None = None
+    init: dict | None = None
+
+
+def build(cfg: ChipTrainConfig, model_factory: Callable[[int], nn.Module] | None = None,
+          device: torch.device | None = None) -> RunParts:
+    """Seed, set determinism, and build the model, loss weight, optimizer, scheduler and datasets.
+
+    Args:
+        cfg: The run's config.
+        model_factory: ``nfeats -> model``; default ``VolumetricUNet``. Tests
+            pass a small stand-in. For an input configuration of more than one channel it is called as
+            ``model_factory(nfeats, in_channels=C)``.
+        device: Default CUDA when available, else CPU.
+
+    Returns:
+        The run's parts.
+    """
+    determinism = apply_determinism(cfg.deterministic)
+    _set_seeds(cfg.seed)
+    dev = device or torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    factory = model_factory or VolumetricUNet
+    channels = arm_channels(cfg.arm)
+    # A single-channel input configuration builds the model exactly as before; one of
+    # more channels widens its first convolution to its channel count (spec_0005 D17).
+    model = (factory(cfg.nfeats) if channels == 1 else factory(cfg.nfeats, in_channels=channels)).to(dev)
+    # A warm restart starts from saved weights; the optimizer below is built after, so it starts fresh.
+    init = load_init_weights(model, cfg.init_weights) if cfg.init_weights is not None else None
+    pos_weight = torch.tensor([float(cfg.pos_weight)], device=dev)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay)
+    scheduler = None
+    if cfg.schedule == PLATEAU:
+        scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(optimizer, mode="min", factor=cfg.scheduler_factor,
+                                                               patience=cfg.scheduler_patience)
+    blk = cfg.block()
+    if blk is None:
+        train_set = LayeredChipDataset(cfg.chip_root, cfg.residual_root, cfg.arm, cfg.train_indices,
+                                       cfg.read_noise_counts)
+    else:
+        # The range is the one the index file lists now; a config
+        # whose train_indices say otherwise was made against another list.
+        if blk.index_range != tuple(cfg.train_indices):
+            raise ValueError(f"train_indices {list(cfg.train_indices)} differ from the range "
+                             f"{list(blk.index_range)} that {blk.index_path} lists")
+        train_set = LayeredChipDataset(cfg.train_chip_root, cfg.train_residual_root, cfg.arm, blk.index_range,
+                                       cfg.read_noise_counts)
+    dev_set = LayeredChipDataset(cfg.chip_root, cfg.residual_root, cfg.arm, cfg.dev_indices,
+                                 cfg.read_noise_counts)
+    return RunParts(model, pos_weight, optimizer, scheduler, train_set, dev_set, dev, determinism, blk,
+                    cfg.draws(blk), init)
+
+
+def set_epoch_rate(parts: RunParts, cfg: ChipTrainConfig, epoch: int) -> float:
+    """Put the schedule's rate for interval ``epoch`` into the optimizer and return the rate the interval will run at.
+
+    Under the exponential decay every parameter group gets
+    ``cfg.epoch_rate(epoch)`` before the interval's first step, so the rate
+    is held for the whole interval and a resumed run starts its next interval
+    at the formula's rate whatever rate the restored optimizer state carried.
+    Under ``plateau`` nothing is written: the rate is whatever
+    ``ReduceLROnPlateau`` left after the previous interval, as before this
+    function existed.
+
+    Args:
+        parts: The run's parts; its optimizer is changed under the exponential decay.
+        cfg: The run's config.
+        epoch: The interval about to run, 1-based.
+
+    Returns:
+        The rate of the first parameter group as the interval starts.
+    """
+    rate = cfg.epoch_rate(epoch)
+    if rate is not None:
+        for group in parts.optimizer.param_groups:
+            group["lr"] = rate
+    return parts.optimizer.param_groups[0]["lr"]
+
+
+def _epoch_positions(parts: RunParts, cfg: ChipTrainConfig, epoch: int) -> np.ndarray:
+    """Training-set positions of interval ``epoch``'s chips under the stream, in the order trained.
+
+    Without a draw list, ``epoch_stream_positions`` over the training set, as
+    every run on T4 drew it; with one, ``epoch_draw_positions`` over it
+    (spec_0005 Note 6 item 4).
+    """
+    if parts.draws is None:
+        return epoch_stream_positions(cfg.seed, len(parts.train_set), cfg.epoch_chips, epoch)
+    return epoch_draw_positions(cfg.seed, parts.draws, cfg.epoch_chips, epoch)
+
+
+def _train_loader(parts: RunParts, cfg: ChipTrainConfig, epoch: int):
+    """The loader of interval ``epoch``'s training chips.
+
+    Under ``shuffle`` it is the loader every run before Note 3 built: the
+    whole training set, shuffled by the interval's generator. Under the
+    stream it holds the interval's chips in stream order
+    (``epoch_stream_positions``) and does not shuffle them again; the
+    interval's generator still gives the
+    workers' base seed, so no draw falls on torch's global random state.
+    """
+    if cfg.train_order == STREAM:
+        pos = _epoch_positions(parts, cfg, epoch)
+        return make_chip_loader(Subset(parts.train_set, pos.tolist()), cfg.batch_size, cfg.num_workers,
+                                shuffle=False, generator=_epoch_generator(cfg.seed, epoch))
+    return make_chip_loader(parts.train_set, cfg.batch_size, cfg.num_workers, shuffle=True,
+                            generator=_epoch_generator(cfg.seed, epoch))
+
+
+def _train_epoch(parts: RunParts, cfg: ChipTrainConfig, epoch: int) -> dict:
+    """One interval of training with a progress line at least every ``cfg.progress_seconds``."""
+    model, dev = parts.model, parts.device
+    loader = _train_loader(parts, cfg, epoch)
+    model.train()
+    acc = MicroCounts()
+    t_last = time.monotonic()
+    n_steps = len(loader)
+    for step, sample in enumerate(loader, 1):
+        x, y, v, lab = _batch_to(sample, dev)
+        parts.optimizer.zero_grad(set_to_none=True)
+        out = model(x)
+        loss = masked_bce_with_logits(out, y, v, parts.pos_weight)
+        if not torch.isfinite(loss):
+            raise FloatingPointError(f"interval {epoch} step {step}: loss is {loss.item()} "
+                                     f"(spec_0005 section 9: a stop)")
+        loss.backward()
+        parts.optimizer.step()
+        acc.add(out.detach(), y, v, lab, loss.item(), cfg.prob_threshold)
+        if time.monotonic() - t_last >= cfg.progress_seconds:
+            logger.info("[epoch %d] step %d/%d running loss=%.6g", epoch, step, n_steps, acc.loss_sum / acc.chips)
+            t_last = time.monotonic()
+    return acc.summary()
+
+
+def run_training(cfg: ChipTrainConfig, resume: bool = False,
+                 model_factory: Callable[[int], nn.Module] | None = None,
+                 device: torch.device | None = None, stop_after_epoch: int | None = None) -> dict:
+    """Train one input configuration to interval ``cfg.num_epochs``, keeping D8's three kinds of weights.
+
+    Each interval: under the exponential decay, set the interval's rate first
+    (``set_epoch_rate``); train, pass over the validation chips, step the
+    ``ReduceLROnPlateau`` scheduler on the validation loss (``plateau``
+    only), append the interval's line, with the rate it trained at, to
+    ``history.jsonl``, save the numbered weights when the interval is a
+    multiple of ``checkpoint_every``, the best-validation-micro-Dice weights
+    when it improves, and the resume state last.
+
+    Args:
+        cfg: The run's config.
+        resume: Continue from ``models/last.pt`` if it exists.
+        model_factory: As ``build``.
+        device: As ``build``.
+        stop_after_epoch: Return after this interval (tests stop a run here
+            and resume it).
+
+    Returns:
+        ``{"epochs_run": [...], "history": [...], "best": {...}}``.
+    """
+    out = Path(cfg.output_root)
+    models = out / "models"
+    models.mkdir(parents=True, exist_ok=True)
+    parts = build(cfg, model_factory, device)
+    logger.info("arm=%s train=%s (%d chips) dev=%s (%d chips) pos_weight=%.6g device=%s determinism=%s",
+                cfg.arm, cfg.train_indices, len(parts.train_set), cfg.dev_indices, len(parts.dev_set),
+                cfg.pos_weight, parts.device, json.dumps(parts.determinism))
+    if cfg.schedule == ANNEAL:
+        logger.info("schedule=%s lr %.6g -> %.6g over %d intervals: interval 1 %.6g, interval 2 %.6g, interval %d %.6g",
+                    cfg.schedule, cfg.lr, cfg.lr_end, cfg.num_epochs, cfg.epoch_rate(1), cfg.epoch_rate(2),
+                    cfg.num_epochs, cfg.epoch_rate(cfg.num_epochs))
+    if parts.train_block is not None:
+        logger.info("training block %s: %d chips, j %d to %d, sha256 %s; set %s", parts.train_block.index_path,
+                    parts.train_block.n_chips, *parts.train_block.index_range, parts.train_block.index_sha256,
+                    cfg.train_chip_root)
+    if cfg.train_order == STREAM:
+        logger.info("train_order=%s: %d chips an interval (%d optimizer steps of %d) from a stream of permutations of "
+                    "%d chips",
+                    cfg.train_order, cfg.epoch_chips, math.ceil(cfg.epoch_chips / cfg.batch_size), cfg.batch_size,
+                    len(parts.train_set))
+    if arm_channels(cfg.arm) > 1:
+        logger.info("input configuration %s: %d input channels", cfg.arm, arm_channels(cfg.arm))
+    if parts.init is not None:
+        logger.info("init weights %s (%d bytes, sha256 %s); the optimizer starts fresh", parts.init["path"],
+                    parts.init["bytes"], parts.init["sha256"])
+    if parts.draws is not None:
+        r = draw_record(cfg, parts.draws)
+        logger.info("draw list: column %s flags %d of %d chips for oversampling, each drawn %d times a walk: %d "
+                    "draws, oversampled share %.4f, sha256 %s", r["draw_column"], r["draw_marked_chips"],
+                    len(parts.train_set), r["draw_factor"], r["draw_list_chips"], r["draw_marked_share"],
+                    r["draw_list_sha256"])
+    history: list[dict] = []
+    best = {"epoch": None, "dev_micro_dice": None}
+    start = 1
+    last = models / LAST_FILE
+    if resume and last.exists():
+        # Loaded on the CPU: torch's random state must stay a CPU tensor, and
+        # load_state_dict moves the weights and the optimizer's state to the
+        # parameters' device.
+        st = torch.load(last, map_location="cpu", weights_only=False)
+        _check_resume_schedule(st.get("config", {}), cfg, last)
+        _check_resume_training_set(st.get("config", {}), cfg, last)
+        _check_resume_init(st.get("config", {}), cfg, last)
+        parts.model.load_state_dict(st["model"])
+        parts.optimizer.load_state_dict(st["optimizer"])
+        if parts.scheduler is not None:
+            parts.scheduler.load_state_dict(st["scheduler"])
+        history, best = st["history"], st["best"]
+        _check_resume_draws(history, cfg, parts, last)
+        start = int(st["epoch"]) + 1
+        _set_rng_state(st["rng"])
+        # The history file holds only finished intervals; cut anything past the
+        # resume point a crash may have left after the state was saved.
+        _rewrite_history(out / HISTORY_FILE, history)
+        logger.info("resumed from %s after interval %d", last, start - 1)
+    dev_loader = make_chip_loader(parts.dev_set, cfg.batch_size, cfg.num_workers, shuffle=False,
+                                  generator=_epoch_generator(cfg.seed, 0))
+    epochs_run = []
+    for epoch in range(start, cfg.num_epochs + 1):
+        t0 = time.monotonic()
+        lr = set_epoch_rate(parts, cfg, epoch)
+        tr = _train_epoch(parts, cfg, epoch)
+        _sync(parts.device)
+        t_train = time.monotonic() - t0
+        dv = evaluate(parts.model, dev_loader, parts.device, parts.pos_weight, cfg.prob_threshold)
+        _sync(parts.device)
+        t_dev = time.monotonic() - t0 - t_train
+        if dv["loss"] is None or not math.isfinite(dv["loss"]):
+            raise FloatingPointError(f"interval {epoch}: validation loss is {dv['loss']}")
+        if parts.scheduler is not None:
+            parts.scheduler.step(dv["loss"])
+        logger.info(summary_line(epoch, "train", tr, lr))
+        logger.info(summary_line(epoch, "dev", dv))
+        row = {"epoch": epoch, "lr": lr, "train": tr, "dev": dv, "train_seconds": t_train, "dev_seconds": t_dev}
+        if parts.device.type == "cuda":
+            row["peak_memory_gib"] = torch.cuda.max_memory_allocated(parts.device) / 2 ** 30
+        row.update(_training_set_fields(parts, cfg, epoch))
+        history.append(row)
+        with open(out / HISTORY_FILE, "a") as f:
+            f.write(json.dumps(row) + "\n")
+        if epoch % cfg.checkpoint_every == 0:
+            _atomic_save(parts.model.state_dict(), models / epoch_checkpoint_name(epoch))
+        d = dv["micro_dice"]
+        if d is not None and (best["dev_micro_dice"] is None or d > best["dev_micro_dice"]):
+            best = {"epoch": epoch, "dev_micro_dice": d}
+            _atomic_save(parts.model.state_dict(), models / BEST_FILE)
+            (models / BEST_RECORD).write_text(json.dumps(best, indent=2))
+        _atomic_save({"model": parts.model.state_dict(), "optimizer": parts.optimizer.state_dict(),
+                      "scheduler": parts.scheduler.state_dict() if parts.scheduler is not None else None,
+                      "epoch": epoch, "history": history,
+                      "best": best, "rng": _rng_state(), "config": asdict(cfg)}, last)
+        logger.info("[epoch %d] wall train=%.1fs dev=%.1fs", epoch, t_train, t_dev)
+        epochs_run.append(epoch)
+        if stop_after_epoch is not None and epoch >= stop_after_epoch:
+            break
+    return {"epochs_run": epochs_run, "history": history, "best": best}
+
+
+def _check_resume_schedule(saved: dict, cfg: ChipTrainConfig, path: Path) -> None:
+    """Refuse a resume whose config would change the schedule the saved run trained on.
+
+    The exponential decay's rate is a function of ``lr``, ``lr_end`` and
+    ``num_epochs``; a resume with any of them changed, or with the other
+    schedule, would continue on a schedule the earlier intervals did not
+    follow. A resume state written before the ``schedule`` key existed is a
+    ``plateau`` run's. Under ``plateau`` nothing else is compared, as before.
+
+    Args:
+        saved: The ``config`` dict stored in the resume state.
+        cfg: The config of the resuming run.
+        path: The resume file, for the message.
+    """
+    was = saved.get("schedule", PLATEAU)
+    if was != cfg.schedule:
+        raise ValueError(f"{path} was written by a run on schedule {was!r}; this config has {cfg.schedule!r}")
+    if cfg.schedule == ANNEAL:
+        changed = {k: (saved.get(k), getattr(cfg, k)) for k in ("lr", "lr_end", "num_epochs")
+                   if saved.get(k) != getattr(cfg, k)}
+        if changed:
+            raise ValueError(f"{path}: the exponential learning-rate decay's keys differ from the saved run's "
+                             f"(saved, now): {changed}")
+
+
+def _check_resume_training_set(saved: dict, cfg: ChipTrainConfig, path: Path) -> None:
+    """Refuse a resume that would change the training set or the stream the saved run trained on.
+
+    Under the stream an interval's chips are a function of the seed, the set's
+    size and ``epoch_chips``, and the set is the range its index file listed
+    when the run started; a resume with any of them changed would not continue
+    the run (spec_0005 Note 3 item 4; brief_0016: the range must not grow on
+    resume while block B is promoted beside it). A resume state written
+    before these keys existed is a ``shuffle`` run with no index file. When
+    neither the saved run nor this config uses the keys, nothing is compared,
+    as before.
+
+    Args:
+        saved: The ``config`` dict stored in the resume state.
+        cfg: The config of the resuming run, its ``train_indices`` read from
+            the index file again by ``build``.
+        path: The resume file, for the message.
+    """
+    keys = {"train_order": SHUFFLE, "epoch_chips": None, "train_index_file": None, "oversample_column": None,
+            "oversample_factor": None}
+    was = {k: saved.get(k, default) for k, default in keys.items()}
+    now = {k: getattr(cfg, k) for k in keys}
+    if was == now == keys:
+        return
+    was.update(seed=saved.get("seed"), train_indices=tuple(saved.get("train_indices") or ()))
+    now.update(seed=cfg.seed, train_indices=tuple(cfg.train_indices))
+    changed = {k: (was[k], now[k]) for k in now if was[k] != now[k]}
+    if changed:
+        raise ValueError(f"{path}: the training set or its order differ from the saved run's (saved, now): {changed}")
+
+
+def _check_resume_init(saved: dict, cfg: ChipTrainConfig, path: Path) -> None:
+    """Refuse a resume whose ``init_weights`` differs from the saved run's (a resume state without the key had none).
+
+    The resumed weights come from ``last.pt`` either way; a changed key
+    would leave the run record naming a start the run did not have.
+    """
+    was = saved.get("init_weights")
+    if was != cfg.init_weights:
+        raise ValueError(f"{path}: init_weights differs from the saved run's (saved, now): {(was, cfg.init_weights)}")
+
+
+def _check_resume_draws(history: list[dict], cfg: ChipTrainConfig, parts: RunParts, path: Path) -> None:
+    """Refuse a resume whose draw list differs from the one the saved run's intervals drew from.
+
+    The keys are compared by ``_check_resume_training_set``; this compares
+    the list itself, which also depends on the column's values in the index
+    file, through the ``draw_list_sha256`` each training-log entry of a run with a
+    draw list holds (spec_0005 Note 6 item 4: a resume is exact). Without a
+    draw list nothing is compared.
+
+    Args:
+        history: The saved run's training-log entries.
+        cfg: The config of the resuming run.
+        parts: Its parts, with the draw list built from the index file now.
+        path: The resume file, for the message.
+    """
+    if parts.draws is None:
+        return
+    now = draw_record(cfg, parts.draws)["draw_list_sha256"]
+    was = {h.get("draw_list_sha256") for h in history}
+    if was != {now}:
+        raise ValueError(f"{path}: the saved run's intervals drew from draw lists {sorted(map(str, was))}; the draw "
+                         f"list built now has sha256 {now}")
+
+
+def _training_set_fields(parts: RunParts, cfg: ChipTrainConfig, epoch: int) -> dict:
+    """What a training-log entry records of the training set and the stream; empty when neither key is set.
+
+    ``train_block_chips`` is ``N`` of the index range (``N_A`` for T4) and
+    ``train_index_sha256`` the index file it was read from;
+    ``stream_positions`` is the interval's ``[first, stop)`` in the stream and
+    ``stream_chips_sha256`` the sha256 of its training-set positions as int64,
+    so two runs can be shown to have trained an interval on the same chips in
+    the same order. ``stream_positions`` counts positions of the stream, which
+    under a draw list walks the list. With a draw list the line also holds
+    ``draw_record``'s fields and ``epoch_marked_chips``, the interval's chips
+    that the column flags.
+    """
+    out = {}
+    if parts.train_block is not None:
+        out["train_block_chips"] = parts.train_block.n_chips
+        out["train_index_sha256"] = parts.train_block.index_sha256
+    if cfg.train_order == STREAM:
+        pos = _epoch_positions(parts, cfg, epoch)
+        out["stream_positions"] = [(epoch - 1) * cfg.epoch_chips, epoch * cfg.epoch_chips]
+        out["stream_chips_sha256"] = hashlib.sha256(pos.astype("<i8").tobytes()).hexdigest()
+    if parts.draws is not None:
+        rec = draw_record(cfg, parts.draws)
+        out.update(rec)
+        # How many of the interval's chips are oversampled ones: 1800 draws at the oversampled share's expectation.
+        marked = np.bincount(parts.draws, minlength=len(parts.train_set)) > 1
+        out["epoch_marked_chips"] = int(marked[pos].sum())
+    return out
+
+
+def _rewrite_history(path: Path, history: list[dict]) -> None:
+    """Write ``history.jsonl`` to hold exactly the given intervals."""
+    tmp = path.with_name(path.name + ".tmp")
+    with open(tmp, "w") as f:
+        for row in history:
+            f.write(json.dumps(row) + "\n")
+    os.replace(tmp, path)
+
+
+def float32_bits(x: float) -> str:
+    """A float as its float32 bit pattern, 8 hex digits, so two losses compare exactly."""
+    return struct.pack(">f", float(x)).hex()
+
+
+def probe(cfg: ChipTrainConfig, n_steps: int, out_jsonl: str | Path, dev_pass: bool,
+          model_factory: Callable[[int], nn.Module] | None = None,
+          device: torch.device | None = None) -> dict:
+    """Train ``n_steps`` steps from the seed and record each; then, if asked, one validation pass.
+
+    The steps run the training order of interval 1, then interval 2, and so
+    on, as a run would; under the exponential decay each interval's steps run
+    at that interval's rate, and under ``plateau`` the rate stays ``cfg.lr``,
+    since the diagnostic run has no validation loss to step the scheduler on. A step's wall time
+    runs from asking the loader for the batch to the end of the optimizer
+    step with the GPU synchronized, so it holds the input pipeline's share
+    too.
+
+    Args:
+        cfg: The run's config (its ``deterministic`` key decides the settings).
+        n_steps: Steps to run, >= 1.
+        out_jsonl: Per-step lines: ``step``, ``epoch``, ``loss`` (float),
+            ``loss_bits`` (float32 hex), ``seconds``.
+        dev_pass: Also time one pass over the validation chips.
+        model_factory: As ``build``.
+        device: As ``build``.
+
+    Returns:
+        ``steps``, ``all_finite``, the mean seconds a step over all steps and
+        over steps after the first 20, the validation pass's seconds and
+        metrics, peak memory in GiB (CUDA), the determinism settings.
+    """
+    if n_steps < 1:
+        raise ValueError(f"n_steps must be >= 1; got {n_steps}")
+    parts = build(cfg, model_factory, device)
+    model, dev = parts.model, parts.device
+    if dev.type == "cuda":
+        torch.cuda.reset_peak_memory_stats(dev)
+    out_path = Path(out_jsonl)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    secs, finite, step, epoch = [], True, 0, 0
+    with open(out_path, "w") as f:
+        while step < n_steps:
+            epoch += 1
+            set_epoch_rate(parts, cfg, epoch)
+            loader = _train_loader(parts, cfg, epoch)
+            model.train()
+            it = iter(loader)
+            while step < n_steps:
+                t0 = time.monotonic()
+                try:
+                    sample = next(it)
+                except StopIteration:
+                    break
+                x, y, v, _ = _batch_to(sample, dev)
+                parts.optimizer.zero_grad(set_to_none=True)
+                out = model(x)
+                loss = masked_bce_with_logits(out, y, v, parts.pos_weight)
+                loss.backward()
+                parts.optimizer.step()
+                _sync(dev)
+                dt = time.monotonic() - t0
+                step += 1
+                lv = float(loss.detach())
+                finite &= math.isfinite(lv)
+                secs.append(dt)
+                f.write(json.dumps({"step": step, "epoch": epoch, "loss": lv, "loss_bits": float32_bits(lv),
+                                    "seconds": dt}) + "\n")
+                f.flush()
+                if step % 20 == 0:
+                    logger.info("diagnostic run step %d/%d loss=%.6g %.3fs", step, n_steps, lv, dt)
+            del it
+    res = {"steps": step, "all_finite": bool(finite), "seconds_per_step_mean": float(np.mean(secs)),
+           "seconds_per_step_mean_after_20": float(np.mean(secs[20:])) if len(secs) > 20 else None,
+           "determinism": parts.determinism, "device": str(dev),
+           "train_chips": len(parts.train_set), "dev_chips": len(parts.dev_set),
+           "steps_per_epoch": math.ceil(cfg.epoch_size(len(parts.train_set)) / cfg.batch_size)}
+    if parts.train_block is not None:
+        res["train_block"] = parts.train_block.record()
+    if cfg.train_order == STREAM:
+        res["train_order"], res["epoch_chips"] = cfg.train_order, cfg.epoch_chips
+    res.update(draw_record(cfg, parts.draws))
+    if arm_channels(cfg.arm) > 1:
+        res["in_channels"] = arm_channels(cfg.arm)
+    if parts.init is not None:
+        res["init_weights"] = parts.init
+    if dev_pass:
+        dev_loader = make_chip_loader(parts.dev_set, cfg.batch_size, cfg.num_workers, shuffle=False,
+                                      generator=_epoch_generator(cfg.seed, 0))
+        t0 = time.monotonic()
+        res["dev"] = evaluate(model, dev_loader, dev, parts.pos_weight, cfg.prob_threshold)
+        _sync(dev)
+        res["dev_pass_seconds"] = time.monotonic() - t0
+        res["dev_loss_finite"] = res["dev"]["loss"] is not None and math.isfinite(res["dev"]["loss"])
+    if dev.type == "cuda":
+        res["peak_memory_gib"] = torch.cuda.max_memory_allocated(dev) / 2 ** 30
+    return res

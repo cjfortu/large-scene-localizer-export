@@ -1,0 +1,1516 @@
+"""Tests of the chip trainer (spec_0005 section 6: the masked loss, micro metrics, checkpoints and resume, fail loud;
+Note 2 item 3: the schedule key, the rates of the exponential learning-rate decay, resume on it, the configs with
+that decay)."""
+
+from __future__ import annotations
+
+import argparse
+import importlib.util
+import json
+import logging
+import math
+from pathlib import Path
+
+import pytest
+import torch
+import torch.nn as nn
+import yaml
+
+from localizer.segmenter import chip_train as ct
+from localizer.segmenter.model import VolumetricUNet
+from tests.segmenter.chip_fixtures import make_sets
+
+
+def _rand(shape, seed):
+    g = torch.Generator().manual_seed(seed)
+    return torch.randn(shape, generator=g)
+
+
+def test_masked_loss_equals_bce_with_all_ones():
+    """With a mask of all ones it equals BCEWithLogitsLoss at the same pos_weight."""
+    logits = _rand((2, 1, 3, 4, 5), 0) * 3
+    truth = (_rand((2, 1, 3, 4, 5), 1) > 1.0).float()
+    pw = torch.tensor([641.0])
+    got = ct.masked_bce_with_logits(logits, truth, torch.ones_like(truth, dtype=torch.bool), pw)
+    want = nn.BCEWithLogitsLoss(pos_weight=pw)(logits, truth)
+    # Same sum in float32 over 120 terms in a different order: 1e-6 relative.
+    assert float(got) == pytest.approx(float(want), rel=1e-6)
+
+
+def test_masked_loss_ignores_excluded_voxels():
+    """Changing the logit or the ground truth at an excluded voxel changes neither the loss nor a gradient."""
+    shape = (1, 1, 2, 3, 3)
+    truth = torch.zeros(shape)
+    truth[0, 0, 0, 1, 1] = 1
+    valid = torch.ones(shape, dtype=torch.bool)
+    valid[0, 0, 1, :, 0] = False
+    pw = torch.tensor([10.0])
+    base = _rand(shape, 2)
+
+    def run(logits, tr):
+        x = logits.clone().requires_grad_(True)
+        loss = ct.masked_bce_with_logits(x, tr, valid, pw)
+        loss.backward()
+        return float(loss.detach()), x.grad.clone()
+
+    l0, g0 = run(base, truth)
+    changed = base.clone()
+    changed[~valid] = torch.tensor([1e4, float("inf"), -7.0])
+    t2 = truth.clone()
+    t2[~valid] = 1.0
+    l1, g1 = run(changed, t2)
+    assert l1 == l0                       # bit for bit: the excluded terms are replaced by 0 before the sum
+    assert torch.equal(g1, g0)
+    assert (g0[~valid] == 0).all()
+    # The mean runs over the 15 valid voxels, not all 18.
+    per = nn.functional.binary_cross_entropy_with_logits(base, truth, pos_weight=pw, reduction="none")
+    assert l0 == pytest.approx(float(per[valid].sum() / 15), rel=1e-6)
+
+
+def test_micro_counts_by_hand():
+    """Precision, recall and Dice equal the hand count over valid voxels only; an all-absent subset gives no Dice."""
+    shape = (2, 1, 1, 2, 3)
+    logits = torch.full(shape, -5.0)
+    truth = torch.zeros(shape)
+    valid = torch.ones(shape, dtype=torch.bool)
+    # Chip 0 (present): ground truth at 3 voxels; predicted at 2 of them and at 1 other.
+    truth[0, 0, 0, 0, :] = 1
+    logits[0, 0, 0, 0, 0] = 5
+    logits[0, 0, 0, 0, 1] = 5
+    logits[0, 0, 0, 1, 0] = 5
+    # A predicted voxel and a ground-truth voxel outside valid count for nothing.
+    logits[0, 0, 0, 1, 2] = 5
+    valid[0, 0, 0, 1, 2] = False
+    # Chip 1 (absent): 2 predicted voxels, no ground truth.
+    logits[1, 0, 0, 1, 1] = 5
+    logits[1, 0, 0, 1, 2] = 5
+    acc = ct.MicroCounts()
+    acc.add(logits, truth, valid, torch.tensor([1, 0]), 0.25, 0.5)
+    s = acc.summary()
+    assert (s["tp"], s["fp"], s["fn"]) == (2, 3, 1)
+    assert s["micro_precision"] == pytest.approx(2 / 5)
+    assert s["micro_recall"] == pytest.approx(2 / 3)
+    assert s["micro_dice"] == pytest.approx(4 / 8)
+    assert s["absent_predicted_voxels_per_chip"] == 2.0
+    assert s["loss"] == 0.25
+    absent_only = ct.MicroCounts()
+    absent_only.add(logits[1:], truth[1:], valid[1:], torch.tensor([0]), 0.1, 0.5)
+    sa = absent_only.summary()
+    assert sa["micro_dice"] is None and sa["micro_recall"] is None
+    assert sa["absent_predicted_voxels_per_chip"] == 2.0
+
+
+def _cfg(tmp_path, chips, res, out, **kw):
+    d = dict(arm="a1", chip_root=str(chips), residual_root=str(res), output_root=str(out), pos_weight=20.0,
+             read_noise_counts=16.0, train_indices=(4, 7), dev_indices=(0, 3), seed=0, nfeats=32, batch_size=2,
+             num_epochs=3, num_workers=0, checkpoint_every=2, progress_seconds=1e9)
+    d.update(kw)
+    return ct.ChipTrainConfig(**d)
+
+
+def _epoch_lines(caplog, epoch):
+    return [r.getMessage() for r in caplog.records
+            if r.getMessage().startswith(f"[epoch {epoch}] train:") or r.getMessage().startswith(f"[epoch {epoch}] dev:")]
+
+
+def test_resume_gives_the_same_next_epoch(tmp_path, caplog):
+    """A run stopped after an epoch and resumed logs the same next-epoch lines as one not stopped, on CPU;
+    the three kinds of file exist and load into VolumetricUNet."""
+    torch.set_num_threads(1)   # one thread: CPU sums in one order, so equal lines are expected bit for bit
+    chips, res = make_sets(tmp_path / "data", list(range(8)))
+    caplog.set_level(logging.INFO, logger="localizer.segmenter.chip_train")
+    cpu = torch.device("cpu")
+    ct.run_training(_cfg(tmp_path, chips, res, tmp_path / "unbroken"), device=cpu)
+    want = _epoch_lines(caplog, 3)
+    caplog.clear()
+    ct.run_training(_cfg(tmp_path, chips, res, tmp_path / "broken"), stop_after_epoch=2, device=cpu)
+    assert not _epoch_lines(caplog, 3)
+    caplog.clear()
+    r = ct.run_training(_cfg(tmp_path, chips, res, tmp_path / "broken"), resume=True, device=cpu)
+    got = _epoch_lines(caplog, 3)
+    assert r["epochs_run"] == [3]
+    assert len(want) == 2 and got == want
+    hist = [json.loads(x) for x in (tmp_path / "broken" / ct.HISTORY_FILE).read_text().splitlines()]
+    assert [h["epoch"] for h in hist] == [1, 2, 3]
+    models = tmp_path / "unbroken" / "models"
+    for name in (ct.epoch_checkpoint_name(2), ct.BEST_FILE):
+        m = VolumetricUNet(32)
+        m.load_state_dict(torch.load(models / name, map_location="cpu", weights_only=True))
+    st = torch.load(models / ct.LAST_FILE, map_location="cpu", weights_only=False)
+    VolumetricUNet(32).load_state_dict(st["model"])
+    assert st["epoch"] == 3 and {"optimizer", "scheduler", "rng", "history", "best"} <= set(st)
+    assert not (models / ct.epoch_checkpoint_name(1)).exists()
+    assert json.loads((models / ct.BEST_RECORD).read_text())["epoch"] in (1, 2, 3)
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_resume_on_cuda_loads_and_continues(tmp_path):
+    """A run on the GPU stopped after an epoch resumes there: the random state, weights and optimizer load.
+
+    Runs on the GPU do not repeat bit for bit, so only the resume itself
+    is checked here; the equality of lines is the CPU test's.
+    """
+    chips, res = make_sets(tmp_path / "data", list(range(8)))
+    cfg = _cfg(tmp_path, chips, res, tmp_path / "gpu", num_epochs=2)
+    ct.run_training(cfg, stop_after_epoch=1, device=torch.device("cuda"))
+    r = ct.run_training(cfg, resume=True, device=torch.device("cuda"))
+    assert r["epochs_run"] == [2] and [h["epoch"] for h in r["history"]] == [1, 2]
+
+
+def test_probe_records_bits_and_finite(tmp_path):
+    """The diagnostic run (``ct.probe``) writes each step's loss as float32 bits and its time, and runs a validation
+    pass."""
+    chips, res = make_sets(tmp_path / "data", list(range(8)))
+
+    class Tiny(nn.Module):
+        def __init__(self, nfeats):
+            super().__init__()
+            self.c = nn.Conv3d(1, 1, 3, padding=1)
+
+        def forward(self, x):
+            return self.c(x)
+
+    cfg = _cfg(tmp_path, chips, res, tmp_path / "p", arm="raw")
+    res_ = ct.probe(cfg, 3, tmp_path / "p" / "steps.jsonl", dev_pass=True, model_factory=Tiny)
+    lines = [json.loads(x) for x in (tmp_path / "p" / "steps.jsonl").read_text().splitlines()]
+    assert [x["step"] for x in lines] == [1, 2, 3]
+    assert [x["epoch"] for x in lines] == [1, 1, 2]       # 4 training chips, batch 2: 2 steps an epoch
+    for x in lines:
+        assert x["loss_bits"] == ct.float32_bits(x["loss"]) and len(x["loss_bits"]) == 8
+    assert res_["all_finite"] and res_["dev_loss_finite"] and res_["steps_per_epoch"] == 2
+    assert ct.float32_bits(1.0) == "3f800000"
+
+
+def test_fail_loud_config(tmp_path):
+    """A config without pos_weight, or with a bad input configuration or range, raises and names it."""
+    with pytest.raises(ValueError, match="no pos_weight"):
+        ct.config_from_dict({"arm": "raw"})
+    with pytest.raises(ValueError, match="unknown config keys"):
+        ct.config_from_dict({"pos_weight": 1.0, "wrong": 1})
+    with pytest.raises(ValueError, match="arm must be one of"):
+        _cfg(tmp_path, "c", "r", "o", arm="A1")
+    with pytest.raises(ValueError, match="pos_weight must be"):
+        _cfg(tmp_path, "c", "r", "o", pos_weight=None)
+    with pytest.raises(ValueError, match="train_indices"):
+        _cfg(tmp_path, "c", "r", "o", train_indices=(9, 3))
+
+
+# --- The schedule (spec_0005 Note 2 items 2 and 3) ---------------------------------------------
+
+REPO = Path(__file__).resolve().parents[2]
+
+NOTE2_LR_START, NOTE2_LR_END, NOTE2_EPOCHS = 1e-3, 1e-5, 150
+"""Note 2 item 2's exponential learning-rate decay: 1e-3 in epoch 1 to 1e-5 in epoch 150."""
+
+RATE_REL_TOL = 1e-12
+"""Relative tolerance between the trainer's rate and the test's own evaluation of the formula.
+
+The test evaluates the formula by another route (exp of a sum of logs), so
+the two floats may differ in their last bits: each route is within a few
+float64 ulps (2.2e-16 relative each) of the real value. 1e-12 sits about
+4500 ulps above that and ten orders of magnitude below the 3.0 percent by
+which one epoch's rate differs from the next, so it can only pass for the
+formula's own epoch.
+"""
+
+TABLE_REL_TOL = 5e-3
+"""Relative tolerance against Note 2's printed table, whose rates have three significant digits.
+
+Rounding to three digits moves a value by at most half a unit in the third
+digit, 0.005 of a leading digit of 1 and less for larger ones.
+"""
+
+
+def _formula(epoch, lr_start, lr_end, num_epochs):
+    """Note 2's rate of ``epoch``, evaluated as exp(log(lr_start) + f * log(lr_end / lr_start))."""
+    f = (epoch - 1) / (num_epochs - 1)
+    return math.exp(math.log(lr_start) + f * math.log(lr_end / lr_start))
+
+
+class _TinyNet(nn.Module):
+    """A one-convolution stand-in for VolumetricUNet: ``(B, 1, T, H, W) -> (B, 1, T, H, W)`` logits.
+
+    The schedule does not depend on the model, and 150 epochs of VolumetricUNet
+    would take minutes on a CPU.
+    """
+
+    def __init__(self, nfeats: int):
+        super().__init__()
+        self.c = nn.Conv3d(1, 1, 3, padding=1)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.c(x)
+
+
+def _anneal(tmp_path, chips, res, out, **kw):
+    """A config with the exponential learning-rate decay on the small chip sets: Note 2's two end rates unless ``kw``
+    says otherwise."""
+    d = dict(schedule=ct.ANNEAL, lr=NOTE2_LR_START, lr_end=NOTE2_LR_END)
+    d.update(kw)
+    return _cfg(tmp_path, chips, res, out, **d)
+
+
+def _record_epoch_rates(monkeypatch):
+    """Wrap ``_train_epoch`` to record every parameter group's rate as each epoch starts and as it ends.
+
+    Returns:
+        A list that fills with ``(epoch, rates_at_start, rates_at_end)``.
+    """
+    seen = []
+    orig = ct._train_epoch
+
+    def wrapped(parts, cfg, epoch):
+        before = [g["lr"] for g in parts.optimizer.param_groups]
+        out = orig(parts, cfg, epoch)
+        seen.append((epoch, before, [g["lr"] for g in parts.optimizer.param_groups]))
+        return out
+
+    monkeypatch.setattr(ct, "_train_epoch", wrapped)
+    return seen
+
+
+def test_anneal_rate_is_the_formula_at_epochs_1_2_75_149_150():
+    """The rate of epochs 1, 2, 75, 149 and 150 is Note 2's formula; it matches the note's table and pace."""
+    for e in (1, 2, 75, 149, 150):
+        got = ct.anneal_rate(e, NOTE2_LR_START, NOTE2_LR_END, NOTE2_EPOCHS)
+        assert got == pytest.approx(_formula(e, NOTE2_LR_START, NOTE2_LR_END, NOTE2_EPOCHS), rel=RATE_REL_TOL, abs=0)
+    # Epoch 1: the exponent is exactly 0, so the start rate comes back exactly.
+    assert ct.anneal_rate(1, NOTE2_LR_START, NOTE2_LR_END, NOTE2_EPOCHS) == NOTE2_LR_START
+    assert ct.anneal_rate(150, NOTE2_LR_START, NOTE2_LR_END, NOTE2_EPOCHS) == pytest.approx(NOTE2_LR_END,
+                                                                                          rel=RATE_REL_TOL, abs=0)
+    table = {1: 1e-3, 23: 5.07e-4, 45: 2.57e-4, 75: 1.02e-4, 100: 4.69e-5, 125: 2.17e-5, 150: 1e-5}
+    for e, want in table.items():
+        assert ct.anneal_rate(e, NOTE2_LR_START, NOTE2_LR_END, NOTE2_EPOCHS) == pytest.approx(want, rel=TABLE_REL_TOL)
+    factor = ct.anneal_rate(2, NOTE2_LR_START, NOTE2_LR_END, NOTE2_EPOCHS) / NOTE2_LR_START
+    # Note 2 prints the factor to four digits (0.9696) and the halving to three (22.4): half a unit of each.
+    assert factor == pytest.approx(0.9696, abs=5e-5)
+    assert math.log(2) / -math.log(factor) == pytest.approx(22.4, abs=0.05)
+    cfg = ct.ChipTrainConfig(arm="raw", chip_root="c", residual_root=None, output_root="o", pos_weight=1.0,
+                             read_noise_counts=16.0, train_indices=(0, 1), dev_indices=(2, 3),
+                             schedule=ct.ANNEAL, lr=NOTE2_LR_START, lr_end=NOTE2_LR_END, num_epochs=NOTE2_EPOCHS)
+    assert [cfg.epoch_rate(e) for e in (1, 2, 75, 149, 150)] == [
+        ct.anneal_rate(e, NOTE2_LR_START, NOTE2_LR_END, NOTE2_EPOCHS) for e in (1, 2, 75, 149, 150)]
+    with pytest.raises(ValueError, match="epoch must lie in 1..150"):
+        ct.anneal_rate(151, NOTE2_LR_START, NOTE2_LR_END, NOTE2_EPOCHS)
+
+
+def test_anneal_run_trains_each_epoch_at_the_formula_rate_and_records_it(tmp_path, monkeypatch, caplog):
+    """A 150-epoch run with the exponential learning-rate decay holds each epoch at the formula's rate and writes that
+    rate into its training-log entry."""
+    chips, res = make_sets(tmp_path / "data", list(range(8)))
+    seen = _record_epoch_rates(monkeypatch)
+    caplog.set_level(logging.INFO, logger="localizer.segmenter.chip_train")
+    cfg = _anneal(tmp_path, chips, res, tmp_path / "run", num_epochs=NOTE2_EPOCHS, checkpoint_every=50, arm="raw")
+    r = ct.run_training(cfg, model_factory=_TinyNet, device=torch.device("cpu"))
+    assert r["epochs_run"] == list(range(1, 151))
+    hist = [json.loads(x) for x in (tmp_path / "run" / ct.HISTORY_FILE).read_text().splitlines()]
+    assert [h["epoch"] for h in hist] == list(range(1, 151))
+    for h, (e, before, after) in zip(hist, seen):
+        want = _formula(e, NOTE2_LR_START, NOTE2_LR_END, NOTE2_EPOCHS)
+        assert h["lr"] == pytest.approx(want, rel=RATE_REL_TOL, abs=0)
+        # Held for the whole epoch, in every parameter group, and the training-log entry is the rate it ran at.
+        assert before == after == [h["lr"]] * len(before)
+    for e in (1, 2, 75, 149, 150):
+        assert hist[e - 1]["lr"] == pytest.approx(_formula(e, NOTE2_LR_START, NOTE2_LR_END, NOTE2_EPOCHS),
+                                                  rel=RATE_REL_TOL, abs=0)
+    assert hist[0]["lr"] == NOTE2_LR_START
+    st = torch.load(tmp_path / "run" / "models" / ct.LAST_FILE, map_location="cpu", weights_only=False)
+    assert st["scheduler"] is None and st["config"]["schedule"] == ct.ANNEAL
+    assert any(m.getMessage().startswith("schedule=exponential_anneal") for m in caplog.records)
+
+
+def test_anneal_resume_continues_at_the_formula_rate(tmp_path, monkeypatch, caplog):
+    """A run stopped after epoch 2 and resumed trains epochs 3 and 4 at the formula's rates, on CPU,
+    and logs the same epoch lines as a run that was not stopped."""
+    torch.set_num_threads(1)   # one thread: CPU sums in one order, so equal lines are expected bit for bit
+    chips, res = make_sets(tmp_path / "data", list(range(8)))
+    caplog.set_level(logging.INFO, logger="localizer.segmenter.chip_train")
+    cpu = torch.device("cpu")
+    ct.run_training(_anneal(tmp_path, chips, res, tmp_path / "unbroken", num_epochs=4),
+                    model_factory=_TinyNet, device=cpu)
+    want = _epoch_lines(caplog, 3) + _epoch_lines(caplog, 4)
+    caplog.clear()
+    cfg = _anneal(tmp_path, chips, res, tmp_path / "broken", num_epochs=4)
+    ct.run_training(cfg, model_factory=_TinyNet, device=cpu, stop_after_epoch=2)
+    saved = torch.load(tmp_path / "broken" / "models" / ct.LAST_FILE, map_location="cpu", weights_only=False)
+    # The resume state carries epoch 2's rate; the next epoch must not continue at it.
+    assert saved["optimizer"]["param_groups"][0]["lr"] == ct.anneal_rate(2, NOTE2_LR_START, NOTE2_LR_END, 4)
+    caplog.clear()
+    seen = _record_epoch_rates(monkeypatch)
+    r = ct.run_training(cfg, resume=True, model_factory=_TinyNet, device=cpu)
+    assert r["epochs_run"] == [3, 4]
+    assert _epoch_lines(caplog, 3) + _epoch_lines(caplog, 4) == want and len(want) == 4
+    hist = [json.loads(x) for x in (tmp_path / "broken" / ct.HISTORY_FILE).read_text().splitlines()]
+    assert [h["epoch"] for h in hist] == [1, 2, 3, 4]
+    for e, before, after in seen:
+        rate = _formula(e, NOTE2_LR_START, NOTE2_LR_END, 4)
+        assert before[0] == pytest.approx(rate, rel=RATE_REL_TOL, abs=0) and before == after
+        assert hist[e - 1]["lr"] == before[0]
+    assert seen[0][1][0] != saved["optimizer"]["param_groups"][0]["lr"]
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_anneal_resume_on_cuda_continues_at_the_formula_rate(tmp_path, monkeypatch):
+    """The CUDA counterpart test: a run with the exponential learning-rate decay on the GPU stopped after epoch 1
+    resumes there at epoch 2's formula rate.
+
+    Runs on the GPU do not repeat bit for bit, so the rate and the resume
+    are checked here; the equality of lines is the CPU test's.
+    """
+    chips, res = make_sets(tmp_path / "data", list(range(8)))
+    cfg = _anneal(tmp_path, chips, res, tmp_path / "gpu", num_epochs=3)
+    gpu = torch.device("cuda")
+    ct.run_training(cfg, stop_after_epoch=1, device=gpu)
+    seen = _record_epoch_rates(monkeypatch)
+    r = ct.run_training(cfg, resume=True, device=gpu)
+    assert r["epochs_run"] == [2, 3] and [h["epoch"] for h in r["history"]] == [1, 2, 3]
+    for e, before, after in seen:
+        rate = _formula(e, NOTE2_LR_START, NOTE2_LR_END, 3)
+        assert before[0] == pytest.approx(rate, rel=RATE_REL_TOL, abs=0) and before == after
+        assert r["history"][e - 1]["lr"] == before[0]
+
+
+def test_plateau_still_steps_on_the_development_loss(tmp_path):
+    """Under the default schedule each epoch's logged rate is ReduceLROnPlateau's replayed on the logged
+    validation losses: the old path still drives the rate, and no rate of the exponential decay is written."""
+    chips, res = make_sets(tmp_path / "data", list(range(8)))
+    # A rate of 1.0 and patience 0 make the validation loss stall within six epochs, so the
+    # scheduler cuts at least once and the replay checks a cut, not only a constant rate.
+    cfg = _cfg(tmp_path, chips, res, tmp_path / "p", num_epochs=6, scheduler_patience=0, lr=1.0)
+    assert cfg.schedule == ct.PLATEAU and cfg.epoch_rate(1) is None
+    r = ct.run_training(cfg, model_factory=_TinyNet, device=torch.device("cpu"))
+    opt = torch.optim.SGD([nn.Parameter(torch.zeros(1))], lr=cfg.lr)
+    replay = torch.optim.lr_scheduler.ReduceLROnPlateau(opt, mode="min", factor=cfg.scheduler_factor,
+                                                        patience=cfg.scheduler_patience)
+    for h in r["history"]:
+        assert h["lr"] == opt.param_groups[0]["lr"]
+        replay.step(h["dev"]["loss"])
+    assert len({h["lr"] for h in r["history"]}) > 1
+    st = torch.load(tmp_path / "p" / "models" / ct.LAST_FILE, map_location="cpu", weights_only=False)
+    assert set(st["scheduler"]) >= {"patience", "factor", "best"}
+
+
+def test_probe_runs_each_epoch_at_its_schedule_rate(tmp_path, monkeypatch):
+    """A diagnostic run crossing into epoch 2 runs it at epoch 2's rate of the exponential decay; under
+    ReduceLROnPlateau it never sets a rate."""
+    chips, res = make_sets(tmp_path / "data", list(range(8)))
+    got = []
+    orig = ct.set_epoch_rate
+    monkeypatch.setattr(ct, "set_epoch_rate", lambda parts, cfg, e: got.append(orig(parts, cfg, e)) or got[-1])
+    ct.probe(_anneal(tmp_path, chips, res, tmp_path / "a", arm="raw", num_epochs=5), 3, tmp_path / "a" / "s.jsonl",
+             dev_pass=False, model_factory=_TinyNet)
+    assert got == [ct.anneal_rate(e, NOTE2_LR_START, NOTE2_LR_END, 5) for e in (1, 2)]
+    got.clear()
+    ct.probe(_cfg(tmp_path, chips, res, tmp_path / "p", arm="raw", lr=2e-3), 3, tmp_path / "p" / "s.jsonl",
+             dev_pass=False, model_factory=_TinyNet)
+    assert got == [2e-3, 2e-3]
+
+
+def test_fail_loud_schedule(tmp_path):
+    """An unknown schedule name, missing or bad end rates, or end rates under the ReduceLROnPlateau schedule raise and
+    name it."""
+    with pytest.raises(ValueError, match=r"schedule must be one of .*'cosine'"):
+        _cfg(tmp_path, "c", "r", "o", schedule="cosine")
+    with pytest.raises(ValueError, match="needs its end rate lr_end"):
+        _cfg(tmp_path, "c", "r", "o", schedule=ct.ANNEAL)
+    with pytest.raises(ValueError, match="lr_end applies only to schedule 'exponential_anneal'"):
+        _cfg(tmp_path, "c", "r", "o", lr_end=1e-5)
+    with pytest.raises(ValueError, match="needs lr_end a finite number > 0; got '1e-5'"):
+        _cfg(tmp_path, "c", "r", "o", schedule=ct.ANNEAL, lr_end="1e-5")   # YAML "1e-5" without a dot is a string
+    with pytest.raises(ValueError, match="needs lr a finite number > 0"):
+        _cfg(tmp_path, "c", "r", "o", schedule=ct.ANNEAL, lr=float("nan"), lr_end=1e-5)
+    with pytest.raises(ValueError, match="falls from lr to lr_end"):
+        _cfg(tmp_path, "c", "r", "o", schedule=ct.ANNEAL, lr=1e-5, lr_end=1e-3)
+    with pytest.raises(ValueError, match="num_epochs >= 2"):
+        _cfg(tmp_path, "c", "r", "o", schedule=ct.ANNEAL, lr_end=1e-5, num_epochs=1)
+    with pytest.raises(ValueError, match=r"unknown config keys: \['lr_start'\]"):
+        ct.config_from_dict({"pos_weight": 1.0, "lr_start": 1e-3})
+
+
+def test_resume_refuses_a_changed_schedule(tmp_path):
+    """A resume whose config changes the schedule, or the exponential decay's ends or length, raises and names it."""
+    chips, res = make_sets(tmp_path / "data", list(range(8)))
+    cpu = torch.device("cpu")
+    ct.run_training(_cfg(tmp_path, chips, res, tmp_path / "p"), model_factory=_TinyNet, device=cpu,
+                    stop_after_epoch=1)
+    with pytest.raises(ValueError, match="schedule 'plateau'; this config has 'exponential_anneal'"):
+        ct.run_training(_anneal(tmp_path, chips, res, tmp_path / "p"), resume=True, model_factory=_TinyNet,
+                        device=cpu)
+    ct.run_training(_anneal(tmp_path, chips, res, tmp_path / "a"), model_factory=_TinyNet, device=cpu,
+                    stop_after_epoch=1)
+    with pytest.raises(ValueError, match="lr_end"):
+        ct.run_training(_anneal(tmp_path, chips, res, tmp_path / "a", lr_end=2e-5), resume=True,
+                        model_factory=_TinyNet, device=cpu)
+    with pytest.raises(ValueError, match="num_epochs"):
+        ct.run_training(_anneal(tmp_path, chips, res, tmp_path / "a", num_epochs=5), resume=True,
+                        model_factory=_TinyNet, device=cpu)
+
+
+def _pos_weight_block(text):
+    """The lines from ``# BEGIN pos_weight`` to ``# END pos_weight`` of a config."""
+    lines = text.splitlines()
+    return lines[lines.index("# BEGIN pos_weight (written by scripts/segmenter/pos_weight.py; do not edit by hand)"):
+                 lines.index("# END pos_weight") + 1]
+
+
+@pytest.mark.parametrize("arm", ["raw", "a1", "a3"])
+def test_anneal_configs_differ_from_the_plateau_configs_only_in_the_schedule(arm):
+    """Each exponential-decay config holds Note 2's exponential learning-rate decay and differs from its
+    ReduceLROnPlateau config only in the schedule keys and run_name; the pos_weight block is the ReduceLROnPlateau
+    config's, line for line; both load."""
+    d = REPO / "configs" / "segmenter"
+    plateau_text, anneal_text = (d / f"chips_{arm}.yaml").read_text(), (d / f"chips_{arm}_anneal.yaml").read_text()
+    plateau, anneal = yaml.safe_load(plateau_text), yaml.safe_load(anneal_text)
+    schedule_keys = {"schedule", "lr_end", "scheduler_factor", "scheduler_patience"}
+    assert set(plateau) ^ set(anneal) <= schedule_keys
+    differ = {k for k in set(plateau) | set(anneal) if plateau.get(k) != anneal.get(k)}
+    assert differ == schedule_keys | {"run_name"}
+    assert anneal["schedule"] == ct.ANNEAL and "schedule" not in plateau
+    assert (anneal["lr"], anneal["lr_end"], anneal["num_epochs"]) == (NOTE2_LR_START, NOTE2_LR_END, NOTE2_EPOCHS)
+    assert anneal["run_name"] == f"ws6_p6-2a/arm_{arm}"
+    assert _pos_weight_block(anneal_text) == _pos_weight_block(plateau_text)
+    assert anneal["pos_weight"] == 641.1464979984771
+    for raw in (plateau, anneal):
+        c = dict(raw)
+        for k in ("chip_dataset", "residual_dataset", "run_name"):
+            c.pop(k)
+        cfg = ct.config_from_dict({**c, "chip_root": "c", "residual_root": "r", "output_root": "o"})
+        assert cfg.schedule == raw.get("schedule", ct.PLATEAU)
+
+
+def _train_chips_script():
+    """``scripts/segmenter/train_chips.py`` as a module (the scripts folder is not a package)."""
+    spec = importlib.util.spec_from_file_location("train_chips", REPO / "scripts" / "segmenter" / "train_chips.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_launcher_refuses_num_epochs_under_the_anneal(tmp_path):
+    """--num-epochs overrides a ReduceLROnPlateau config but is refused under the exponential decay, whose E it would
+    change."""
+    tc = _train_chips_script()
+
+    def args(num_epochs):
+        return argparse.Namespace(data_root_dir=str(tmp_path), runs_root_dir=str(tmp_path), output_root=None,
+                                  deterministic=None, num_epochs=num_epochs, num_workers=None)
+
+    d = REPO / "configs" / "segmenter"
+    assert tc.resolve_config(str(d / "chips_raw.yaml"), args(7))["num_epochs"] == 7
+    assert tc.resolve_config(str(d / "chips_raw_anneal.yaml"), args(None))["num_epochs"] == NOTE2_EPOCHS
+    with pytest.raises(ValueError, match="--num-epochs is refused under schedule 'exponential_anneal'"):
+        tc.resolve_config(str(d / "chips_raw_anneal.yaml"), args(7))
+
+
+# --- A training set of its own and the permutation stream (spec_0005 Note 3 items 4 and 5; Note 4) ----------
+
+import dataclasses  # noqa: E402
+import hashlib  # noqa: E402
+
+import numpy as np  # noqa: E402
+
+from tests.segmenter.test_chip_data import write_block_index  # noqa: E402
+
+PRE_NOTE3_ORDERS = [
+    ["vid8_1", "vid4_1", "vid7_0", "vid10_1", "vid11_0", "vid5_1", "vid9_1", "vid6_1"],
+    ["vid9_1", "vid7_0", "vid8_1", "vid11_0", "vid10_1", "vid6_1", "vid4_1", "vid5_1"],
+    ["vid5_1", "vid9_1", "vid10_1", "vid7_0", "vid8_1", "vid11_0", "vid4_1", "vid6_1"],
+]
+"""Training order of epochs 1 to 3, chips 4 to 11 of ``make_sets(range(12))`` at seed 0, as the trainer at
+``09131dd`` (before Note 3's keys) loaded them: recorded on a CPU from that commit's
+``make_chip_loader(..., shuffle=True, generator=_epoch_generator(0, e))`` for the ReduceLROnPlateau and the
+exponential-decay configs alike. A config without the new keys must load the same chips in the same order."""
+
+STREAM_SEED0_N6_PERM0 = [3, 1, 0, 4, 2, 5]
+"""``stream_permutation(0, 6, 0)`` as drawn in the development env (NumPy 2.4.4) when the stream was written."""
+
+
+def _t4(tmp_path, out="run", n_block=6, n_files=8, **kw):
+    """A T4-like config on small sets: training chips from their own folders, block A of ``n_block`` chips listed in
+    ``chip_index_A.csv`` of ``n_files`` on disk, the stream at 4 chips an interval (2 steps of 2), validation chips
+    0 to 3 of another set. An interval is the trainer's unit under the stream (an ``epoch`` in its code and logs);
+    in the real configs it is an interval of 225 optimizer steps at batch 8. The fixture sets are made once per
+    ``tmp_path``."""
+    train = tmp_path / "train"
+    if not (train / "chips" / "chip_index_A.csv").exists():
+        chips, res = make_sets(train, list(range(n_files)), seed=1)
+        write_block_index(chips, n_block)
+        make_sets(tmp_path / "dev", list(range(4)), seed=2)
+    d = dict(arm="a3", chip_root=str(tmp_path / "dev" / "chips"), residual_root=str(tmp_path / "dev" / "res"),
+             output_root=str(tmp_path / out), pos_weight=20.0, read_noise_counts=16.0, dev_indices=(0, 3), seed=0,
+             nfeats=32, batch_size=2, num_epochs=3, num_workers=0, checkpoint_every=2, progress_seconds=1e9,
+             schedule=ct.ANNEAL, lr=1e-3, lr_end=1e-5, train_chip_root=str(train / "chips"),
+             train_residual_root=str(train / "res"), train_index_file="chip_index_A.csv",
+             train_order=ct.STREAM, epoch_chips=4)
+    d.update(kw)
+    return ct.config_from_dict(d)
+
+
+def _stems(loader):
+    return [s for b in loader for s in b["stem"]]
+
+
+def test_stream_is_a_function_of_seed_and_epoch():
+    """An interval's positions are its slice of permutation 0, 1, 2, ... of the set; the same on every call, in any
+    order of intervals; another seed gives another stream; the first permutation is pinned against a change of
+    generator."""
+    n, c = 6, 4
+    walk = np.concatenate([ct.stream_permutation(0, n, k) for k in range(5)])
+    for e in range(1, 7):
+        got = ct.epoch_stream_positions(0, n, c, e)
+        assert got.dtype == np.int64 and got.shape == (c,)
+        assert np.array_equal(got, walk[(e - 1) * c: e * c])
+    later_first = [ct.epoch_stream_positions(0, n, c, e) for e in (5, 2, 4)]
+    assert all(np.array_equal(a, ct.epoch_stream_positions(0, n, c, e)) for a, e in zip(later_first, (5, 2, 4)))
+    assert any(not np.array_equal(ct.epoch_stream_positions(0, n, c, e), ct.epoch_stream_positions(1, n, c, e))
+               for e in range(1, 4))
+    assert not np.array_equal(ct.stream_permutation(0, n, 0), ct.stream_permutation(0, n, 1))
+    # Pinned: NumPy's PCG64 from SeedSequence([6002004, 0, 0]) in the development env. A training host that draws
+    # another permutation would train other chips than its record says; the full suite runs this test there.
+    assert ct.stream_permutation(0, n, 0).tolist() == STREAM_SEED0_N6_PERM0
+    with pytest.raises(ValueError, match="need epoch >= 1, epoch_chips >= 1 and n_chips >= 1"):
+        ct.epoch_stream_positions(0, 0, 4, 1)
+    with pytest.raises(ValueError, match="need epoch >= 1"):
+        ct.epoch_stream_positions(0, n, 4, 0)
+
+
+@pytest.mark.parametrize("n,c", [(6, 4), (7, 3), (5, 5), (4, 9), (1800, 1800), (7000, 1800)])
+def test_stream_uses_every_chip_once_before_any_twice(n, c):
+    """Joined interval after interval, the stream is whole permutations of the set back to back, also where a
+    permutation ends inside an interval; so no chip repeats before every chip has been used."""
+    epochs = -(-4 * n // c)   # enough intervals to walk four permutations
+    walk = np.concatenate([ct.epoch_stream_positions(0, n, c, e) for e in range(1, epochs + 1)])
+    for k in range(4):
+        assert sorted(walk[k * n: (k + 1) * n].tolist()) == list(range(n))
+    for start in range(0, len(walk) - n + 1, max(1, n // 7)):
+        # Any n consecutive positions that begin at a permutation's start hold n distinct chips; any window holds
+        # each chip at most twice.
+        win = walk[start: start + n]
+        assert np.bincount(win, minlength=n).max() <= (1 if start % n == 0 else 2)
+    if n == 6 and c == 4:
+        # Interval 2 is positions 4 to 7: the last two chips of permutation 0, then the first two of permutation 1.
+        p0, p1 = ct.stream_permutation(0, 6, 0), ct.stream_permutation(0, 6, 1)
+        assert ct.epoch_stream_positions(0, 6, 4, 2).tolist() == p0[4:].tolist() + p1[:2].tolist()
+
+
+def test_stream_epoch_loads_its_chips_in_stream_order(tmp_path):
+    """Under the stream an interval's loader holds its positions' chips in stream order, epoch_chips / batch steps,
+    from the index range's chip set; the validation set stays where chip_root puts it; no draw falls on torch's
+    global state."""
+    cfg = _t4(tmp_path)
+    assert cfg.train_indices == (0, 5) and cfg.epoch_size(6) == 4
+    parts = ct.build(cfg, model_factory=_TinyNet, device=torch.device("cpu"))
+    assert parts.train_block.n_chips == 6 and [i for i, _ in parts.train_set.chips] == list(range(6))
+    assert str(parts.train_set.chip_root) == cfg.train_chip_root and str(parts.dev_set.chip_root) == cfg.chip_root
+    for e in (1, 2, 3, 4):
+        state = torch.get_rng_state()
+        loader = ct._train_loader(parts, cfg, e)
+        pos = ct.epoch_stream_positions(0, 6, 4, e)
+        assert len(loader) == 2 and _stems(loader) == [parts.train_set.chips[p][1] for p in pos]
+        assert torch.equal(torch.get_rng_state(), state)
+
+
+@pytest.mark.parametrize("schedule", [ct.PLATEAU, ct.ANNEAL])
+def test_config_without_the_new_keys_builds_the_loaders_it_built_before(tmp_path, schedule):
+    """A ReduceLROnPlateau or exponential-decay config without Note 3's keys loads the chips of train_indices of
+    chip_root, shuffled as the trainer before Note 3 shuffled them (the recorded orders), one epoch the whole set, no
+    draw on torch's global state; its training-log entries and diagnostic run carry no new field."""
+    chips, res = make_sets(tmp_path / "data", list(range(12)))
+    extra = {} if schedule == ct.PLATEAU else {"schedule": ct.ANNEAL, "lr_end": 1e-5}
+    cfg = _cfg(tmp_path, chips, res, tmp_path / "run", train_indices=(4, 11), num_epochs=2, **extra)
+    assert (cfg.train_order, cfg.epoch_chips, cfg.train_chip_root, cfg.train_index_file) == (ct.SHUFFLE, None,
+                                                                                              None, None)
+    assert cfg.block() is None and cfg.epoch_size(8) == 8
+    parts = ct.build(cfg, model_factory=_TinyNet, device=torch.device("cpu"))
+    assert parts.train_block is None and str(parts.train_set.chip_root) == str(chips)
+    for e, want in enumerate(PRE_NOTE3_ORDERS, 1):
+        state = torch.get_rng_state()
+        got = _stems(ct._train_loader(parts, cfg, e))
+        assert torch.equal(torch.get_rng_state(), state)
+        old = _stems(ct.make_chip_loader(parts.train_set, cfg.batch_size, cfg.num_workers, shuffle=True,
+                                         generator=ct._epoch_generator(cfg.seed, e)))
+        assert got == want == old
+    r = ct.run_training(cfg, model_factory=_TinyNet, device=torch.device("cpu"), stop_after_epoch=1)
+    assert set(r["history"][0]) == {"epoch", "lr", "train", "dev", "train_seconds", "dev_seconds"}
+    p = ct.probe(cfg, 2, tmp_path / "p.jsonl", dev_pass=False, model_factory=_TinyNet)
+    assert p["steps_per_epoch"] == 4 and not {"train_block", "train_order", "epoch_chips"} & set(p)
+
+
+def test_stream_resume_gives_the_same_next_epochs(tmp_path, caplog):
+    """A T4-like run stopped after interval 1 and resumed, with block B's chips and list added to the folders in
+    between, logs the same interval 2 and 3 lines as one not stopped, on CPU, and records the index range and each
+    interval's stream slice in its history."""
+    torch.set_num_threads(1)   # one thread: CPU sums in one order, so equal lines are expected bit for bit
+    caplog.set_level(logging.INFO, logger="localizer.segmenter.chip_train")
+    cpu = torch.device("cpu")
+    ct.run_training(_t4(tmp_path, "unbroken"), model_factory=_TinyNet, device=cpu)
+    want = _epoch_lines(caplog, 2) + _epoch_lines(caplog, 3)
+    whole = [json.loads(x) for x in (tmp_path / "unbroken" / ct.HISTORY_FILE).read_text().splitlines()]
+    caplog.clear()
+    ct.run_training(_t4(tmp_path, "broken"), model_factory=_TinyNet, device=cpu, stop_after_epoch=1)
+    chips = tmp_path / "train" / "chips"
+    make_sets(tmp_path / "train", [8, 9, 10], seed=4)                    # block B promoted beside block A
+    write_block_index(chips, 11, name="chip_index_B.csv", js=list(range(6, 11)))
+    caplog.clear()
+    cfg = _t4(tmp_path, "broken")
+    assert cfg.train_indices == (0, 5)
+    r = ct.run_training(cfg, resume=True, model_factory=_TinyNet, device=cpu)
+    assert r["epochs_run"] == [2, 3]
+    assert _epoch_lines(caplog, 2) + _epoch_lines(caplog, 3) == want and len(want) == 4
+    hist = [json.loads(x) for x in (tmp_path / "broken" / ct.HISTORY_FILE).read_text().splitlines()]
+    sha = hashlib.sha256((chips / "chip_index_A.csv").read_bytes()).hexdigest()
+    for h, w in zip(hist, whole):
+        e = h["epoch"]
+        assert h["train_block_chips"] == 6 and h["train_index_sha256"] == sha
+        assert h["stream_positions"] == [(e - 1) * 4, e * 4]
+        assert h["stream_chips_sha256"] == w["stream_chips_sha256"] == hashlib.sha256(
+            ct.epoch_stream_positions(0, 6, 4, e).astype("<i8").tobytes()).hexdigest()
+        assert h["train"] == w["train"] and h["dev"] == w["dev"] and h["lr"] == w["lr"]
+    assert any("training block" in m.getMessage() and "6 chips" in m.getMessage() for m in caplog.records)
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_stream_resume_on_cuda_continues_the_stream(tmp_path):
+    """The CUDA counterpart test: a T4-like run on the GPU stopped after interval 1 resumes there and trains
+    intervals 2 and 3 on their slices of the stream from the same index range.
+
+    Runs on the GPU do not repeat bit for bit, so the resume and the chips
+    are checked here; the equality of lines is the CPU test's.
+    """
+    gpu = torch.device("cuda")
+    cfg = _t4(tmp_path, "gpu")
+    ct.run_training(cfg, stop_after_epoch=1, device=gpu)
+    r = ct.run_training(cfg, resume=True, device=gpu)
+    assert r["epochs_run"] == [2, 3] and [h["epoch"] for h in r["history"]] == [1, 2, 3]
+    for h in r["history"]:
+        e = h["epoch"]
+        assert h["train_block_chips"] == 6 and h["stream_positions"] == [(e - 1) * 4, e * 4]
+        assert h["stream_chips_sha256"] == hashlib.sha256(
+            ct.epoch_stream_positions(0, 6, 4, e).astype("<i8").tobytes()).hexdigest()
+
+
+def test_resume_refuses_a_changed_training_set_or_stream(tmp_path):
+    """A resume whose index range's list has grown, whose epoch_chips or seed differ, or that drops the stream,
+    raises and names it; so does a config whose train_indices are not the list's."""
+    cpu = torch.device("cpu")
+    ct.run_training(_t4(tmp_path, "r"), model_factory=_TinyNet, device=cpu, stop_after_epoch=1)
+    with pytest.raises(ValueError, match="epoch_chips"):
+        ct.run_training(_t4(tmp_path, "r", epoch_chips=2), resume=True, model_factory=_TinyNet, device=cpu)
+    with pytest.raises(ValueError, match="'seed': \\(0, 1\\)"):
+        ct.run_training(_t4(tmp_path, "r", seed=1), resume=True, model_factory=_TinyNet, device=cpu)
+    with pytest.raises(ValueError, match="'train_order': \\('permutation_stream', 'shuffle'\\)"):
+        ct.run_training(_t4(tmp_path, "r", train_order=ct.SHUFFLE, epoch_chips=None), resume=True,
+                        model_factory=_TinyNet, device=cpu)
+    write_block_index(tmp_path / "train" / "chips", 8)      # the list rewritten with two more chips
+    with pytest.raises(ValueError, match=r"'train_indices': \(\(0, 5\), \(0, 7\)\)"):
+        ct.run_training(_t4(tmp_path, "r"), resume=True, model_factory=_TinyNet, device=cpu)
+    with pytest.raises(ValueError, match=r"train_indices \[0, 5\] differ from the range \[0, 7\]"):
+        _t4(tmp_path, "r", train_indices=(0, 5))
+    cfg = ct.ChipTrainConfig(**{**dataclasses.asdict(_t4(tmp_path, "r")), "train_indices": (0, 5)})
+    with pytest.raises(ValueError, match=r"train_indices \[0, 5\] differ from the range \[0, 7\]"):
+        ct.build(cfg, model_factory=_TinyNet, device=cpu)
+
+
+def test_fail_loud_training_set_and_stream(tmp_path):
+    """Bad or half-given keys of the stream or the training set raise and name the value."""
+    with pytest.raises(ValueError, match=r"train_order must be one of .*'random'"):
+        _cfg(tmp_path, "c", "r", "o", train_order="random")
+    with pytest.raises(ValueError, match="needs epoch_chips, an integer >= 1; got None"):
+        _cfg(tmp_path, "c", "r", "o", train_order=ct.STREAM)
+    for bad in (0, 1800.0, True, "1800"):
+        with pytest.raises(ValueError, match="needs epoch_chips, an integer >= 1"):
+            _cfg(tmp_path, "c", "r", "o", train_order=ct.STREAM, epoch_chips=bad)
+    with pytest.raises(ValueError, match="epoch_chips applies only to train_order 'permutation_stream'"):
+        _cfg(tmp_path, "c", "r", "o", epoch_chips=1800)
+    with pytest.raises(ValueError, match="train_chip_root and train_index_file go together"):
+        _cfg(tmp_path, "c", "r", "o", train_chip_root="t")
+    with pytest.raises(ValueError, match="train_chip_root and train_index_file go together"):
+        _cfg(tmp_path, "c", "r", "o", train_index_file="chip_index_A.csv")
+    with pytest.raises(ValueError, match="train_residual_root applies only with train_chip_root"):
+        _cfg(tmp_path, "c", "r", "o", train_residual_root="tr")
+    with pytest.raises(ValueError, match="input configuration 'a1' reads residual chips; train_chip_root is set"):
+        _cfg(tmp_path, "c", "r", "o", train_chip_root="t", train_index_file="chip_index_A.csv")
+    with pytest.raises(ValueError, match="no training index file"):
+        ct.config_from_dict(dict(arm="raw", chip_root="c", residual_root=None, output_root="o", pos_weight=1.0,
+                                 read_noise_counts=16.0, dev_indices=(0, 1), train_chip_root=str(tmp_path),
+                                 train_index_file="chip_index_A.csv"))
+
+
+@pytest.mark.parametrize("arm", ["raw", "a1", "a3"])
+def test_t4_configs_differ_from_the_anneal_configs_only_in_the_training_set_and_stream(arm, tmp_path):
+    """Each T4 config is its input configuration's exponential-decay config with the training set's keys, the
+    stream's keys and its run_name, and without train_indices; pos_weight is the T1 value line for line (Note 3 item
+    3); resolved against a small index range, its range is the list's and an interval is 1800 chips, 225 steps of 8."""
+    d = REPO / "configs" / "segmenter"
+    anneal_text, t4_text = (d / f"chips_{arm}_anneal.yaml").read_text(), (d / f"chips_{arm}_t4.yaml").read_text()
+    anneal, t4 = yaml.safe_load(anneal_text), yaml.safe_load(t4_text)
+    new = {"train_chip_dataset", "train_residual_dataset", "train_index_file", "train_order", "epoch_chips"}
+    assert set(t4) - set(anneal) == new and set(anneal) - set(t4) == {"train_indices"}
+    differ = {k for k in set(anneal) & set(t4) if anneal[k] != t4[k]}
+    assert differ == {"run_name"} and t4["run_name"] == f"ws6_p6-2b/arm_{arm}_t4"
+    assert (t4["train_chip_dataset"], t4["train_residual_dataset"], t4["train_index_file"]) == (
+        "layered_v2_train_128x128x64", "layered_v2_train_residual_128x128x64", "chip_index_A.csv")
+    assert (t4["train_order"], t4["epoch_chips"], t4["batch_size"]) == (ct.STREAM, 1800, 8)
+    assert (t4["seed"], t4["deterministic"], t4["num_epochs"], t4["checkpoint_every"]) == (0, True, 150, 5)
+    assert (t4["chip_dataset"], t4["residual_dataset"], t4["dev_indices"]) == (
+        "layered_v2_128x128x64", "layered_v2_residual_128x128x64", [0, 599])
+    assert _pos_weight_block(t4_text) == _pos_weight_block(anneal_text) and t4["pos_weight"] == 641.1464979984771
+    chips, res = make_sets(tmp_path / "train", list(range(5)))
+    write_block_index(chips, 5)
+    tc = _train_chips_script()
+    args = argparse.Namespace(data_root_dir=str(tmp_path), runs_root_dir=str(tmp_path), output_root=None,
+                              deterministic=None, num_epochs=None, num_workers=None)
+    resolved = tc.resolve_config(str(d / f"chips_{arm}_t4.yaml"), args)
+    assert resolved["train_chip_root"] == str(tmp_path / "layered_v2_train_128x128x64")
+    assert resolved["train_residual_root"] == str(tmp_path / "layered_v2_train_residual_128x128x64")
+    assert "train_indices" not in resolved and "train_chip_dataset" not in resolved
+    c = dict(t4)
+    for k in ("chip_dataset", "residual_dataset", "run_name", "train_chip_dataset", "train_residual_dataset"):
+        c.pop(k)
+    cfg = ct.config_from_dict({**c, "chip_root": "c", "residual_root": "r", "output_root": "o",
+                               "train_chip_root": str(chips), "train_residual_root": str(res)})
+    assert cfg.train_indices == (0, 4) and cfg.epoch_size(5) == 1800
+    assert math.ceil(cfg.epoch_size(5) / cfg.batch_size) == 225
+
+
+def test_launcher_records_the_block_in_the_run_record(tmp_path):
+    """train_chips.py on a T4-like config writes the index range, N and its list's sha256 into the run record, and the
+    diagnostic run reports the index range and an interval of epoch_chips / batch steps."""
+    _t4(tmp_path)          # makes the sets
+    root = tmp_path / "data"
+    root.mkdir()
+    for name, src in (("tr_chips", "train/chips"), ("tr_res", "train/res"), ("dv_chips", "dev/chips"),
+                      ("dv_res", "dev/res")):
+        (root / name).symlink_to(tmp_path / src)
+    cfg_text = (REPO / "configs" / "segmenter" / "chips_raw_t4.yaml").read_text()
+    for a, b in (("layered_v2_train_128x128x64", "tr_chips"), ("layered_v2_train_residual_128x128x64", "tr_res"),
+                 ("layered_v2_128x128x64", "dv_chips"), ("layered_v2_residual_128x128x64", "dv_res"),
+                 ("dev_indices: [0, 599]", "dev_indices: [0, 3]"), ("epoch_chips: 1800", "epoch_chips: 4"),
+                 ("batch_size: 8", "batch_size: 2"), ("num_workers: 4", "num_workers: 0"),
+                 ("deterministic: true", "deterministic: false")):
+        assert a in cfg_text
+        cfg_text = cfg_text.replace(a, b)
+    (tmp_path / "t4.yaml").write_text(cfg_text)
+    tc = _train_chips_script()
+    rc = tc.main(["--config", str(tmp_path / "t4.yaml"), "--output-root", str(tmp_path / "out"), "--data-root",
+                  str(root), "--probe-steps", "3"])
+    assert rc == 0
+    rec = json.loads((tmp_path / "out" / "probe_run_record.json").read_text())
+    sha = hashlib.sha256((tmp_path / "train" / "chips" / "chip_index_A.csv").read_bytes()).hexdigest()
+    assert rec["training_block"]["n_chips"] == 6 and rec["training_block"]["index_sha256"] == sha
+    assert rec["train_indices_resolved"] == [0, 5] and "train_indices" not in rec["config"]
+    res = json.loads((tmp_path / "out" / "probe_result.json").read_text())
+    assert res["steps_per_epoch"] == 2 and res["train_block"]["n_chips"] == 6 and res["epoch_chips"] == 4
+
+
+# --- spec_0005 Note 6 item 4: the stream without the new key, the draw list, and sample_dice_valid ------------
+
+from localizer.common.metrics import get_dice_batch_sum  # noqa: E402
+from tests.segmenter.test_chip_data import write_marked_index  # noqa: E402
+
+STREAM_09285DB_JOINED = {
+    11625: "2a466b38fbcfc30065f072e1c79caf81d8ba8b218347e1a0a407d84c54904d28",
+    31001: "e3b2ca363bcb987e6fbe5b899a6d34097a8b5a09c7c5ba559cfae996532ffb56",
+}
+"""sha256 of the positions of intervals 1 to 300 at 1800 chips an interval, seed 0, joined in interval order as
+little-endian int64, for a T4-sized (11 625) and a T10-sized (31 001) set: computed with ``epoch_stream_positions`` of
+``09285db`` (the T4 runs' code) on the Dell's CPU, NumPy 2.4.4. 300 intervals is the longest run of Note 6."""
+
+T4_EPOCHS_1_5_STREAM_SHA256 = [
+    "8912f8634bee3b21fbc87ff635b577a975604ab42d361372e3babff17369f68b",
+    "93612a62f313b68bc11454648a3298b51d248bd471574812dbe84308ffaff15f",
+    "26ef69a1249a88a7b7cb8b80bd3a7a6c3787c1fe32519d2a33f142e1133b77ef",
+    "dff3e1d48881565d7629e2b17dac2e3598b027c667c527178a0fce54e4e428d0",
+    "a7fc2d318259f1240d614323525d1d948a7b552ce5510a1ab46cf10596d2929e",
+]
+"""``stream_chips_sha256`` of intervals 1 to 5 in the history of the three T4 runs as they trained: the chips the
+training nodes drew."""
+
+
+@pytest.mark.parametrize("n", [11625, 31001])
+def test_stream_without_the_key_equals_09285db(n):
+    """Without the new key the stream is 09285db's position for position: intervals 1 to 300 of a T4-sized and a
+    T10-sized set hash to the values recorded from that commit, and the T4 intervals 1 to 5 to what the T4 runs
+    drew."""
+    h = hashlib.sha256()
+    for e in range(1, 301):
+        h.update(ct.epoch_stream_positions(0, n, 1800, e).astype("<i8").tobytes())
+    assert h.hexdigest() == STREAM_09285DB_JOINED[n]
+    if n == 11625:
+        got = [hashlib.sha256(ct.epoch_stream_positions(0, n, 1800, e).astype("<i8").tobytes()).hexdigest()
+               for e in range(1, 6)]
+        assert got == T4_EPOCHS_1_5_STREAM_SHA256
+
+
+def test_a_draw_list_that_is_the_index_gives_the_stream_unchanged():
+    """epoch_draw_positions over arange(n) is epoch_stream_positions, so the draw list adds nothing but the flags."""
+    for n, c in ((6, 4), (7, 3), (11625, 1800)):
+        for e in (1, 2, 7, 13):
+            assert np.array_equal(ct.epoch_draw_positions(0, np.arange(n), c, e), ct.epoch_stream_positions(0, n, c, e))
+
+
+def test_draw_list_by_hand():
+    """Each chip flagged for oversampling k times and each other chip once, in j order; bad flags or factors
+    raise."""
+    m = np.array([False, True, False, True])
+    assert ct.draw_list(m, 3).tolist() == [0, 1, 1, 1, 2, 3, 3, 3]
+    assert ct.draw_list(m, 3).dtype == np.int64
+    assert ct.draw_list(np.zeros(3, dtype=bool), 4).tolist() == [0, 1, 2]
+    for bad in (1, 0, True, 2.0, "4"):
+        with pytest.raises(ValueError, match="factor must be an integer >= 2"):
+            ct.draw_list(m, bad)
+    with pytest.raises(ValueError, match="marks must be a 1-D bool array"):
+        ct.draw_list(np.array([0, 1]), 2)
+    with pytest.raises(ValueError, match="marks must be a 1-D bool array"):
+        ct.draw_list(np.zeros(0, dtype=bool), 2)
+
+
+@pytest.mark.parametrize("n,marked,k,c", [(7, {1, 4}, 4, 5), (10, {0, 9}, 2, 3), (31, {3, 5, 8, 20}, 4, 18)])
+def test_a_walk_of_the_draw_list_holds_a_marked_chip_k_times(n, marked, k, c):
+    """Joined interval after interval, the stream over the draw list is whole walks of it back to back: in each walk
+    an oversampled chip appears k times and any other chip once, also where a walk ends inside an interval."""
+    marks = np.array([j in marked for j in range(n)])
+    draws = ct.draw_list(marks, k)
+    size = len(draws)
+    assert size == n + (k - 1) * len(marked)
+    epochs = -(-4 * size // c)
+    walk = np.concatenate([ct.epoch_draw_positions(0, draws, c, e) for e in range(1, epochs + 1)])
+    for w in range(4):
+        counts = np.bincount(walk[w * size: (w + 1) * size], minlength=n)
+        assert counts.tolist() == [k if j in marked else 1 for j in range(n)]
+
+
+def _f4(tmp_path, out="run", n_block=6, n_files=8, marked=frozenset({1, 4}), **kw):
+    """A T10_f4-like config on small sets: the _t4 sets with a holds_followed column in the index range's list,
+    chips 1 and 4 flagged for oversampling, drawn 4 times as often (a draw list of 12)."""
+    cfg = _t4(tmp_path, out, n_block=n_block, n_files=n_files)       # makes the sets
+    write_marked_index(Path(cfg.train_chip_root), n_block, set(marked))
+    d = {**dataclasses.asdict(cfg), "oversample_column": "holds_followed", "oversample_factor": 4}
+    d.pop("train_indices")
+    d.update(kw)
+    return ct.config_from_dict(d)
+
+
+def test_oversample_epoch_loads_its_drawn_chips_and_records_them(tmp_path):
+    """With the key an interval's loader holds the chips its positions of the draw list name, in that order, with no
+    draw on torch's global state; the training-log entry records the list and the interval's oversampled chips; the
+    diagnostic run reports the list."""
+    cfg = _f4(tmp_path)
+    parts = ct.build(cfg, model_factory=_TinyNet, device=torch.device("cpu"))
+    assert parts.draws.tolist() == [0, 1, 1, 1, 1, 2, 3, 4, 4, 4, 4, 5]
+    for e in (1, 2, 3, 4):
+        state = torch.get_rng_state()
+        pos = ct.epoch_draw_positions(0, parts.draws, 4, e)
+        assert _stems(ct._train_loader(parts, cfg, e)) == [parts.train_set.chips[p][1] for p in pos]
+        assert torch.equal(torch.get_rng_state(), state)
+        f = ct._training_set_fields(parts, cfg, e)
+        assert f["stream_chips_sha256"] == hashlib.sha256(pos.astype("<i8").tobytes()).hexdigest()
+        assert f["epoch_marked_chips"] == int(np.isin(pos, [1, 4]).sum())
+        assert (f["draw_column"], f["draw_factor"], f["draw_list_chips"], f["draw_marked_chips"]) == (
+            "holds_followed", 4, 12, 2)
+        assert f["draw_marked_share"] == pytest.approx(8 / 12, rel=0, abs=1e-15)
+    p = ct.probe(cfg, 2, tmp_path / "p.jsonl", dev_pass=False, model_factory=_TinyNet)
+    assert p["draw_list_chips"] == 12 and p["draw_list_sha256"] == hashlib.sha256(
+        parts.draws.astype("<i8").tobytes()).hexdigest()
+
+
+def test_config_without_the_key_has_no_draw_list(tmp_path):
+    """A T4-like config without the key builds no draw list; its loaders take epoch_stream_positions' chips and its
+    training-log entries and diagnostic run carry no field of the draw list."""
+    cfg = _t4(tmp_path)
+    assert (cfg.oversample_column, cfg.oversample_factor) == (None, None) and cfg.draws(cfg.block()) is None
+    parts = ct.build(cfg, model_factory=_TinyNet, device=torch.device("cpu"))
+    assert parts.draws is None
+    for e in (1, 2, 3):
+        assert np.array_equal(ct._epoch_positions(parts, cfg, e), ct.epoch_stream_positions(0, 6, 4, e))
+        assert set(ct._training_set_fields(parts, cfg, e)) == {"train_block_chips", "train_index_sha256",
+                                                               "stream_positions", "stream_chips_sha256"}
+    p = ct.probe(cfg, 2, tmp_path / "p.jsonl", dev_pass=False, model_factory=_TinyNet)
+    assert not any(k.startswith("draw_") for k in p)
+
+
+def test_oversample_resume_gives_the_same_next_epochs(tmp_path, caplog):
+    """A run with the key stopped after interval 1 and resumed logs the same interval 2 and 3 lines as one not
+    stopped, on CPU, and draws the same chips: the resume is exact."""
+    torch.set_num_threads(1)   # one thread: CPU sums in one order, so equal lines are expected bit for bit
+    caplog.set_level(logging.INFO, logger="localizer.segmenter.chip_train")
+    cpu = torch.device("cpu")
+    ct.run_training(_f4(tmp_path, "unbroken"), model_factory=_TinyNet, device=cpu)
+    want = _epoch_lines(caplog, 2) + _epoch_lines(caplog, 3)
+    whole = [json.loads(x) for x in (tmp_path / "unbroken" / ct.HISTORY_FILE).read_text().splitlines()]
+    caplog.clear()
+    ct.run_training(_f4(tmp_path, "broken"), model_factory=_TinyNet, device=cpu, stop_after_epoch=1)
+    caplog.clear()
+    r = ct.run_training(_f4(tmp_path, "broken"), resume=True, model_factory=_TinyNet, device=cpu)
+    assert r["epochs_run"] == [2, 3]
+    assert _epoch_lines(caplog, 2) + _epoch_lines(caplog, 3) == want and len(want) == 4
+    hist = [json.loads(x) for x in (tmp_path / "broken" / ct.HISTORY_FILE).read_text().splitlines()]
+    for h, w in zip(hist, whole, strict=True):
+        assert h["stream_chips_sha256"] == w["stream_chips_sha256"] and h["draw_list_sha256"] == w["draw_list_sha256"]
+        assert h["train"] == w["train"] and h["dev"] == w["dev"] and h["lr"] == w["lr"]
+    assert any("draw list: column holds_followed flags 2 of 6 chips" in m.getMessage() for m in caplog.records)
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_oversample_resume_on_cuda_continues_the_draws(tmp_path):
+    """The CUDA counterpart test: a run with the key on the GPU stopped after interval 1 resumes there and trains
+    intervals 2 and 3 on their positions of the draw list.
+
+    Runs on the GPU do not repeat bit for bit, so the resume and the chips
+    are checked here; the equality of lines is the CPU test's.
+    """
+    gpu = torch.device("cuda")
+    cfg = _f4(tmp_path, "gpu")
+    ct.run_training(cfg, stop_after_epoch=1, device=gpu)
+    r = ct.run_training(cfg, resume=True, device=gpu)
+    assert r["epochs_run"] == [2, 3] and [h["epoch"] for h in r["history"]] == [1, 2, 3]
+    draws = ct.draw_list(np.array([j in (1, 4) for j in range(6)]), 4)
+    for h in r["history"]:
+        pos = ct.epoch_draw_positions(0, draws, 4, h["epoch"])
+        assert h["stream_chips_sha256"] == hashlib.sha256(pos.astype("<i8").tobytes()).hexdigest()
+
+
+def test_resume_refuses_a_changed_draw_list(tmp_path):
+    """A resume that drops the key, changes the factor, or whose list's flags changed under the same range raises
+    and names it."""
+    cpu = torch.device("cpu")
+    ct.run_training(_f4(tmp_path, "r"), model_factory=_TinyNet, device=cpu, stop_after_epoch=1)
+    with pytest.raises(ValueError, match=r"'oversample_factor': \(4, 2\)"):
+        ct.run_training(_f4(tmp_path, "r", oversample_factor=2), resume=True, model_factory=_TinyNet, device=cpu)
+    with pytest.raises(ValueError, match=r"'oversample_column': \('holds_followed', None\)"):
+        ct.run_training(_f4(tmp_path, "r", oversample_column=None, oversample_factor=None), resume=True,
+                        model_factory=_TinyNet, device=cpu)
+    with pytest.raises(ValueError, match="the saved run's intervals drew from draw lists"):
+        ct.run_training(_f4(tmp_path, "r", marked={2}), resume=True, model_factory=_TinyNet, device=cpu)
+    # A run without the key resumed with it: the saved run had no draw list.
+    ct.run_training(_t4(tmp_path, "plain"), model_factory=_TinyNet, device=cpu, stop_after_epoch=1)
+    with pytest.raises(ValueError, match=r"'oversample_column': \(None, 'holds_followed'\)"):
+        ct.run_training(_f4(tmp_path, "plain"), resume=True, model_factory=_TinyNet, device=cpu)
+
+
+def test_fail_loud_oversample(tmp_path):
+    """Half-given or bad keys, the key without the stream or without an index file, and a column the list lacks
+    raise and name the value."""
+    with pytest.raises(ValueError, match="oversample_column and oversample_factor go together"):
+        _f4(tmp_path, oversample_factor=None)
+    with pytest.raises(ValueError, match="oversample_column and oversample_factor go together"):
+        _f4(tmp_path, oversample_column=None)
+    for bad in (1, 0, True, 4.0, "4"):
+        with pytest.raises(ValueError, match="oversample_factor must be an integer >= 2"):
+            _f4(tmp_path, oversample_factor=bad)
+    with pytest.raises(ValueError, match="oversample_column must name a column"):
+        _f4(tmp_path, oversample_column="")
+    with pytest.raises(ValueError, match="applies to train_order 'permutation_stream' with a train_index_file"):
+        _cfg(tmp_path, "c", "r", "o", oversample_column="holds_followed", oversample_factor=4)
+    with pytest.raises(ValueError, match="applies to train_order 'permutation_stream' with a train_index_file"):
+        _f4(tmp_path, train_order=ct.SHUFFLE, epoch_chips=None)
+    with pytest.raises(ValueError, match="has no column 'followed'"):
+        ct.build(_f4(tmp_path, oversample_column="followed"), model_factory=_TinyNet, device=torch.device("cpu"))
+
+
+def test_sample_dice_valid_by_hand_and_against_sample_dice():
+    """Over every voxel valid it equals get_dice_batch_sum bit for bit; changing a logit or the ground truth outside the
+    valid mask does not change it; on a hand-made chip it is the hand count."""
+    logits = _rand((3, 1, 4, 6, 5), 7) * 2
+    truth = (_rand((3, 1, 4, 6, 5), 8) > 0.8).float()
+    ones = torch.ones_like(truth, dtype=torch.bool)
+    assert torch.equal(ct.sample_dice_valid_batch_sum(logits, truth, ones), get_dice_batch_sum(logits, truth))
+    valid = _rand((3, 1, 4, 6, 5), 9) > -0.5
+    base = ct.sample_dice_valid_batch_sum(logits, truth, valid)
+    l2, t2 = logits.clone(), truth.clone()
+    l2[~valid], t2[~valid] = 9.0, 1.0
+    assert torch.equal(ct.sample_dice_valid_batch_sum(l2, t2, valid), base)
+    assert not torch.equal(get_dice_batch_sum(l2, t2), get_dice_batch_sum(logits, truth))
+    # One chip, 6 voxels: ground truth at 0 and 1; predicted at 0 and 2 inside valid and at 5 outside it.
+    lg = torch.full((1, 1, 1, 1, 6), -5.0)
+    tr = torch.zeros((1, 1, 1, 1, 6))
+    va = torch.ones((1, 1, 1, 1, 6), dtype=torch.bool)
+    tr[..., [0, 1]] = 1
+    lg[..., [0, 2, 5]] = 5
+    va[..., 5] = False
+    # Dice inside valid: 2 * 1 / (2 + 2) = 0.5, with 1e-6 on top and bottom; get_dice_batch_sum counts voxel 5:
+    # 2 * 1 / (3 + 2) = 0.4. The smoothing term moves each by under 1e-6.
+    assert float(ct.sample_dice_valid_batch_sum(lg, tr, va)) == pytest.approx(0.5, abs=1e-6)
+    assert float(get_dice_batch_sum(lg, tr)) == pytest.approx(0.4, abs=1e-6)
+    with pytest.raises(ValueError, match="must share a shape"):
+        ct.sample_dice_valid_batch_sum(lg, tr, va[..., :5])
+
+
+@pytest.mark.parametrize("arm", ["raw", "a3"])
+def test_history_logs_sample_dice_valid_beside_sample_dice(tmp_path, arm):
+    """Each training-log entry and log line holds sample_dice_valid beside sample_dice, for training and validation; on
+    the raw input configuration the two are equal, on a residual input configuration sample_dice_valid counts no
+    voxel outside the valid mask."""
+    chips, res = make_sets(tmp_path / "data", list(range(8)))
+    cfg = _cfg(tmp_path, chips, res, tmp_path / "run", arm=arm, num_epochs=1)
+    r = ct.run_training(cfg, model_factory=_TinyNet, device=torch.device("cpu"))
+    for split in ("train", "dev"):
+        s = r["history"][0][split]
+        assert s["sample_dice_valid"] is not None and 0.0 <= s["sample_dice_valid"] <= 1.0 + 1e-6
+        if arm == "raw":
+            assert s["sample_dice_valid"] == s["sample_dice"]
+    # The validation pass recomputed by hand: valid-masked per-chip Dice of the trained net's logits, outside the
+    # valid mask set to anything.
+    parts = ct.build(cfg, model_factory=_TinyNet, device=torch.device("cpu"))
+    parts.model.load_state_dict(torch.load(tmp_path / "run" / "models" / ct.LAST_FILE, weights_only=False)["model"])
+    parts.model.eval()
+    total, n = 0.0, 0
+    with torch.no_grad():
+        for b in ct.make_chip_loader(parts.dev_set, 2, 0, shuffle=False):
+            out = parts.model(b["input"])
+            out = torch.where(b["valid"], out, torch.full_like(out, 50.0))   # predict positive everywhere outside valid
+            total += float(ct.sample_dice_valid_batch_sum(out, b["truth"], b["valid"]))
+            n += out.shape[0]
+    assert total / n == pytest.approx(r["history"][0]["dev"]["sample_dice_valid"], rel=1e-6)
+    line = ct.summary_line(1, "dev", r["history"][0]["dev"])
+    assert "sample_dice=" in line and "sample_dice_valid=" in line
+
+
+P6_2C_CONFIGS = {
+    # name: the keys that differ from chips_a3_t4.yaml, with their values (Note 6 items 1, 2 and 5)
+    "a3_t10": {"train_index_file": "chip_index.csv"},
+    "a3_t4_e300": {"num_epochs": 300},
+    "a3_t10_e300": {"train_index_file": "chip_index.csv", "num_epochs": 300},
+    "raw_t10": {"arm": "raw", "train_index_file": "chip_index.csv"},
+    "a1_t10": {"arm": "a1", "train_index_file": "chip_index.csv"},
+    "raw_t10_e300": {"arm": "raw", "train_index_file": "chip_index.csv", "num_epochs": 300},
+    "a3_t10_f4": {"train_index_file": "chip_index.csv", "oversample_column": "holds_followed", "oversample_factor": 4},
+}
+
+
+@pytest.mark.parametrize("name", sorted(P6_2C_CONFIGS))
+def test_p6_2c_configs_differ_from_a3_t4_only_in_the_named_keys(name, tmp_path):
+    """Each config of Note 6 item 5 is chips_a3_t4.yaml with only the keys the note names changed, and its run_name
+    under ws6_p6-2c; pos_weight is the T1 value line for line; resolved against a small index range it builds, its range
+    is the list's, an interval is 225 steps of 8, and the exponential decay runs over its own num_epochs."""
+    d = REPO / "configs" / "segmenter"
+    base_text, text = (d / "chips_a3_t4.yaml").read_text(), (d / f"chips_{name}.yaml").read_text()
+    base, cfg_d = yaml.safe_load(base_text), yaml.safe_load(text)
+    want = {**P6_2C_CONFIGS[name], "run_name": f"ws6_p6-2c/arm_{name}"}
+    assert set(cfg_d) - set(base) == {k for k in want if k not in base}
+    assert set(base) - set(cfg_d) == set()
+    assert {k for k in cfg_d if base.get(k, object()) != cfg_d[k]} == set(want)
+    assert all(cfg_d[k] == v for k, v in want.items())
+    assert _pos_weight_block(text) == _pos_weight_block(base_text) and cfg_d["pos_weight"] == 641.1464979984771
+    index = cfg_d["train_index_file"]
+    chips, res = make_sets(tmp_path / "train", list(range(5)))
+    write_marked_index(chips, 5, {2}, name=index)
+    tc = _train_chips_script()
+    args = argparse.Namespace(data_root_dir=str(tmp_path), runs_root_dir=str(tmp_path), output_root=None,
+                              deterministic=None, num_epochs=None, num_workers=None)
+    resolved = tc.resolve_config(str(d / f"chips_{name}.yaml"), args)
+    assert resolved["output_root"] == str(tmp_path / "ws6_p6-2c" / f"arm_{name}")
+    c = dict(cfg_d)
+    for k in ("chip_dataset", "residual_dataset", "run_name", "train_chip_dataset", "train_residual_dataset"):
+        c.pop(k)
+    cfg = ct.config_from_dict({**c, "chip_root": "c", "residual_root": "r", "output_root": "o",
+                               "train_chip_root": str(chips), "train_residual_root": str(res)})
+    assert cfg.train_indices == (0, 4) and math.ceil(cfg.epoch_size(5) / cfg.batch_size) == 225
+    e = cfg.num_epochs
+    assert cfg.epoch_rate(1) == 1e-3 and cfg.epoch_rate(e) == pytest.approx(1e-5, rel=1e-12)
+    for k in (2, 3, 4, 5):
+        assert cfg.epoch_rate(k) == 1e-3 * (1e-5 / 1e-3) ** ((k - 1) / (e - 1))
+    draws = cfg.draws(cfg.block())
+    if "oversample_column" in want:
+        assert draws.tolist() == [0, 1, 2, 2, 2, 2, 3, 4]
+    else:
+        assert draws is None
+
+
+def test_launcher_records_the_draw_list_in_the_run_record(tmp_path):
+    """train_chips.py on a T10_f4-like config writes the draw list, its length, flagged chips, share and sha256 into
+    the run record; on a config without the key the record has no draw list."""
+    _f4(tmp_path)          # makes the sets and the list with holds_followed
+    root = tmp_path / "data"
+    root.mkdir()
+    for name, src in (("tr_chips", "train/chips"), ("tr_res", "train/res"), ("dv_chips", "dev/chips"),
+                      ("dv_res", "dev/res")):
+        (root / name).symlink_to(tmp_path / src)
+    for cfg_name, has in (("chips_a3_t10_f4.yaml", True), ("chips_a3_t10.yaml", False)):
+        cfg_text = (REPO / "configs" / "segmenter" / cfg_name).read_text()
+        for a, b in (("layered_v2_train_128x128x64", "tr_chips"), ("layered_v2_train_residual_128x128x64", "tr_res"),
+                     ("layered_v2_128x128x64", "dv_chips"), ("layered_v2_residual_128x128x64", "dv_res"),
+                     ("chip_index.csv", "chip_index_A.csv"), ("dev_indices: [0, 599]", "dev_indices: [0, 3]"),
+                     ("epoch_chips: 1800", "epoch_chips: 4"), ("batch_size: 8", "batch_size: 2"),
+                     ("num_workers: 4", "num_workers: 0"), ("deterministic: true", "deterministic: false")):
+            assert a in cfg_text
+            cfg_text = cfg_text.replace(a, b)
+        (tmp_path / cfg_name).write_text(cfg_text)
+        out = tmp_path / f"out_{cfg_name}"
+        rc = _train_chips_script().main(["--config", str(tmp_path / cfg_name), "--output-root", str(out),
+                                         "--data-root", str(root), "--probe-steps", "2"])
+        assert rc == 0
+        rec = json.loads((out / "probe_run_record.json").read_text())
+        if has:
+            assert rec["draw_list"]["draw_list_chips"] == 12 and rec["draw_list"]["draw_marked_chips"] == 2
+            assert rec["draw_list"]["draw_column"] == "holds_followed" and rec["draw_list"]["draw_factor"] == 4
+        else:
+            assert "draw_list" not in rec
+
+
+# --- spec_0005 Note 8 item 3: init_weights, a warm restart's start from saved weights ----------------------------
+
+
+def _saved_weights(tmp_path, seed=123, factory=_TinyNet):
+    """A weights file as the trainer writes ``epNNN.pth``: the state_dict of a net drawn from another seed."""
+    torch.manual_seed(seed)
+    net = factory(32)
+    path = tmp_path / "first_cycle" / "models" / "ep150.pth"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    torch.save(net.state_dict(), path)
+    return path, {k: v.clone() for k, v in net.state_dict().items()}
+
+
+def test_init_weights_loads_the_file_and_starts_a_fresh_optimizer(tmp_path):
+    """With init_weights the model's tensors equal the file's before the first step, the optimizer holds no state
+    and runs at the config's rate, and the record names the file with its size and sha256; without it the model is
+    the seed's random draw, as before."""
+    path, want = _saved_weights(tmp_path)
+    cfg = _f4(tmp_path, "c2", seed=1, init_weights=str(path), oversample_column=None, oversample_factor=None)
+    parts = ct.build(cfg, model_factory=_TinyNet, device=torch.device("cpu"))
+    got = parts.model.state_dict()
+    assert set(got) == set(want) and all(torch.equal(got[k], want[k]) for k in want)
+    assert len(parts.optimizer.state) == 0 and parts.optimizer.param_groups[0]["lr"] == cfg.lr
+    assert parts.optimizer.param_groups[0]["params"][0] is next(parts.model.parameters())
+    assert parts.init == {"path": str(path), "bytes": path.stat().st_size,
+                          "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
+    plain = ct.build(_t4(tmp_path, "plain", seed=1), model_factory=_TinyNet, device=torch.device("cpu"))
+    assert plain.init is None
+    assert not all(torch.equal(plain.model.state_dict()[k], want[k]) for k in want)
+    torch.manual_seed(1)
+    seeded = _TinyNet(32).state_dict()
+    assert all(torch.equal(plain.model.state_dict()[k], seeded[k]) for k in seeded)
+    # The first step trains from the file's weights: a run of one interval logs the start and moves the weights.
+    r = ct.run_training(cfg, model_factory=_TinyNet, device=torch.device("cpu"), stop_after_epoch=1)
+    assert r["epochs_run"] == [1] and r["history"][0]["lr"] == cfg.lr
+    p = ct.probe(cfg, 1, tmp_path / "p.jsonl", dev_pass=False, model_factory=_TinyNet)
+    assert p["init_weights"]["sha256"] == parts.init["sha256"]
+
+
+def test_init_weights_on_volumetric_unet(tmp_path):
+    """The shipped model's own state_dict, saved as the trainer saves epNNN.pth, loads into a fresh VolumetricUNet
+    whole: every tensor equal, buffers included."""
+    path, want = _saved_weights(tmp_path, seed=7, factory=VolumetricUNet)
+    model = VolumetricUNet(32)
+    rec = ct.load_init_weights(model, path)
+    got = model.state_dict()
+    assert len(got) == len(want) and all(torch.equal(got[k], want[k]) for k in want)
+    assert rec["sha256"] == hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_init_weights_on_cuda_and_resume(tmp_path):
+    """The CUDA counterpart test: the file, read on the CPU, loads into a model on the GPU, a run trains an interval
+    from it, and it resumes there."""
+    path, want = _saved_weights(tmp_path)
+    cfg = _f4(tmp_path, "gpu", seed=1, init_weights=str(path), oversample_column=None, oversample_factor=None)
+    gpu = torch.device("cuda")
+    parts = ct.build(cfg, model_factory=_TinyNet, device=gpu)
+    assert all(torch.equal(parts.model.state_dict()[k].cpu(), want[k]) for k in want)
+    ct.run_training(cfg, model_factory=_TinyNet, device=gpu, stop_after_epoch=1)
+    r = ct.run_training(cfg, resume=True, model_factory=_TinyNet, device=gpu)
+    assert r["epochs_run"] == [2, 3]
+
+
+def test_init_weights_resume_gives_the_same_next_epochs(tmp_path, caplog):
+    """A warm-restart run stopped after interval 1 and resumed logs the same interval 2 and 3 lines as one not
+    stopped, on CPU: the resume continues from last.pt, not from the file again."""
+    torch.set_num_threads(1)   # one thread: CPU sums in one order, so equal lines are expected bit for bit
+    caplog.set_level(logging.INFO, logger="localizer.segmenter.chip_train")
+    path, _ = _saved_weights(tmp_path)
+    kw = dict(seed=1, init_weights=str(path), oversample_column=None, oversample_factor=None)
+    cpu = torch.device("cpu")
+    ct.run_training(_f4(tmp_path, "unbroken", **kw), model_factory=_TinyNet, device=cpu)
+    want = _epoch_lines(caplog, 2) + _epoch_lines(caplog, 3)
+    caplog.clear()
+    ct.run_training(_f4(tmp_path, "broken", **kw), model_factory=_TinyNet, device=cpu, stop_after_epoch=1)
+    caplog.clear()
+    r = ct.run_training(_f4(tmp_path, "broken", **kw), resume=True, model_factory=_TinyNet, device=cpu)
+    assert r["epochs_run"] == [2, 3] and _epoch_lines(caplog, 2) + _epoch_lines(caplog, 3) == want
+    assert len(want) == 4
+    assert any("init weights" in m.getMessage() and "optimizer starts fresh" in m.getMessage()
+               for m in caplog.records)
+
+
+def test_init_weights_fail_loud(tmp_path):
+    """A missing file refuses at build and at the record; a bad value, a resume with another file, and a file whose
+    keys are not the model's raise and name it."""
+    missing = tmp_path / "nope" / "ep150.pth"
+    with pytest.raises(ValueError, match=r"init_weights .*nope/ep150\.pth does not exist"):
+        ct.build(_t4(tmp_path, "m", init_weights=str(missing)), model_factory=_TinyNet, device=torch.device("cpu"))
+    with pytest.raises(ValueError, match="does not exist"):
+        ct.init_weights_record(missing)
+    for bad in ("", 3):
+        with pytest.raises(ValueError, match="init_weights must be the path of a weights file"):
+            _t4(tmp_path, "m", init_weights=bad)
+    path, _ = _saved_weights(tmp_path)
+    cpu = torch.device("cpu")
+    ct.run_training(_t4(tmp_path, "r", init_weights=str(path)), model_factory=_TinyNet, device=cpu,
+                    stop_after_epoch=1)
+    other, _ = _saved_weights(tmp_path / "o", seed=5)
+    with pytest.raises(ValueError, match="init_weights differs from the saved run's"):
+        ct.run_training(_t4(tmp_path, "r", init_weights=str(other)), resume=True, model_factory=_TinyNet, device=cpu)
+    with pytest.raises(ValueError, match="init_weights differs from the saved run's"):
+        ct.run_training(_t4(tmp_path, "r"), resume=True, model_factory=_TinyNet, device=cpu)
+    wrong = tmp_path / "wrong.pth"
+    torch.save({"x": torch.zeros(1)}, wrong)
+    with pytest.raises(RuntimeError, match="state_dict"):
+        ct.build(_t4(tmp_path, "w", init_weights=str(wrong)), model_factory=_TinyNet, device=cpu)
+
+
+C2_CONFIGS = {
+    # name: (the first run's config, its init_weights under the runs root) (Note 8 items 2 and 4)
+    "a3_t4_c2": ("a3_t4", "ws6_p6-2b/arm_a3_t4/models/ep150.pth"),
+    "a3_t10_c2": ("a3_t10", "ws6_p6-2c/arm_a3_t10/models/ep150.pth"),
+    "raw_t10_c2": ("raw_t10", "ws6_p6-2c/arm_raw_t10/models/ep150.pth"),
+    "a3_t10_c2g": ("a3_t10", "ws6_p6-2c/arm_a3_t10/models/ep150.pth", {"lr": 1.0e-4}),   # Note 9 item 1
+    "m3_t10_c2": ("m3_t10", "ws6_p6-2e/arm_m3_t10/models/ep150.pth", {"run_name": "ws6_p6-2f/arm_m3_t10_c2"}),  # Note 12
+}
+
+
+@pytest.mark.parametrize("name", sorted(C2_CONFIGS))
+def test_second_cycle_configs_differ_from_their_first_cycle_only_in_start_seed_and_run_name(name, tmp_path):
+    """Each warm-restart config is its first run's config with init_weights (the first run's ep150.pth), seed 1
+    and its run_name under ws6_p6-2c, and nothing else but the keys its entry names (a3_t10_c2g: lr 1e-4;
+    m3_t10_c2: its run_name under ws6_p6-2f, spec_0005 Note 12); resolved,
+    init_weights lies under the runs root, and the exponential decay runs 150 intervals from its lr (1e-3 unless
+    named) to 1e-5."""
+    d = REPO / "configs" / "segmenter"
+    first, init, *named = C2_CONFIGS[name]
+    named = named[0] if named else {}
+    base_text, text = (d / f"chips_{first}.yaml").read_text(), (d / f"chips_{name}.yaml").read_text()
+    base, c2 = yaml.safe_load(base_text), yaml.safe_load(text)
+    assert set(c2) - set(base) == {"init_weights"} and set(base) - set(c2) == set()
+    assert {k for k in base if base[k] != c2[k]} == {"seed", "run_name"} | set(named)
+    assert all(c2[k] == v for k, v in named.items())
+    assert (c2["init_weights"], c2["seed"], c2["run_name"]) == (init, 1, named.get("run_name", f"ws6_p6-2c/arm_{name}"))
+    assert base["seed"] == 0 and base["lr"] == 1e-3 and c2["num_epochs"] == 150 and c2["lr_end"] == 1e-5
+    assert c2["lr"] == named.get("lr", 1e-3)
+    assert _pos_weight_block(text) == _pos_weight_block(base_text)
+    args = argparse.Namespace(data_root_dir=str(tmp_path), runs_root_dir=str(tmp_path / "runs"), output_root=None,
+                              deterministic=None, num_epochs=None, num_workers=None)
+    resolved = _train_chips_script().resolve_config(str(d / f"chips_{name}.yaml"), args)
+    assert resolved["init_weights"] == str(tmp_path / "runs" / init)
+
+
+def test_launcher_records_the_init_weights_in_the_run_record(tmp_path):
+    """train_chips.py on a warm-restart-like config resolves init_weights under the runs root and writes its path,
+    size and sha256 into the run record; a missing file refuses before anything trains."""
+    _t4(tmp_path)          # makes the sets
+    root = tmp_path / "data"
+    root.mkdir()
+    for name, src in (("tr_chips", "train/chips"), ("tr_res", "train/res"), ("dv_chips", "dev/chips"),
+                      ("dv_res", "dev/res")):
+        (root / name).symlink_to(tmp_path / src)
+    runs = tmp_path / "runs"
+    w = runs / "ws6_p6-2b" / "arm_a3_t4" / "models" / "ep150.pth"
+    w.parent.mkdir(parents=True)
+    torch.save(VolumetricUNet(32).state_dict(), w)
+    cfg_text = (REPO / "configs" / "segmenter" / "chips_a3_t4_c2.yaml").read_text()
+    for a, b in (("layered_v2_train_128x128x64", "tr_chips"), ("layered_v2_train_residual_128x128x64", "tr_res"),
+                 ("layered_v2_128x128x64", "dv_chips"), ("layered_v2_residual_128x128x64", "dv_res"),
+                 ("dev_indices: [0, 599]", "dev_indices: [0, 3]"), ("epoch_chips: 1800", "epoch_chips: 4"),
+                 ("batch_size: 8", "batch_size: 2"), ("num_workers: 4", "num_workers: 0"),
+                 ("deterministic: true", "deterministic: false")):
+        assert a in cfg_text
+        cfg_text = cfg_text.replace(a, b)
+    (tmp_path / "c2.yaml").write_text(cfg_text)
+    tc = _train_chips_script()
+    argv = ["--config", str(tmp_path / "c2.yaml"), "--output-root", str(tmp_path / "out"), "--data-root", str(root),
+            "--runs-root", str(runs), "--probe-steps", "1"]
+    assert tc.main(argv) == 0
+    rec = json.loads((tmp_path / "out" / "probe_run_record.json").read_text())
+    assert rec["init_weights"] == {"path": str(w), "bytes": w.stat().st_size,
+                                   "sha256": hashlib.sha256(w.read_bytes()).hexdigest()}
+    w.unlink()
+    with pytest.raises(ValueError, match="does not exist"):
+        tc.main(argv[:3] + [str(tmp_path / "out2")] + argv[4:])
+    assert not (tmp_path / "out2" / "probe_steps.jsonl").exists()
+
+
+# --- spec_0005 Note 10: one early-fusion model, its inputs stacked as channels (D15 to D18) -------------------
+
+from localizer.segmenter import chip_data as cd  # noqa: E402
+
+MULTI_ARMS = {"raw_a3": 3, "raw_a3_a1": 5}
+"""The early-fusion input configurations of D15 and their channel counts."""
+
+
+@pytest.mark.parametrize("arm", sorted(MULTI_ARMS))
+def test_multi_input_arm_trains_saves_and_resumes_exactly(arm, tmp_path, caplog):
+    """A short CPU training of each early-fusion input configuration, VolumetricUNet with the configuration's
+    channels, on a T10-like stream: a run stopped after interval 1 and resumed logs the same interval 2 and 3 lines
+    as an unbroken run, bit for bit on
+    one thread; the history and the stream are the unbroken run's; the numbered, best and last files exist and load
+    into VolumetricUNet(32, in_channels=C), not into the one-channel model; every item's valid is all True, so the
+    loss ran over every voxel (D16)."""
+    torch.set_num_threads(1)   # one thread: CPU sums in one order, so equal lines are expected bit for bit
+    cpu = torch.device("cpu")
+    c = MULTI_ARMS[arm]
+    caplog.set_level(logging.INFO, logger="localizer.segmenter.chip_train")
+    unbroken = ct.run_training(_t4(tmp_path, "unbroken", arm=arm), device=cpu)
+    want = _epoch_lines(caplog, 2) + _epoch_lines(caplog, 3)
+    assert len(want) == 4 and f"input configuration {arm}: {c} input channels" in caplog.text
+    caplog.clear()
+    ct.run_training(_t4(tmp_path, "broken", arm=arm), device=cpu, stop_after_epoch=1)
+    caplog.clear()
+    r = ct.run_training(_t4(tmp_path, "broken", arm=arm), resume=True, device=cpu)
+    assert r["epochs_run"] == [2, 3]
+    assert _epoch_lines(caplog, 2) + _epoch_lines(caplog, 3) == want
+
+    def strip(h):
+        return [{k: v for k, v in x.items() if k not in ("train_seconds", "dev_seconds")} for x in h]
+
+    assert strip(r["history"]) == strip(unbroken["history"])
+    models = tmp_path / "unbroken" / "models"
+    files = [models / ct.epoch_checkpoint_name(2), models / ct.BEST_FILE]
+    states = [torch.load(f, map_location="cpu", weights_only=True) for f in files]
+    states.append(torch.load(models / ct.LAST_FILE, map_location="cpu", weights_only=False)["model"])
+    for sd in states:
+        assert tuple(sd["down1.conv.0.weight"].shape) == (32, c, 3, 3, 3)
+        VolumetricUNet(32, in_channels=c).load_state_dict(sd, strict=True)
+        with pytest.raises(RuntimeError, match="down1.conv.0.weight"):
+            VolumetricUNet(32).load_state_dict(sd, strict=True)
+    parts = ct.build(_t4(tmp_path, "look", arm=arm), device=cpu)
+    for ds in (parts.train_set, parts.dev_set):
+        for i in range(len(ds)):
+            it = ds[i]
+            assert it["input"].shape[0] == c and it["valid"].all()
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+@pytest.mark.parametrize("arm", sorted(MULTI_ARMS))
+def test_multi_input_arm_resumes_on_cuda(arm, tmp_path):
+    """The CUDA counterpart test: VolumetricUNet with the input configuration's channels trains an interval on the GPU,
+    stops, and resumes there."""
+    gpu = torch.device("cuda")
+    cfg = _t4(tmp_path, "gpu", arm=arm, num_epochs=2)
+    parts = ct.build(cfg, device=gpu)
+    assert parts.model.in_channels == MULTI_ARMS[arm]
+    ct.run_training(cfg, device=gpu, stop_after_epoch=1)
+    r = ct.run_training(cfg, resume=True, device=gpu)
+    assert r["epochs_run"] == [2] and [h["epoch"] for h in r["history"]] == [1, 2]
+
+
+def test_build_gives_the_model_the_arms_channel_count(tmp_path):
+    """A single-channel input configuration calls the model factory with nfeats alone, as before; an early-fusion
+    one adds in_channels=3 or 5; the default factory builds VolumetricUNet with that many; the diagnostic run reports
+    it."""
+    calls = []
+
+    def factory(nfeats, **kw):
+        calls.append(kw)
+        return _TinyNet(nfeats) if not kw else _MultiTiny(nfeats, **kw)
+
+    for arm in ("raw", "a1", "a3", "raw_a3", "raw_a3_a1"):
+        calls.clear()
+        parts = ct.build(_t4(tmp_path, f"b_{arm}", arm=arm), model_factory=factory, device=torch.device("cpu"))
+        assert calls == ([{}] if arm in cd.ARMS else [{"in_channels": MULTI_ARMS[arm]}])
+        assert len(parts.train_set) == 6
+    for arm, c in MULTI_ARMS.items():
+        parts = ct.build(_t4(tmp_path, f"v_{arm}", arm=arm), device=torch.device("cpu"))
+        assert isinstance(parts.model, VolumetricUNet) and parts.model.in_channels == c
+        p = ct.probe(_t4(tmp_path, f"p_{arm}", arm=arm), 1, tmp_path / f"p_{arm}.jsonl", dev_pass=False,
+                     model_factory=_MultiTiny)
+        assert p["in_channels"] == c and p["all_finite"]
+    p = ct.probe(_t4(tmp_path, "p_a3"), 1, tmp_path / "p_a3.jsonl", dev_pass=False, model_factory=_TinyNet)
+    assert "in_channels" not in p
+
+
+class _MultiTiny(nn.Module):
+    """A one-convolution stand-in for VolumetricUNet with ``in_channels`` inputs: ``(B, C, T, H, W) -> (B, 1, ...)``."""
+
+    def __init__(self, nfeats: int, in_channels: int = 1):
+        super().__init__()
+        self.c = nn.Conv3d(in_channels, 1, 3, padding=1)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.c(x)
+
+
+def test_fail_loud_multi_input_arm_without_a_residual_root(tmp_path):
+    """An early-fusion input configuration reads residuals: with a training set of its own and no residual root it
+    raises naming it."""
+    with pytest.raises(ValueError, match="reads residual chips"):
+        _cfg(tmp_path, "c", "r", "o", arm="raw_a3", train_chip_root="t", train_index_file="chip_index.csv")
+    with pytest.raises(ValueError, match="arm must be one of"):
+        _cfg(tmp_path, "c", "r", "o", arm="raw_a1")
+
+
+P6_2E_CONFIGS = {"m2_t10": "raw_a3", "m3_t10": "raw_a3_a1"}
+"""Note 10's two configs (D18) and their input configurations."""
+
+
+@pytest.mark.parametrize("name", sorted(P6_2E_CONFIGS))
+def test_p6_2e_configs_differ_from_a3_t10_only_in_arm_and_run_name(name, tmp_path):
+    """Each config of Note 10 is chips_a3_t10.yaml with arm and run_name (under ws6_p6-2e) changed and nothing
+    else, pos_weight's block line for line; resolved against small sets it builds: T10's range from the list, 225
+    steps of 8 an interval, the exponential decay from 1e-3 to 1e-5 over 150 intervals, seed 0, no initialization
+    checkpoint, no draw list, and VolumetricUNet with the input configuration's channels, whose items hold that many
+    channels."""
+    d = REPO / "configs" / "segmenter"
+    base_text, text = (d / "chips_a3_t10.yaml").read_text(), (d / f"chips_{name}.yaml").read_text()
+    base, cfg_d = yaml.safe_load(base_text), yaml.safe_load(text)
+    arm = P6_2E_CONFIGS[name]
+    assert set(cfg_d) == set(base)
+    assert {k for k in base if base[k] != cfg_d[k]} == {"arm", "run_name"}
+    assert (cfg_d["arm"], cfg_d["run_name"]) == (arm, f"ws6_p6-2e/arm_{name}")
+    assert _pos_weight_block(text) == _pos_weight_block(base_text) and cfg_d["pos_weight"] == 641.1464979984771
+    chips, res = make_sets(tmp_path / "train", list(range(5)))
+    write_block_index(chips, 5, name=cfg_d["train_index_file"])
+    dev_chips, dev_res = make_sets(tmp_path / "dev", list(range(4)), seed=2)
+    args = argparse.Namespace(data_root_dir=str(tmp_path), runs_root_dir=str(tmp_path), output_root=None,
+                              deterministic=None, num_epochs=None, num_workers=None)
+    resolved = _train_chips_script().resolve_config(str(d / f"chips_{name}.yaml"), args)
+    assert resolved["output_root"] == str(tmp_path / "ws6_p6-2e" / f"arm_{name}")
+    c = dict(cfg_d)
+    for k in ("chip_dataset", "residual_dataset", "run_name", "train_chip_dataset", "train_residual_dataset"):
+        c.pop(k)
+    cfg = ct.config_from_dict({**c, "chip_root": str(dev_chips), "residual_root": str(dev_res),
+                               "output_root": str(tmp_path / "o"), "train_chip_root": str(chips),
+                               "train_residual_root": str(res), "dev_indices": [0, 3], "num_workers": 0,
+                               "deterministic": False})
+    assert cfg.arm == arm and cfg.train_indices == (0, 4) and math.ceil(cfg.epoch_size(5) / cfg.batch_size) == 225
+    assert (cfg.seed, cfg.num_epochs, cfg.init_weights, cfg.oversample_column) == (0, 150, None, None)
+    assert cfg.epoch_rate(1) == 1e-3 and cfg.epoch_rate(150) == pytest.approx(1e-5, rel=1e-12)
+    for k in (2, 3, 4, 5):
+        assert cfg.epoch_rate(k) == 1e-3 * (1e-5 / 1e-3) ** ((k - 1) / 149)
+    parts = ct.build(cfg, device=torch.device("cpu"))
+    n = MULTI_ARMS[arm]
+    assert parts.model.in_channels == n and cd.arm_channels(arm) == n and parts.draws is None
+    assert parts.train_set[0]["input"].shape[0] == n and parts.dev_set[3]["input"].shape[0] == n
+
+
+def test_launcher_trains_a_multi_input_config_and_records_it(tmp_path):
+    """train_chips.py on chips_m3_t10.yaml with the sets and sizes made small: the run record holds the input
+    configuration, a one-step diagnostic run of VolumetricUNet with 5 channels is finite and reports them."""
+    _t4(tmp_path)          # makes the sets
+    root = tmp_path / "data"
+    root.mkdir()
+    for name, src in (("tr_chips", "train/chips"), ("tr_res", "train/res"), ("dv_chips", "dev/chips"),
+                      ("dv_res", "dev/res")):
+        (root / name).symlink_to(tmp_path / src)
+    write_block_index(tmp_path / "train" / "chips", 6, name="chip_index.csv")
+    cfg_text = (REPO / "configs" / "segmenter" / "chips_m3_t10.yaml").read_text()
+    for a, b in (("layered_v2_train_128x128x64", "tr_chips"), ("layered_v2_train_residual_128x128x64", "tr_res"),
+                 ("layered_v2_128x128x64", "dv_chips"), ("layered_v2_residual_128x128x64", "dv_res"),
+                 ("dev_indices: [0, 599]", "dev_indices: [0, 3]"), ("epoch_chips: 1800", "epoch_chips: 4"),
+                 ("batch_size: 8", "batch_size: 2"), ("num_workers: 4", "num_workers: 0"),
+                 ("deterministic: true", "deterministic: false")):
+        assert a in cfg_text
+        cfg_text = cfg_text.replace(a, b)
+    (tmp_path / "m3.yaml").write_text(cfg_text)
+    tc = _train_chips_script()
+    argv = ["--config", str(tmp_path / "m3.yaml"), "--output-root", str(tmp_path / "out"), "--data-root", str(root),
+            "--runs-root", str(tmp_path / "runs"), "--probe-steps", "1", "--probe-dev-pass"]
+    assert tc.main(argv) == 0
+    rec = json.loads((tmp_path / "out" / "probe_run_record.json").read_text())
+    assert rec["config"]["arm"] == "raw_a3_a1" and rec["training_block"]["n_chips"] == 6
+    res = json.loads((tmp_path / "out" / "probe_result.json").read_text())
+    assert res["in_channels"] == 5 and res["all_finite"] and res["dev_loss_finite"]

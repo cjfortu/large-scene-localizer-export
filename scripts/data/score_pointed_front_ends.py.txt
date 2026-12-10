@@ -1,0 +1,969 @@
+"""Score the front end with the pointing path in front on tracked layered scenes (brief_0014 section 6).
+
+Runs, on a folder of ``layered_v2`` scenes, the non-learned baselines R0, R1
+and R2 (``score_front_ends.py``'s, unchanged), R2p on target-following
+scenes (mode ``tracked``; the non-learned median registered by the pointing path
+alone), and the method variants A1, A3, A4 and A5 of
+``localizer.gate.pointed_front_end``, every residual in the sensor's frame:
+
+- **pointing** (the variant's own name, ``A1``): with the scene's pointing path
+  in front of the alignment, on every scene;
+- **measured** (``A1_measured``): the same code with a zero path, so the
+  frozen alignment on the whole frames, on target-following scenes. In a
+  ground-stabilized scene the path is zero and the two alignment modes are one run;
+- **frozen** (``A1_frozen``): the frozen front end itself
+  (``front_end_arms.run_arms`` as ``45a8aff`` has it), on ground-stabilized
+  scenes, with A1's residual compared voxel by voxel to the new code's
+  (section 6 item 7), and each predictor variant's registered residual on the
+  reference grid (section 6 item 6's "lined-up");
+- **lined** (``A3_lined``): the new code's predictor residual as formed on
+  its canvas, cut to the reference grid, on ground-stabilized scenes
+  (section 6 item 7);
+- **exact** (``A1_exact``, ``A3_exact``): on the breakdown subset, registered
+  by the recorded whole terrain displacement (an oracle alignment); not methods.
+
+The front end is the non-learned preprocessing that suppresses background;
+its residual is the input frames minus its prediction of the background.
+The methods see the volume and the pointing file. The ground-truth mask and the
+scene record are read here, to score them; the breakdown subset also
+re-renders each scene with its parts kept (``localizer.synth.layered``) to
+measure how much of a target's own light each method keeps.
+
+Scoring is ``score_front_ends.py``'s (brief_0013 section 6): the matched
+filter, candidate detections, thresholds at fixed rates of false positives,
+the 12 px edge rule. Two counts are added. A target-frame is the followed
+target's or another's (the record's ``followed_target``; in a
+target-following scene, the followed target is the one the line of sight
+follows), and every number of a target is given for the two apart. A
+visible target-frame inside the evaluation region at which a method has no
+score is counted under "no residual", apart, and is never a miss: recall is over target-frames that have a score, as before.
+
+Each scene's result is appended to ``<out-dir>/per_scene.jsonl`` as it
+completes; a rerun resumes from what is written. The aggregated results go to
+``<out-dir>/<split>.json`` and, with a breakdown subset,
+``<out-dir>/<split>_breakdown.json``.
+
+``--pointing-only`` runs the alignment from the pointing path alone
+(brief_0014 section 13.3 item 2): no alignment measured from the image, no
+frozen or lined comparison, no oracle-alignment runs; the
+breakdown subset still gets the render check and "kept" for every method.
+``--residual-out`` also writes the residuals of ``--residual-arms`` from the
+alignment by the pointing path, in the sensor's frame, with a record per scene, as a derived
+dataset (``localizer.gate.residual_dataset``; brief_0014 section 8 step 3).
+Without it no residual is written to disk.
+
+Usage:
+    python scripts/data/score_pointed_front_ends.py \\
+        --data-dir $LSL_DATA_ROOT/layered_v2_512x512x64 --indices 0-599 \\
+        --breakdown-indices 0-119 --dataset-config configs/data/layered_512_v2.yaml \\
+        --split development --out-dir <run>/score_dev --workers 8
+    # the alignment from the pointing path only, with the A1 and A3 residuals written (WS3 P3.4):
+    python scripts/data/score_pointed_front_ends.py --pointing-only \\
+        --data-dir $LSL_DATA_ROOT/layered_v2_512x512x64 --indices 0-2999 --breakdown-indices 0-119 \\
+        --dataset-config configs/data/layered_512_v2.yaml --split all --out-dir <run>/score_all --workers 8 \\
+        --residual-out $LSL_DATA_ROOT/layered_v2_residual_512x512x64 --residual-arms A1 A3 \\
+        --residual-commit $(git rev-parse HEAD) --frozen-commit 9716821
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import os
+import resource
+import sys
+import time
+from multiprocessing import Pool
+from pathlib import Path
+
+for _var in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
+    os.environ.setdefault(_var, "1")
+
+import numpy as np  # noqa: E402
+from scipy import ndimage  # noqa: E402
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import score_front_ends as sfe  # noqa: E402
+
+from localizer.gate import front_end_arms as fe  # noqa: E402
+from localizer.gate import mark_scoring as ms  # noqa: E402
+from localizer.gate import one_frame_contrast as ofc  # noqa: E402
+from localizer.gate import pointed_front_end as pf  # noqa: E402
+from localizer.gate import registered_median as rgm  # noqa: E402
+from localizer.gate import residual_dataset as rd  # noqa: E402
+from localizer.gate import scene_predictor as sp  # noqa: E402
+from localizer.gate import sensor_artifacts as sa  # noqa: E402
+from localizer.gate import terrain_alignment as ta  # noqa: E402
+
+ARMS = ("A1", "A3", "A4", "A5")              # brief_0014 section 5; A2 is dropped
+EXACT_ARMS = ("A1", "A3")                    # brief_0014 section 5: exact on the breakdown subset
+WAYS = ("pointing", "measured")              # brief_0014 section 5: the two ways on target-following scenes
+MODES = {"ground_stabilized": "gs", "tracked": "tr"}
+TARGET_PARTS = ("followed", "others")
+FOUND_SHARE = 0.5                            # a target is detected when detected in at least half its frames (brief_0013 item 2)
+REPO = Path(__file__).resolve().parents[2]
+SIGNIFICANT_DIGITS = 5                       # aggregated JSONs: 5 significant digits keep 0.1 sigma bins and 1e-4 shares exact
+A1_FROZEN_TOLERANCE_COUNTS = 0.01
+"""Largest difference allowed between A1's residual from the new code and the frozen front end's on a
+ground-stabilized scene, counts (brief_0014 section 6 item 7). The two run the same functions on the same
+frames with the same shifts, so they should agree exactly; 0.01 counts is above the float32 rounding of a
+residual near the largest count (65535 x 2^-24 = 0.0039) and far below the read noise of 16 counts."""
+
+RESAMPLING = {
+    "median": "the frame under test is not resampled; the background is the median of the frames resampled once "
+              "onto the canvas by the summed shifts, sampled back at the frame's shift (registered_median)",
+    "predictor": "the residual is formed on the canvas from frames resampled once by the summed shifts, then "
+                 "resampled a second time (cubic) back to each frame's own coordinates "
+                 "(pointed_front_end.to_sensor_frame)"}
+"""How each kind of method's sensor-frame residual came to be, written into each record (brief_0014 section 13.3 item 6)."""
+
+logger = logging.getLogger("score_pointed_front_ends")
+
+
+# ---------------------------------------------------------------------------
+# One scene
+# ---------------------------------------------------------------------------
+
+def _load(data_dir: Path, idx: int, label: int) -> tuple[np.ndarray, np.ndarray, dict, np.ndarray]:
+    """Volume, ground-truth mask, record and pointing path of one scene; the pointing file checked against the record.
+
+    The pointing file is what a method is given and the record is ground truth;
+    they are written from the same array, so a mismatch means the folder is
+    not what the generator wrote.
+
+    Returns:
+        uint16 ``(T, H, W)`` counts; uint8 ``(T, H, W)``; the record;
+        float64 ``(T, 2)`` px.
+    """
+    from localizer.synth.layered import pointing_path
+
+    vol, msk, rec = sfe._load(data_dir, idx, label)
+    pnt = np.load(pointing_path(data_dir, idx, label))
+    if pnt.shape != (vol.shape[0], 2) or not np.array_equal(pnt, rec["los_displacement_px"]):
+        raise ValueError(f"scene {idx}: pointing file differs from the record's los_displacement_px")
+    return vol, msk, rec, pnt
+
+
+def _travel(disp: np.ndarray) -> float:
+    """Path length of a ``(T, 2)`` displacement over the frames, px (``score_layered.py``'s)."""
+    return float(np.sum(np.linalg.norm(np.diff(np.asarray(disp, dtype=np.float64), axis=0), axis=1)))
+
+
+def _pointing_facts(rec: dict, pnt: np.ndarray) -> dict:
+    """What the scorer reads of the line of sight and the layers' travel, for grouping (not a method's).
+
+    ``slower_layer`` is True when some cloud layer travels less in the frame
+    than the terrain does over the scene (path length of the recorded
+    displacements, as ``score_layered.py``), None without cloud.
+    """
+    terr = _travel(rec["terrain_displacement_px"])
+    n_l = int(rec["n_layers"])
+    cloud = [_travel(c) for c in np.asarray(rec["cloud_displacement_px"]).reshape(n_l, -1, 2)] if n_l else []
+    return {"terrain_travel_in_frame_px": terr, "cloud_travel_in_frame_px": cloud,
+            "slower_layer": (min(cloud) < terr) if cloud else None,
+            "los_travel_px": _travel(pnt), "los_extent_px": float(np.ptp(pnt, axis=0).max())}
+
+
+def _no_residual(score: np.ndarray, tr: dict, shifts: np.ndarray | None, a: argparse.Namespace) -> np.ndarray:
+    """Visible target-frames inside the evaluation region at which the method has no score, bool ``(Q,)``.
+
+    The evaluation region is ``mark_scoring.score_marks``'s: the target's
+    position, in the method's coordinates, at least ``--edge-px`` inside the
+    frame. Such a target-frame is left out of recall by ``score_marks``
+    (its ``tf_counted`` needs a score at the target's pixel); this counts it.
+    """
+    n_t, h, w = score.shape
+    q = tr["ii"].size
+    if q == 0:
+        return np.zeros(0, dtype=bool)
+    pos = sfe._moved(tr, shifts, n_t)["tpos"][tr["ii"], tr["tt"]]
+    qy, qx = pos[:, 0], pos[:, 1]
+    band = (qy >= a.edge_px) & (qy <= h - 1 - a.edge_px) & (qx >= a.edge_px) & (qx <= w - 1 - a.edge_px)
+    ry = np.clip(np.rint(qy).astype(np.int64), 0, h - 1)
+    rx = np.clip(np.rint(qx).astype(np.int64), 0, w - 1)
+    return band & ~np.isfinite(score[tr["tt"], ry, rx])
+
+
+def _score_arm(residual: np.ndarray, valid: np.ndarray, shifts: np.ndarray | None, tr: dict, near_truth: np.ndarray,
+               sig: float, a: argparse.Namespace, mf, keep_near: bool) -> dict:
+    """One method's per-scene record: candidate detections, no-residual target-frames, residual RMS away from ground truth.
+
+    Args:
+        residual: ``(T, H, W)`` counts, NaN where undefined.
+        valid: bool ``(T, H, W)``.
+        shifts: ``(T, 2)`` px when the residual is in reference coordinates
+            (positions move by ``-d_t``), None in the sensor's frame.
+        tr: The scene's ground truth (``score_front_ends._truth``).
+        near_truth: bool ``(T, H, W)``, ground truth grown by the guard, in the
+            residual's coordinates.
+        sig: Read noise, counts.
+        a: The script's arguments.
+        mf: The matched filter ``(residual, valid) -> score``.
+        keep_near: Also keep the method's score at each target-frame (the
+            maximum within ``--near-px``), for "kept" on the breakdown subset.
+
+    Returns:
+        The record.
+    """
+    s = mf(residual, valid)
+    out = sfe._marks_json(sfe._marks(s, tr, shifts, a))
+    out.update(sfe._rms_sums(residual, valid, near_truth, sig))
+    out["tf_no_residual"] = _no_residual(s, tr, shifts, a).astype(int).tolist()
+    out["frames_with_residual"] = int(valid.any(axis=(1, 2)).sum())
+    if keep_near and tr["ii"].size:
+        pos = sfe._moved(tr, shifts, s.shape[0])["tpos"][tr["ii"], tr["tt"]]
+        out["tf_near_score"] = sfe._nan_to_none(ofc.max_near(s, tr["tt"], pos[:, 0], pos[:, 1], a.near_px))
+    return out
+
+
+def _frozen_check(new_a1: pf.PointedArmOutput, frozen_a1: fe.ArmOutput, new_shifts: np.ndarray,
+                  frozen_shifts: np.ndarray) -> dict:
+    """A1's residual from the new code against the frozen front end's, voxel by voxel (brief_0014 section 6 item 7)."""
+    both = new_a1.valid & frozen_a1.valid
+    diff = np.abs(new_a1.residual[both].astype(np.float64) - frozen_a1.residual[both].astype(np.float64))
+    return {"a1_voxels_both": int(both.sum()),
+            "a1_max_abs_diff_counts": float(diff.max()) if diff.size else None,
+            "a1_valid_differs_voxels": int((new_a1.valid != frozen_a1.valid).sum()),
+            "shifts_max_abs_diff_px": float(np.max(np.abs(new_shifts - frozen_shifts)))}
+
+
+def score_scene(job: tuple) -> dict:
+    """Run and score every method and way on one scene; the breakdown extras when asked.
+
+    Args:
+        job: ``(data_dir, idx, label, breakdown, args_dict)``.
+
+    Returns:
+        The scene's record for ``per_scene.jsonl``.
+    """
+    data_dir, idx, label, breakdown, ad = job
+    a = argparse.Namespace(**ad)
+    data_dir = Path(data_dir)
+    t_scene = time.perf_counter()
+    vol, msk, rec, pnt = _load(data_dir, idx, label)
+    n_t, h, w = vol.shape
+    sig = float(rec["read_noise_counts"])
+    mode = str(np.asarray(rec["mode"]).item())
+    if mode not in MODES:
+        raise ValueError(f"scene {idx}: mode {mode!r} is not one of {sorted(MODES)}")
+    tracked = mode == "tracked"
+    pointing_only = bool(getattr(a, "pointing_only", False))
+    ocfg = ofc.load_config(a.one_frame_config)
+    rcfg = rgm.load_config(a.median_config)
+    fcfg = fe.load_config(a.front_end_config)
+    pieces = fe.PieceConfigs(cleaning=sa.load_config(a.cleaning_config),
+                             alignment=ta.load_config(a.alignment_config),
+                             median=rcfg, predictor=sp.load_config(a.predictor_config))
+    arms = tuple(fcfg.arm(n) for n in a.arms)
+    ref = pieces.alignment.reference_index(n_t)
+    tr = sfe._truth(rec, n_t, h, w)
+    followed = int(rec["followed_target"])
+    grow = np.ones((1, 2 * a.truth_guard_px + 1, 2 * a.truth_guard_px + 1), dtype=bool)
+    near_truth = ndimage.binary_dilation(msk > 0, structure=grow)
+    out: dict = {"idx": idx, "label": label, "mode": mode, "followed_target": followed,
+                 "n_layers": int(rec["n_layers"]),
+                 "slowest_layer_vs_terrain_px_per_frame": sfe._slowest_layer_vs_terrain(rec),
+                 **_pointing_facts(rec, pnt),
+                 "n_targets": int(tr["tpos"].shape[0]), "n_target_frames": tr["n_target_frames"],
+                 "tf_target": tr["ii"].tolist(), "tf_t": tr["tt"].tolist(),
+                 "tf_followed": (tr["ii"] == followed).astype(int).tolist(),
+                 "tf_light_sigma": [float(x) for x in tr["light"]],
+                 "target_speed": [float(x) for x in tr["speed"]], "arms": {}, "seconds": {}, "alignment": {}}
+
+    def mf(residual: np.ndarray, valid: np.ndarray) -> np.ndarray:
+        """The front end's score of a ``(T, H, W)`` residual in counts: sigma through the PSF's matched filter."""
+        return fe.matched_filter_score(residual, valid, fcfg.psf_fwhm_px, fcfg.read_noise_counts,
+                                       fcfg.matched_filter_half_size_px)
+
+    def put(name: str, residual, valid, shifts=None, nt=near_truth, seconds=None) -> None:
+        """Score one method's residual into ``out["arms"][name]`` (``_score_arm``), with its cost when given."""
+        out["arms"][name] = _score_arm(residual, valid, shifts, tr, nt, sig, a, mf, breakdown)
+        if seconds is not None:
+            out["seconds"][name] = seconds
+
+    # R0: the one-frame baseline's own score.
+    t0 = time.perf_counter()
+    s0 = ofc.contrast_score(vol, ocfg)
+    out["seconds"]["R0"] = time.perf_counter() - t0
+    r0 = sfe._marks_json(sfe._marks(s0, tr, None, a))
+    r0["tf_no_residual"] = _no_residual(s0, tr, None, a).astype(int).tolist()
+    if breakdown and tr["ii"].size:
+        r0["tf_near_score"] = sfe._nan_to_none(ofc.max_near(s0, tr["tt"], tr["tpos"][tr["ii"], tr["tt"], 0],
+                                                            tr["tpos"][tr["ii"], tr["tt"], 1], a.near_px))
+    out["arms"]["R0"] = r0
+    del s0
+
+    # R1, R2, and R2p on target-following scenes: the non-learned median, each residual in the sensor's frame.
+    rules = [("R1", np.zeros((n_t, 2))), ("R2", None)]
+    if tracked:
+        rules.append(("R2p", pf.pointing_shifts(pnt, rcfg.reference_index(n_t))))
+    for name, shifts in rules:
+        t0 = time.perf_counter()
+        res = rgm.registered_median(vol, rcfg, shifts=shifts)
+        put(name, res.residual, res.valid, seconds=time.perf_counter() - t0)
+        if name in ("R2", "R2p"):
+            out["arms"][name]["shift_error_px"] = sfe._shift_error(res.shifts, rec, res.reference_index)
+        del res
+
+    # The method variants with the pointing path in front, every scene.
+    ways = [("pointing", pnt)] + ([("measured", np.zeros_like(pnt))] if tracked and not pointing_only else [])
+    cleaning = None
+    kept_state: dict = {}
+    for way, path in ways:
+        t0 = time.perf_counter()
+        arm_out, state = pf.run_pointed_arms(vol, path, arms, pieces, cleaning=cleaning,
+                                             keep_lined=(not tracked and way == "pointing" and not pointing_only))
+        cleaning = state.cleaning
+        suffix = "" if way == "pointing" else "_measured"
+        out["seconds"].update({f"{way}_piece_{k}": v for k, v in state.seconds.items()})
+        for spec in arms:
+            o = arm_out[spec.name]
+            put(spec.name + suffix, o.residual, o.valid, seconds=o.seconds)
+            if o.fit is not None:
+                out["arms"][spec.name + suffix]["predictor"] = {"n_samples": o.fit.n_samples,
+                                                                "noise_gain": o.fit.noise_gain}
+            if o.lined is not None:
+                lr = pf.crop_to_reference_grid(o.lined.residual, o.lined.origin, (h, w))
+                lv = pf.crop_to_reference_grid(o.lined.valid, o.lined.origin, (h, w))
+                put(spec.name + "_lined", lr, lv, shifts=state.shifts,
+                    nt=sfe._near_truth_lined(near_truth, state.shifts, pieces.alignment))
+        al = state.alignment
+        out["alignment"][way] = {"error_px": sfe._shift_error(state.shifts, rec, ref),
+                                 "window_px": [al.window[0][1] - al.window[0][0], al.window[1][1] - al.window[1][0]],
+                                 "updates_px": al.alignment.updates_px.tolist(),
+                                 "fine_members_median": float(np.median(al.alignment.fine_members.sum(axis=1)))}
+        out["seconds"][f"{way}_all"] = time.perf_counter() - t0
+        if way == "pointing":
+            kept_state = {"shifts": state.shifts, "a1": arm_out.get("A1")}
+            if getattr(a, "residual_out", None):
+                t1 = time.perf_counter()
+                out["residual_files"] = _write_residuals(a, idx, label, (n_t, h, w), fcfg, pieces, arm_out,
+                                                         state, pnt)
+                out["residual_valid_voxels"] = {x: int(arm_out[x].valid.sum()) for x in a.residual_arms}
+                out["seconds"]["write_residuals"] = time.perf_counter() - t1
+        del arm_out
+    out["cleaning"] = sfe._cleaning_vs_record(cleaning, tr, h, w)
+
+    # The frozen front end on ground-stabilized scenes (items 6 and 7).
+    if not tracked and not pointing_only:
+        t0 = time.perf_counter()
+        fz_out, fz_state = fe.run_arms(vol, arms, pieces)
+        out["seconds"]["frozen_all"] = time.perf_counter() - t0
+        for spec in arms:
+            o = fz_out[spec.name]
+            nt = near_truth if o.position_shifts is None else sfe._near_truth_lined(near_truth, o.position_shifts,
+                                                                                   pieces.alignment)
+            put(spec.name + "_frozen", o.residual, o.valid, shifts=o.position_shifts, nt=nt)
+        out["frozen_check"] = _frozen_check(kept_state["a1"], fz_out["A1"], kept_state["shifts"], fz_state.shifts) \
+            if "A1" in fz_out and kept_state.get("a1") is not None else None
+        out["alignment"]["frozen"] = {"error_px": sfe._shift_error(fz_state.shifts, rec, ref)}
+        del fz_out
+    del kept_state
+
+    if breakdown:
+        out["breakdown"] = _breakdown(idx, vol, rec, pnt, tr, a, fcfg, pieces, cleaning, mf, ocfg, near_truth, sig)
+    out["seconds"]["scene_total"] = time.perf_counter() - t_scene
+    out["peak_rss_mib"] = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024.0
+    return out
+
+
+def _write_residuals(a: argparse.Namespace, idx: int, label: int, shape: tuple[int, int, int],
+                     fcfg: fe.FrontEndConfig, pieces: fe.PieceConfigs, arm_out: dict, state: pf.PointedState,
+                     pnt: np.ndarray) -> dict:
+    """Write the residuals of ``--residual-arms`` from the pointing-path alignment and the scene's record (brief_0014 section 8 step 3).
+
+    Every residual is in each frame's own coordinates, the frame the ground-truth
+    mask and the chips are in, as ``float16`` read-noise sigma (the front
+    end's own value, a sensor fact), 0 where the variant has none. The record
+    (``residual_dataset.scene_record``) holds the summed shifts ``d_t``, the
+    pointing path the method was given and its whole-pixel part, where each
+    variant has a residual (``valid_<arm>``), each step's margin, the artifact correction's
+    counts and both commits, and says for each variant whether its residual was
+    resampled twice (brief_0014 section 13.3 item 6). The files are complete
+    before the scene's line reaches the checkpoint, so a resumed run never
+    skips a scene whose files are missing.
+
+    Args:
+        a: The script's arguments (``residual_out``, ``residual_arms``,
+            ``residual_commit``, ``frozen_commit``).
+        idx, label: The scene.
+        shape: ``(T, H, W)`` of the scene.
+        fcfg: Front-end config.
+        pieces: The components' configs.
+        arm_out: ``pointed_front_end.run_pointed_arms`` outputs by variant, from the pointing-path alignment.
+        state: Its shared state.
+        pnt: ``(T, 2)`` px, the pointing path given to the method.
+
+    Returns:
+        Path relative to the dataset folder -> bytes written.
+    """
+    stem = f"vid{idx}_{label}"
+    specs = {s.name: s for s in fcfg.arms}
+    residuals, info = {}, {}
+    for arm in a.residual_arms:
+        if arm not in arm_out:
+            raise ValueError(f"--residual-arms names {arm!r}, which was not run (--arms {a.arms})")
+        o = arm_out[arm]
+        residuals[arm] = rd.encode_residual(o.residual, o.valid, fcfg.read_noise_counts)
+        info[arm] = {"frame": rd.FRAME_SENSOR, "valid": o.valid}
+    n_t = shape[0]
+    cl = state.cleaning
+    al = pieces.alignment
+    record = rd.scene_record(
+        stem=stem, shifts_px=state.shifts if state.shifts is not None else np.zeros((n_t, 2)),
+        reference_index=al.reference_index(n_t), arms=info, shape=shape, read_noise_counts=fcfg.read_noise_counts,
+        edge_margin_px={"alignment": al.edge_margin_px, "median": pieces.median.edge_margin_px,
+                        # pointed_front_end.to_sensor_frame's erosion of a predictor's valid region
+                        "sensor_frame_reach": (al.spline_order + 1) // 2 + al.edge_margin_px},
+        replaced_voxels=int(cl.replaced.sum()) if cl is not None else 0,
+        hot_pixels=int(cl.hot_pixels.sum()) if cl is not None else 0,
+        hits=int(cl.hits.sum()) if cl is not None else 0,
+        commit=a.residual_commit, frozen_commit=a.frozen_commit)
+    record["pointing_px"] = np.asarray(pnt, dtype=np.float64)
+    record["pointing_whole_px"] = (np.asarray(state.alignment.whole_px, dtype=np.int64) if state.alignment is not None
+                                   else np.zeros((n_t, 2), dtype=np.int64))
+    for arm in a.residual_arms:
+        kind = specs[arm].removal
+        record[f"resampled_twice_{arm.lower()}"] = np.bool_(kind == "predictor" and specs[arm].line_up)
+        record[f"resampling_{arm.lower()}"] = np.array(RESAMPLING[kind])
+    return rd.write_scene(a.residual_out, stem, residuals, record)
+
+
+def _breakdown(idx: int, vol: np.ndarray, rec: dict, pnt: np.ndarray, tr: dict, a: argparse.Namespace,
+               fcfg: fe.FrontEndConfig, pieces: fe.PieceConfigs, cleaning: sa.CleaningResult, mf,
+               ocfg: ofc.OneFrameContrastConfig, near_truth: np.ndarray, sig: float) -> dict:
+    """brief_0014 section 6 item 8 on one scene: render check, the target light's own score, the oracle-alignment runs.
+
+    With ``--pointing-only`` the oracle-alignment runs are left out (section 13.3 item 2)."""
+    from localizer.synth import layered as L
+
+    if a.dataset_config is None:
+        raise SystemExit("--dataset-config is needed to render breakdown scenes")
+    cfg = L.load_config(a.dataset_config)
+    t0 = time.perf_counter()
+    rendered = L.render_scene(L.build_scene(cfg, idx), keep_parts=True)
+    out: dict = {"render_seconds": time.perf_counter() - t0,
+                 "render_byte_equal": bool(rendered.volume.dtype == vol.dtype and rendered.volume.shape == vol.shape
+                                           and np.array_equal(rendered.volume, vol))}
+    if not out["render_byte_equal"]:
+        return out
+    targets = rendered.parts["targets"]
+    del rendered
+    if tr["ii"].size:
+        ty, tx = tr["tpos"][tr["ii"], tr["tt"], 0], tr["tpos"][tr["ii"], tr["tt"], 1]
+        out["light_score_mf"] = sfe._nan_to_none(ofc.max_near(mf(targets, np.ones(vol.shape, dtype=bool)),
+                                                              tr["tt"], ty, tx, a.near_px))
+        out["light_score_r0"] = sfe._nan_to_none(ofc.max_near(ofc.contrast_score(targets, ocfg),
+                                                              tr["tt"], ty, tx, a.near_px))
+    del targets
+    if getattr(a, "pointing_only", False):
+        return out
+    true = np.asarray(rec["terrain_displacement_px"], dtype=np.float64)
+    ref = pieces.alignment.reference_index(vol.shape[0])
+    specs = tuple(fcfg.arm(n) for n in EXACT_ARMS if n in a.arms)
+    ex_out, _ = pf.run_pointed_arms(vol, pnt, specs, pieces, shifts=true - true[ref], cleaning=cleaning)
+    out["exact"] = {}
+    for spec in specs:
+        o = ex_out[spec.name]
+        out["exact"][spec.name + "_exact"] = _score_arm(o.residual, o.valid, None, tr, near_truth, sig, a, mf, True)
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Aggregation
+# ---------------------------------------------------------------------------
+
+def _arr(x: list) -> np.ndarray:
+    """A JSON list with None as NaN."""
+    return np.asarray([np.nan if v is None else v for v in x], dtype=float)
+
+
+def _targets_at(s: dict, r: dict, t1: float | None) -> dict:
+    """One scene and method at a threshold: the counted target-frames that are true positives, by followed target and
+    others, and per target.
+
+    Returns:
+        ``{part: (hits, counted)}`` for ``followed``, ``others`` and
+        ``all``, and ``per_target``: target index -> (share of its counted
+        frames that are true positives, is the followed target). Empty when the
+        threshold is None.
+    """
+    c = np.asarray(r["tf_counted"], dtype=bool)
+    if t1 is None or not c.any():
+        return {}
+    v = np.nan_to_num(_arr(r["tf_value"]), nan=-np.inf)
+    hit = v >= t1
+    fol = np.asarray(s["tf_followed"], dtype=bool)
+    tg = np.asarray(s["tf_target"], dtype=int)
+    out = {"all": (int((hit & c).sum()), int(c.sum())),
+           "followed": (int((hit & c & fol).sum()), int((c & fol).sum())),
+           "others": (int((hit & c & ~fol).sum()), int((c & ~fol).sum()))}
+    per: dict = {}
+    for k in np.unique(tg[c]):
+        sel = c & (tg == k)
+        per[int(k)] = (float(hit[sel].mean()), bool(fol[sel][0]))
+    out["per_target"] = per
+    return out
+
+
+def _followed_view(scenes: list[dict], a: argparse.Namespace, get) -> dict:
+    """brief_0014 section 6 item 2: the followed target apart, at each scene's per-scene T_1.
+
+    T_1 is the operating threshold at 1 false positive per frame. Over the
+    subset's present scenes with a followed target, the distribution over
+    scenes of recall at the scene's per-scene T_1 for the followed target and
+    for the other targets, the micro-averaged recall of each, and the share of
+    followed targets (and of other targets) detected in at least half of their
+    counted visible frames.
+    """
+    rec_f, rec_o, share_f, share_o = [], [], [], []
+    hits = {"followed": [0, 0], "others": [0, 0]}
+    for s in scenes:
+        r = get(s)
+        if r is None or not r["frames"] or s["label"] != 1 or s["followed_target"] < 0:
+            continue
+        t1 = sfe._scene_own(r, a)["T1"]
+        d = _targets_at(s, r, t1)
+        if not d:
+            continue
+        for part in TARGET_PARTS:
+            hits[part][0] += d[part][0]
+            hits[part][1] += d[part][1]
+        if d["followed"][1]:
+            rec_f.append(d["followed"][0] / d["followed"][1])
+        if d["others"][1]:
+            rec_o.append(d["others"][0] / d["others"][1])
+        for _, (share, is_f) in d["per_target"].items():
+            (share_f if is_f else share_o).append(share >= FOUND_SHARE)
+    return {"scenes_with_followed_counted": len(rec_f),
+            "own_T1_recall_followed": sfe._dist_quartiles(rec_f),
+            "own_T1_recall_others": sfe._dist_quartiles(rec_o),
+            "pooled_recall_at_own_T1": {p: {"hit": hits[p][0], "counted": hits[p][1],
+                                            "recall": hits[p][0] / hits[p][1] if hits[p][1] else None}
+                                        for p in TARGET_PARTS},
+            "share_targets_marked_in_half_their_frames": {
+                "followed": float(np.mean(share_f)) if share_f else None, "followed_targets": len(share_f),
+                "others": float(np.mean(share_o)) if share_o else None, "other_targets": len(share_o)}}
+
+
+def _no_residual_view(scenes: list[dict], get) -> dict:
+    """brief_0014 section 6 item 3: visible target-frames in the evaluation region with no score, apart."""
+    n = {"all": [0, 0], "followed": [0, 0], "others": [0, 0]}
+    for s in scenes:
+        r = get(s)
+        if r is None:
+            continue
+        nr = np.asarray(r.get("tf_no_residual", []), dtype=bool)
+        c = np.asarray(r["tf_counted"], dtype=bool)
+        fol = np.asarray(s["tf_followed"], dtype=bool)
+        if nr.size == 0:
+            continue
+        for part, sel in (("all", np.ones_like(fol)), ("followed", fol), ("others", ~fol)):
+            n[part][0] += int((nr & sel).sum())
+            n[part][1] += int(((nr | c) & sel).sum())
+    return {p: {"no_residual": v[0], "in_counted_region": v[1],
+                "share": v[0] / v[1] if v[1] else None} for p, v in n.items()}
+
+
+def _compact_pooled(block: dict) -> dict:
+    """The aggregated block cut to what item 5 needs: the subset-level T_1, recall at it, targets detected, false positives
+    over 6."""
+    t1 = block["thresholds"]["own_group"].get(sfe.T1_KEY) or {}
+    rc = (block["recall"].get("own_group") or {}).get(sfe.T1_KEY) or {}
+    over = block["off_target_marks_per_frame_over_mark_sigma"]
+    return {"scenes": block["scenes"], "frames": block["frames"],
+            "counted_visible_target_frames": block["counted_visible_target_frames"],
+            "T1_own_group": t1.get("threshold"), "recall_at_T1_own_group": rc.get("recall"),
+            "targets_found_at_T1_own_group": block["targets_found_at_T1"].get("own_group"),
+            "off_target_marks_per_frame_over_mark_sigma": {k: over[k].get("total") for k in over},
+            "residual_rms_away_from_truth_sigma": block["residual_rms_away_from_truth_sigma"]}
+
+
+def _arm_view(scenes: list[dict], arm: str, split_thr: dict, a: argparse.Namespace, get) -> tuple[dict, dict]:
+    """Items 1 to 3 for one method over one subset: the per-scene view first, the followed target, no residual;
+    the aggregated block apart.
+
+    Args:
+        scenes: The subset's per-scene records.
+        arm: Method name.
+        split_thr: ``k -> threshold``, the split-level thresholds of this method.
+        a: The script's arguments.
+        get: Maps a scene record to this method's record in it (or None).
+
+    Returns:
+        ``(view, pooled)``: the per-scene view with the followed target and
+        the no-residual count, and the aggregated block of brief_0013 section 6
+        (``score_front_ends._arm_block``) that goes beside it.
+    """
+    view = {"per_scene": sfe._per_scene_view(scenes, a, get), "followed": _followed_view(scenes, a, get),
+            "no_residual": _no_residual_view(scenes, get)}
+    return view, sfe._arm_block(scenes, arm, split_thr, a, get)
+
+
+def groups_by_mode(scenes: list[dict]) -> dict[str, list[dict]]:
+    """Scenes by mode and cloud-layer count (brief_0014 section 6): ``gs_0`` ... ``tr_all``, ``all_all``.
+
+    Also ``tr_cloudy_slower_layer`` and ``tr_cloudy_no_slower_layer``: the
+    target-following cloudy scenes where some layer travels less in the frame than
+    the terrain, and the rest (section 6 item 4; read from the record).
+    """
+    g: dict[str, list[dict]] = {}
+    for m in ("gs", "tr", "all"):
+        for n in ("0", "1", "2", "all"):
+            g[f"{m}_{n}"] = [s for s in scenes if (m == "all" or MODES[s["mode"]] == m)
+                             and (n == "all" or str(s["n_layers"]) == n)]
+    trc = [s for s in scenes if s["mode"] == "tracked" and s["n_layers"] > 0]
+    g["tr_cloudy_slower_layer"] = [s for s in trc if s["slower_layer"]]
+    g["tr_cloudy_no_slower_layer"] = [s for s in trc if not s["slower_layer"]]
+    return {k: v for k, v in g.items() if v}
+
+
+def way_of(arm: str) -> str:
+    """Which alignment a method's residual used: ``measured`` for ``*_measured``, ``frozen`` for ``*_frozen``, else ``pointing``."""
+    if arm.endswith("_measured"):
+        return "measured"
+    if arm.endswith("_frozen"):
+        return "frozen"
+    return "pointing"
+
+
+def _ground_speed_view(scenes: list[dict]) -> dict:
+    """Mean ground speed of the followed targets beside the other targets', target-following present scenes
+    (brief_0014 section 13.3 item 4).
+
+    The speed is the record's ``target_mean_speed``, px/frame over the
+    ground, read by the scorer and not by a method. Every target of the
+    subset's present target-following scenes with a followed target counts once,
+    visible or not.
+
+    Returns:
+        ``{"scenes", "followed": dist, "others": dist}``, each dist the
+        n, min, quartiles, 90th percentile and max over targets.
+    """
+    fol, oth = [], []
+    n = 0
+    for s in scenes:
+        if s["mode"] != "tracked" or s["label"] != 1 or s["followed_target"] < 0:
+            continue
+        n += 1
+        v = s["target_speed"]
+        fol.append(v[s["followed_target"]])
+        oth.extend(x for k, x in enumerate(v) if k != s["followed_target"])
+    return {"scenes": n, "followed": sfe._dist_quartiles(fol), "others": sfe._dist_quartiles(oth)}
+
+
+def _alignment_view(scenes: list[dict]) -> dict:
+    """brief_0014 section 6 item 4: alignment error per scene against the recorded terrain displacement, per way."""
+    out = {}
+    for way in WAYS + ("frozen",):
+        e = [s["alignment"][way]["error_px"]["rms"] for s in scenes if way in s["alignment"]]
+        if not e:
+            continue
+        out[way] = {"scenes": len(e), "error_px_mean_removed": sfe._dist(e),
+                    "error_px_raw": sfe._dist([s["alignment"][way]["error_px"]["raw_rms"] for s in scenes
+                                               if way in s["alignment"]]),
+                    "scenes_under_0.1px": int(sum(x < sfe.ALIGN_GOOD_PX for x in e)),
+                    "scenes_over_1px": int(sum(x > sfe.ALIGN_LOST_PX for x in e))}
+    return out
+
+
+def _cleaning_view(scenes: list[dict]) -> dict:
+    """brief_0014 section 6 item 9: the artifact correction against the record, found, missed and flagged."""
+    cl = [s["cleaning"] for s in scenes]
+    tot = {k: sum(c[k] for c in cl) for k in cl[0]} if cl else {}
+    if tot:
+        tot["hot_missed"] = tot["hot_recorded"] - tot["hot_found"]
+        tot["hits_missed"] = tot["hits_recorded"] - tot["hits_found"]
+        n_vis = sum(len(s["tf_t"]) for s in scenes)
+        tot["share_visible_target_frames_with_replaced_within_1px"] = (
+            tot["visible_target_frames_with_replaced_within_1px"] / n_vis) if n_vis else None
+    return tot
+
+
+def _arms_of(scenes: list[dict]) -> list[str]:
+    """Every method name present in any scene, in a fixed order."""
+    names = {k for s in scenes for k in s["arms"]}
+    order = ["R0", "R1", "R2", "R2p"] + [f"{b}{x}" for x in ("", "_measured", "_frozen", "_lined") for b in ARMS]
+    return [n for n in order if n in names] + sorted(names - set(order))
+
+
+def _arm_groups(arm: str, groups: dict[str, list[dict]]) -> dict[str, list[dict]]:
+    """The subsets a method is reported on: a method run in one mode only is not repeated under ``all_*``."""
+    if arm == "R2p" or arm.endswith("_measured"):
+        keep = lambda g: g.startswith("tr_")                                   # noqa: E731
+    elif arm.endswith(("_frozen", "_lined")):
+        keep = lambda g: g.startswith("gs_")                                   # noqa: E731
+    else:
+        keep = lambda g: True                                                  # noqa: E731
+    return {g: [s for s in sc if arm in s["arms"]] for g, sc in groups.items() if keep(g)
+            and any(arm in s["arms"] for s in sc)}
+
+
+def summarize(scenes: list[dict], a: argparse.Namespace) -> tuple[dict, dict, dict]:
+    """The split's three JSONs: the per-scene view and the pieces; the aggregated blocks; item 5 by alignment error.
+
+    Returns:
+        ``(main, pooled, by_alignment)``. ``main`` holds items 1 to 3 per method
+        and subset (per-scene view, followed target, no residual), items 4, 7,
+        9 and 10; ``pooled`` the aggregated blocks that go beside item 1;
+        ``by_alignment`` item 5. Three files keep each under the size of a
+        committed result file (conventions 8.2).
+    """
+    groups = groups_by_mode(scenes)
+    arms = _arms_of(scenes)
+    main: dict = {"scenes": len(scenes), "groups": {g: len(sc) for g, sc in groups.items()}, "arms": {}}
+    pooled: dict = {"scenes": len(scenes), "arms": {}}
+    by_al: dict = {"scenes": len(scenes), "arms": {}}
+    for arm in arms:
+        get = (lambda s, arm=arm: s["arms"].get(arm))
+        split_thr = sfe._split_thresholds([s for s in scenes if arm in s["arms"]], get, a)
+        main["arms"][arm], pooled["arms"][arm] = {}, {}
+        for g, sc in _arm_groups(arm, groups).items():
+            main["arms"][arm][g], pooled["arms"][arm][g] = _arm_view(sc, arm, split_thr, a, get)
+        # Item 5: items 1 to 4 grouped by the scene's alignment error in the variant's own way.
+        if arm[:2] in ARMS and not arm.endswith(("_frozen", "_lined")):
+            way = way_of(arm)
+            by: dict = {}
+            for g, sc in _arm_groups(arm, groups).items():
+                if not (g.endswith(("_1", "_2", "_all")) or g.startswith("tr_cloudy")):
+                    continue
+                sc = [s for s in sc if way in s["alignment"]]
+                for nm, sel in ((f"align_under_{sfe.ALIGN_GOOD_PX:g}", lambda e: e < sfe.ALIGN_GOOD_PX),
+                                (f"align_over_{sfe.ALIGN_LOST_PX:g}", lambda e: e > sfe.ALIGN_LOST_PX)):
+                    sub = [s for s in sc if sel(s["alignment"][way]["error_px"]["rms"])]
+                    if sub:
+                        view, block = _arm_view(sub, arm, split_thr, a, get)
+                        by[f"{g}_{nm}"] = {**view, "pooled": _compact_pooled(block),
+                                           "alignment": _alignment_view(sub).get(way)}
+            by_al["arms"][arm] = by
+    main["alignment"] = {g: _alignment_view(sc) for g, sc in groups.items()}
+    main["cleaning"] = {g: _cleaning_view(sc) for g, sc in groups.items()}
+    main["target_ground_speed"] = {g: _ground_speed_view(sc) for g, sc in groups.items() if g.startswith("tr_")}
+    # Item 7: nothing moved for ground-stabilized scenes.
+    fc = [s["frozen_check"] for s in scenes if s.get("frozen_check")]
+    main["frozen_check"] = {
+        "scenes": len(fc), "tolerance_counts": A1_FROZEN_TOLERANCE_COUNTS,
+        "a1_max_abs_diff_counts": max((c["a1_max_abs_diff_counts"] or 0.0) for c in fc) if fc else None,
+        "a1_scenes_over_tolerance": sum((c["a1_max_abs_diff_counts"] or 0.0) > A1_FROZEN_TOLERANCE_COUNTS
+                                        for c in fc),
+        "a1_valid_differs_voxels": sum(c["a1_valid_differs_voxels"] for c in fc),
+        "a1_voxels_both": sum(c["a1_voxels_both"] for c in fc),
+        "shifts_max_abs_diff_px": max(c["shifts_max_abs_diff_px"] for c in fc) if fc else None}
+    # Item 10: cost, seconds per scene on one core, at the run's worker count.
+    main["seconds_per_scene"] = {"workers": a.workers}
+    for m in ("gs", "tr"):
+        sc = [s for s in scenes if MODES[s["mode"]] == m]
+        keys = sorted({k for s in sc for k in s["seconds"]})
+        main["seconds_per_scene"][m] = {k: sfe._dist([s["seconds"].get(k) for s in sc]) for k in keys}
+    main["peak_rss_mib_max"] = max(s["peak_rss_mib"] for s in scenes) if scenes else None
+    return main, pooled, by_al
+
+
+def _kept(scenes: list[dict], arm: str, a: argparse.Namespace) -> dict:
+    """Kept (brief_0013 item 6): the method's score at a target over its own light's score, where that light scores >= kept_sigma.
+
+    Medians over target-frames: all, by the target's mean ground speed, and
+    for the followed target and the others apart.
+    """
+    ratios, speeds, fol = [], [], []
+    for s in scenes:
+        bd = s.get("breakdown", {})
+        if not bd.get("render_byte_equal") or "light_score_mf" not in bd:
+            continue
+        r = s["arms"].get(arm) or bd.get("exact", {}).get(arm)
+        if r is None or "tf_near_score" not in r:
+            continue
+        light = _arr(bd["light_score_r0"] if arm == "R0" else bd["light_score_mf"])
+        sc = _arr(r["tf_near_score"])
+        sel = np.isfinite(light) & (light >= a.kept_sigma) & np.isfinite(sc)
+        ratios.append(sc[sel] / light[sel])
+        tg = np.asarray(s["tf_target"], dtype=int)[sel]
+        speeds.append(np.asarray(s["target_speed"], dtype=float)[tg] if tg.size else np.zeros(0))
+        fol.append(np.asarray(s["tf_followed"], dtype=bool)[sel])
+    if not ratios:
+        return {"target_frames": 0}
+    r, v, f = np.concatenate(ratios), np.concatenate(speeds), np.concatenate(fol)
+
+    def med(sel: np.ndarray) -> dict:
+        """Count and median of the kept ratios selected by a bool mask."""
+        return {"target_frames": int(sel.sum()), "median": float(np.median(r[sel])) if sel.any() else None}
+
+    out = {"all": med(np.ones(r.size, dtype=bool)), "followed": med(f), "others": med(~f)}
+    edges = (-np.inf,) + sfe.SPEED_BINS + (np.inf,)
+    for nm, lo, hi in zip(["speed_under_0.5", "speed_0.5_to_1.0", "speed_over_1.0"], edges[:-1], edges[1:]):
+        out[nm] = med((v >= lo) & (v < hi))
+        out[nm + "_others"] = med((v >= lo) & (v < hi) & ~f)
+    return out
+
+
+def summarize_breakdown(scenes: list[dict], a: argparse.Namespace) -> dict:
+    """The breakdown JSON (item 8): render check, kept by speed and the followed target apart, the oracle-alignment runs scored."""
+    bd = [s for s in scenes if "breakdown" in s]
+    groups = groups_by_mode(bd)
+    out: dict = {"scenes": len(bd), "groups": {g: len(sc) for g, sc in groups.items()},
+                 "render_byte_equal": sum(s["breakdown"]["render_byte_equal"] for s in bd), "kept": {},
+                 "exact": {}}
+    exact = [] if getattr(a, "pointing_only", False) else [f"{n}_exact" for n in EXACT_ARMS]
+    arms = _arms_of(bd) + exact
+    for g, sc in groups.items():
+        out["kept"][g] = {arm: _kept(sc, arm, a) for arm in arms if not arm.endswith(("_frozen", "_lined"))}
+    for arm in exact:
+        get = (lambda s, arm=arm: s.get("breakdown", {}).get("exact", {}).get(arm))
+        have = [s for s in bd if get(s) is not None]
+        split_thr = sfe._split_thresholds(have, get, a)
+        out["exact"][arm] = {}
+        for g, sc in groups.items():
+            sc = [s for s in sc if get(s) is not None]
+            if sc:
+                view, block = _arm_view(sc, arm, split_thr, a, get)
+                out["exact"][arm][g] = {**view, "pooled": _compact_pooled(block)}
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Running
+# ---------------------------------------------------------------------------
+
+def rounded(x, digits: int = SIGNIFICANT_DIGITS):
+    """A JSON-ready structure with every float rounded to ``digits`` significant digits (ints and None kept)."""
+    if isinstance(x, float):
+        return float(f"{x:.{digits}g}") if np.isfinite(x) else None
+    if isinstance(x, dict):
+        return {k: rounded(v, digits) for k, v in x.items()}
+    if isinstance(x, (list, tuple)):
+        return [rounded(v, digits) for v in x]
+    return x
+
+
+def _run(job: tuple) -> dict:
+    """One job in a worker (picklable entry point)."""
+    return score_scene(job)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """The script's arguments, apart from ``main`` so a test can build them."""
+    p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    p.add_argument("--data-dir", required=True)
+    p.add_argument("--indices", required=True, help="Scene indices, e.g. 0-599.")
+    p.add_argument("--breakdown-indices", default="", help="Indices that also get item 8, e.g. 0-119.")
+    p.add_argument("--split", required=True, help="Name of the split, used for the output file names.")
+    p.add_argument("--out-dir", required=True)
+    p.add_argument("--workers", type=int, default=1,
+                   help="Worker processes; at most the CPUs in this process's affinity mask.")
+    p.add_argument("--arms", nargs="+", default=list(ARMS), help="Method variants of the front-end table to run (section 5).")
+    p.add_argument("--one-frame-config", default=str(REPO / "configs/gate/one_frame_contrast.yaml"))
+    p.add_argument("--median-config", default=str(REPO / "configs/gate/registered_median.yaml"))
+    p.add_argument("--front-end-config", default=str(REPO / "configs/gate/front_end_arms.yaml"))
+    p.add_argument("--cleaning-config", default=str(REPO / "configs/gate/sensor_artifacts.yaml"))
+    p.add_argument("--alignment-config", default=str(REPO / "configs/gate/terrain_alignment.yaml"))
+    p.add_argument("--predictor-config", default=str(REPO / "configs/gate/scene_predictor.yaml"))
+    p.add_argument("--dataset-config", default=None,
+                   help="Read by the scorer only, to render breakdown scenes with their parts.")
+    p.add_argument("--match-radius-px", type=float, default=2.0, help="brief_0013 section 6.")
+    p.add_argument("--peak-radius-px", type=int, default=2, help="brief_0013 section 6.")
+    p.add_argument("--edge-px", type=float, default=12.0, help="brief_0013 section 6.")
+    p.add_argument("--floor", type=float, default=2.0, help="Lowest candidate detection kept in the histograms, sigma.")
+    p.add_argument("--bin-width", type=float, default=0.1, help="Histogram bin width, sigma.")
+    p.add_argument("--rates", type=float, nargs="+", default=[0.1, 1.0, 10.0],
+                   help="False positives a frame of the thresholds T_k.")
+    p.add_argument("--mark-sigma", type=float, default=6.0, help="False positives scoring this or more, by kind.")
+    p.add_argument("--cell-px", type=int, default=64, help="Cell of the absent-scene positive predictions, px.")
+    p.add_argument("--truth-guard-px", type=int, default=2, help="Ground truth grown by this for the residual RMS, px.")
+    p.add_argument("--near-px", type=float, default=1.0, help="Score at a target: maximum within this radius, px.")
+    p.add_argument("--kept-sigma", type=float, default=6.0, help="Kept over target-frames whose light scores this or more.")
+    p.add_argument("--slow-cloud-px-per-frame", type=float, default=0.25, help="Kept for score_front_ends' helpers.")
+    p.add_argument("--pointing-only", action="store_true",
+                   help="The alignment from the pointing path alone: no alignment measured from the image, "
+                        "frozen or lined comparison, or oracle-alignment runs (brief_0014 section 13.3 item 2).")
+    p.add_argument("--residual-out", default=None,
+                   help="Also write the residuals of --residual-arms, aligned from the pointing path, sensor's frame, "
+                        "under this dataset folder (localizer.gate.residual_dataset; brief_0014 section 8 step 3).")
+    p.add_argument("--residual-arms", nargs="+", default=["A1", "A3"],
+                   help="Method variants whose residuals --residual-out writes (the owner's choice of 2026-11-26).")
+    p.add_argument("--residual-commit", default=None,
+                   help="Commit the residuals are written from, stored in each record; required with --residual-out.")
+    p.add_argument("--frozen-commit", default=None,
+                   help="Commit the method code was frozen at, stored in each record; required with --residual-out.")
+    p.add_argument("--summarize-only", action="store_true", help="Aggregate what the checkpoint holds; run nothing.")
+    p.add_argument("--overwrite", action="store_true", help="With --summarize-only, replace existing aggregated files.")
+    return p
+
+
+def main() -> None:
+    """Score a folder of layered_v2 scenes with every method and way, and write the per-scene file and the aggregated JSONs."""
+    a = build_parser().parse_args()
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    n_cpu = len(os.sched_getaffinity(0))
+    if not 1 <= a.workers <= n_cpu:
+        raise SystemExit(f"--workers must be in [1, {n_cpu}] (the CPUs in this process's affinity mask)")
+    table = [s.name for s in fe.load_config(a.front_end_config).arms]
+    if any(x not in table for x in a.arms):
+        raise SystemExit(f"--arms {a.arms}: not all in the table of method variants {table}")
+    if a.residual_out and not a.summarize_only:
+        if not (a.residual_commit and a.frozen_commit):
+            raise SystemExit("--residual-out needs --residual-commit and --frozen-commit")
+        bad = [x for x in a.residual_arms if x not in a.arms]
+        if bad or not a.residual_arms:
+            raise SystemExit(f"--residual-arms {a.residual_arms}: {bad} not among --arms {a.arms}")
+    data_dir = Path(a.data_dir)
+    out_dir = Path(a.out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    idxs = sfe._parse_indices(a.indices)
+    bset = set(sfe._parse_indices(a.breakdown_indices))
+    labels = {}
+    for i in idxs:
+        hits = list((data_dir / "scene_meta").glob(f"vid{i}_*.npz"))
+        if len(hits) != 1:
+            raise SystemExit(f"scene {i}: expected one record under {data_dir / 'scene_meta'}, found {len(hits)}")
+        labels[i] = int(hits[0].stem.split("_")[1])
+    if a.summarize_only and not a.overwrite:
+        targets = [out_dir / f"{a.split}{x}.json" for x in ("", "_pooled", "_by_alignment")] + (
+            [out_dir / f"{a.split}_breakdown.json"] if bset else [])
+        exists = [str(t) for t in targets if t.exists()]
+        if exists:
+            raise SystemExit(f"--summarize-only would replace {exists}; pass --overwrite or another --split")
+    ck = out_dir / "per_scene.jsonl"
+    done = sfe._read_done(ck)
+    ad = dict(vars(a))
+    # Breakdown scenes first: they are the slowest, so the pool's tail is short.
+    todo = sorted((i for i in idxs if i not in done), key=lambda i: (i not in bset, i))
+    logger.info("%d scenes, %d already done, %d to run on %d workers (%d with the breakdown)",
+                len(idxs), len([i for i in idxs if i in done]), len(todo), a.workers,
+                len([i for i in todo if i in bset]))
+    if todo and not a.summarize_only:
+        jobs = [(str(data_dir), i, labels[i], i in bset, ad) for i in todo]
+        t0 = last = time.perf_counter()
+        with open(ck, "a") as fh, Pool(a.workers, maxtasksperchild=8) as pool:
+            for n, r in enumerate(pool.imap_unordered(_run, jobs), 1):
+                fh.write(json.dumps(r) + "\n")
+                fh.flush()
+                done[r["idx"]] = r
+                if "breakdown" in r and not r["breakdown"]["render_byte_equal"]:
+                    logger.error("scene %d: rendered volume is not byte-equal to the stored one", r["idx"])
+                fc = r.get("frozen_check")
+                if fc and (fc["a1_max_abs_diff_counts"] or 0.0) > A1_FROZEN_TOLERANCE_COUNTS:
+                    logger.error("scene %d: A1 differs from the frozen front end's by %.6g counts",
+                                 r["idx"], fc["a1_max_abs_diff_counts"])
+                now = time.perf_counter()
+                if now - last >= sfe.PROGRESS_SECONDS or n == len(todo):
+                    last = now
+                    logger.info("%d/%d, wall %.0f s, eta %.0f s", n, len(todo), now - t0,
+                                (now - t0) / n * (len(todo) - n))
+    scenes = [done[i] for i in idxs if i in done]
+    main_json, pooled, by_al = summarize(scenes, a)
+    main_json["args"] = {k: v for k, v in ad.items() if k not in ("summarize_only", "overwrite")}
+    main_json["pointing_only"] = bool(a.pointing_only)
+    for d in (main_json, pooled, by_al):
+        d["indices"] = a.indices
+    for name, d in ((a.split, main_json), (f"{a.split}_pooled", pooled), (f"{a.split}_by_alignment", by_al)):
+        (out_dir / f"{name}.json").write_text(json.dumps(rounded(d), indent=1))
+    if bset:
+        bsum = summarize_breakdown([s for s in scenes if s["idx"] in bset], a)
+        bsum["indices"] = a.breakdown_indices
+        (out_dir / f"{a.split}_breakdown.json").write_text(json.dumps(rounded(bsum), indent=1))
+    logger.info("wrote %s", out_dir)
+
+
+if __name__ == "__main__":
+    main()

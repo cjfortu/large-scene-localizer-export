@@ -138,8 +138,9 @@ def selective_scan_sequential(
 class Mamba(nn.Module):
     """Pure-PyTorch Mamba v1 block, parameter-compatible with ``mamba_ssm.Mamba``.
 
-    Necessary so Stage 1 gate checkpoints that contain ``mamba_ssm.Mamba``
-    submodules can be loaded and run without the ``mamba_ssm`` CUDA kernels.
+    Necessary so checkpoints of the Stage 1 region-proposal model that contain
+    ``mamba_ssm.Mamba`` submodules can be loaded and run without the
+    ``mamba_ssm`` CUDA kernels.
     Submodules and parameters (``in_proj``, ``conv1d``, ``act``, ``x_proj``,
     ``dt_proj``, ``A_log``, ``D``, ``out_proj``) have the same names, shapes
     and registration order as the original, so ``state_dict`` keys match

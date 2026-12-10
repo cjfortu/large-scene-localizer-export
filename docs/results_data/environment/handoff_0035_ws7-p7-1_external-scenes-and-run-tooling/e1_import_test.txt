@@ -1,0 +1,15 @@
+# E1: Stage 3 path imports without the compiled kernels
+commit base: 04f0d39efaa7e38168b7d208bb08501fedb48611; env localizer; mamba_ssm 2.3.2.post1 installed in this env
+Wed Dec  9 10:58:36 AM EST 2026
+PASSED tests/segmenter/test_stage3_without_kernels.py::test_stage3_modules_do_not_load_kernels
+PASSED tests/segmenter/test_stage3_without_kernels.py::test_stage3_scripts_do_not_load_kernels[scripts/segmenter/train_chips.py]
+PASSED tests/segmenter/test_stage3_without_kernels.py::test_stage3_scripts_do_not_load_kernels[scripts/segmenter/score_chips.py]
+PASSED tests/segmenter/test_stage3_without_kernels.py::test_stage3_scripts_do_not_load_kernels[scripts/segmenter/pos_weight.py]
+PASSED tests/segmenter/test_stage3_without_kernels.py::test_stage3_scripts_do_not_load_kernels[scripts/data/write_front_end_residuals.py]
+PASSED tests/segmenter/test_stage3_without_kernels.py::test_stage3_scripts_do_not_load_kernels[scripts/data/cut_layered_chips.py]
+PASSED tests/segmenter/test_stage3_without_kernels.py::test_stage3_scripts_do_not_load_kernels[scripts/data/cut_residual_chips.py]
+PASSED tests/segmenter/test_stage3_without_kernels.py::test_stage3_scripts_do_not_load_kernels[scripts/data/cut_training_chips.py]
+PASSED tests/segmenter/test_stage3_without_kernels.py::test_stage3_scripts_do_not_load_kernels[scripts/data/score_layered_chips.py]
+PASSED tests/segmenter/test_stage3_without_kernels.py::test_stage3_path_imports_with_kernels_absent
+============================== 10 passed in 6.49s ==============================
+negative control: importing localizer.gate.model in a fresh interpreter loads causal_conv1d, mamba_ssm, selective_scan_cuda and localizer.gate.blocks; with the kernels blocked it still loads localizer.gate.blocks (mamba_ref fallback), which the test's assertion would catch.

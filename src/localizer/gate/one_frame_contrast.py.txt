@@ -1,0 +1,389 @@
+"""One-frame local-contrast detector: a non-learned baseline.
+
+The baseline looks at each frame alone. Per pixel it takes a weighted mean of the
+neighbourhood with the PSF as the weight (a matched filter for a point at the
+pixel centre), subtracts the mean of a ring around it (the local background),
+and divides by the standard deviation that read noise alone gives that
+difference. The result is a score in units of read-noise sigma: pure read noise
+scores with unit standard deviation, a constant or linear background scores 0,
+and a point source scores its matched-filter signal-to-noise ratio.
+
+It exists as one of the two non-learned baselines of the layered-scene dataset
+(spec_0002, D13). A dataset meant to test the use of time is accepted only when
+a baseline without that capability fails on it: this baseline must score a target no
+differently from the terrain's own point-like texture. Its numbers are the floor
+every later stage is read against.
+
+Per D14 the baseline is told only sensor facts: the PSF width and the read noise.
+Nothing about the scene (velocities, layers, brightness) enters it.
+
+Arrays follow the dataset's axis order ``(T, H, W)``: frames x rows x columns.
+Pixel centres sit at integer coordinates, so pixel ``(i, j)`` covers
+``[i - 0.5, i + 0.5] x [j - 0.5, j + 0.5]``.
+
+This module imports NumPy, SciPy and PyYAML and nothing else from the package.
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass, fields
+from pathlib import Path
+
+import numpy as np
+import yaml
+from scipy import fft as sp_fft
+from scipy import ndimage, special
+
+# Ratio of a Gaussian's sigma to its full width at half maximum,
+# sigma = FWHM / (2 sqrt(2 ln 2)).
+FWHM_TO_SIGMA = 1.0 / (2.0 * math.sqrt(2.0 * math.log(2.0)))
+
+
+# ---------------------------------------------------------------------------
+# Configuration
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class OneFrameContrastConfig:
+    """Values of the one-frame baseline, loaded from YAML.
+
+    Every field is required, so the YAML file is the only place a value is set
+    (``configs/gate/one_frame_contrast.yaml`` carries the reasons). A bad
+    value raises at construction, naming the field and what was expected.
+
+    Attributes:
+        psf_fwhm_px: Full width at half maximum of the Gaussian PSF, in pixels.
+            A sensor fact.
+        read_noise_counts: Standard deviation of the white Gaussian read
+            noise, in counts. A sensor fact.
+        inner_radius_px: Inner radius of the background ring, in pixels, > 0.
+        outer_radius_px: Outer radius of the background ring, in pixels,
+            > ``inner_radius_px``. Also sets the kernel's half-size,
+            ``ceil(outer_radius_px)``.
+        peak_radius_px: Half-size of the square window over which a peak must
+            be the maximum, in pixels, int >= 0. The window is
+            ``(2 r + 1) x (2 r + 1)``.
+        peak_floor: Lowest score a peak may have, in read-noise sigma.
+    """
+
+    psf_fwhm_px: float
+    read_noise_counts: float
+    inner_radius_px: float
+    outer_radius_px: float
+    peak_radius_px: int
+    peak_floor: float
+
+    def __post_init__(self) -> None:
+        """Validate every field so a bad config fails at load, not mid-run."""
+        for name in ("psf_fwhm_px", "read_noise_counts", "inner_radius_px", "outer_radius_px"):
+            value = getattr(self, name)
+            if not _is_real(value) or not math.isfinite(value) or value <= 0:
+                raise ValueError(f"{name} must be a finite number > 0 (pixels or counts); "
+                                 f"got {value!r}")
+        if self.inner_radius_px >= self.outer_radius_px:
+            raise ValueError(
+                f"inner_radius_px must be < outer_radius_px; got inner_radius_px="
+                f"{self.inner_radius_px!r}, outer_radius_px={self.outer_radius_px!r}")
+        if not _is_int(self.peak_radius_px) or self.peak_radius_px < 0:
+            raise ValueError(f"peak_radius_px must be an int >= 0 (pixels); "
+                             f"got {self.peak_radius_px!r}")
+        if not _is_real(self.peak_floor) or not math.isfinite(self.peak_floor):
+            raise ValueError(f"peak_floor must be a finite number (read-noise sigma); "
+                             f"got {self.peak_floor!r}")
+
+    @property
+    def psf_sigma_px(self) -> float:
+        """Gaussian sigma of the PSF, in pixels, from its FWHM."""
+        return self.psf_fwhm_px * FWHM_TO_SIGMA
+
+    @classmethod
+    def from_mapping(cls, mapping: dict) -> "OneFrameContrastConfig":
+        """Build a config from a mapping that holds exactly the dataclass's keys.
+
+        Args:
+            mapping: One entry per field. A missing or unknown key raises and
+                names the key.
+
+        Returns:
+            The validated config.
+        """
+        _check_keys(cls, mapping, "one-frame contrast")
+        return cls(**{f.name: mapping[f.name] for f in fields(cls)})
+
+
+def load_config(path: str | Path) -> OneFrameContrastConfig:
+    """Load a one-frame contrast config from a YAML file.
+
+    Args:
+        path: YAML file whose top level is a mapping with exactly the fields
+            of ``OneFrameContrastConfig``.
+
+    Returns:
+        The validated config.
+    """
+    with open(path) as f:
+        doc = yaml.safe_load(f)
+    if not isinstance(doc, dict):
+        raise ValueError(f"{path}: top level must be a mapping; got {type(doc).__name__}")
+    return OneFrameContrastConfig.from_mapping(doc)
+
+
+def _is_real(value: object) -> bool:
+    """True for an int or float that is not a bool."""
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _is_scalar(value: object) -> bool:
+    """True for a Python or NumPy real number that is not a bool."""
+    return _is_real(value) or isinstance(value, (np.integer, np.floating))
+
+
+def _is_int(value: object) -> bool:
+    """True for an int that is not a bool."""
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _check_keys(cls: type, mapping: dict, what: str) -> None:
+    """Raise unless ``mapping`` has exactly the field names of dataclass ``cls``.
+
+    Args:
+        cls: The config dataclass.
+        mapping: The parsed YAML mapping.
+        what: Name of the config, for the error message.
+    """
+    if not isinstance(mapping, dict):
+        raise ValueError(f"{what} config must be a mapping; got {type(mapping).__name__}")
+    names = {f.name for f in fields(cls)}
+    given = set(mapping)
+    if given != names:
+        raise ValueError(
+            f"{what} config keys must be exactly {sorted(names)}; "
+            f"missing {sorted(names - given)}, unknown {sorted(given - names, key=str)}")
+
+
+# ---------------------------------------------------------------------------
+# The kernel and the score
+# ---------------------------------------------------------------------------
+
+def psf_kernel(sigma_px: float, half_size: int) -> np.ndarray:
+    """Pixel-integrated Gaussian PSF of a point at a pixel centre, sum 1.
+
+    Each tap is the integral of a Gaussian of the given sigma over one square
+    pixel, so the kernel is the footprint a point source at the centre pixel
+    leaves on the sensor. That footprint is the matched filter for such a
+    point under white noise. A Gaussian sampled at pixel centres instead
+    would overweight the centre pixel by 12 percent at FWHM 2 px.
+
+    Args:
+        sigma_px: Gaussian sigma, in pixels, > 0.
+        half_size: Half-size of the square support, in pixels, int >= 0.
+
+    Returns:
+        Kernel of shape ``(2 h + 1, 2 h + 1)``, axis order rows x columns,
+        float64, normalized to sum 1 over its support.
+    """
+    r = np.arange(-half_size, half_size + 1, dtype=np.float64)
+    scale = sigma_px * math.sqrt(2.0)
+    # Fraction of a 1D Gaussian that falls in [r - 0.5, r + 0.5]; the 2D
+    # pixel integral of a separable Gaussian is the outer product.
+    g1 = 0.5 * (special.erf((r + 0.5) / scale) - special.erf((r - 0.5) / scale))
+    g = np.outer(g1, g1)
+    return g / g.sum()
+
+
+def contrast_kernel(config: OneFrameContrastConfig) -> np.ndarray:
+    """Combined kernel: PSF-weighted mean minus the mean over the ring.
+
+    The kernel sums to 0, so a constant background scores 0, and it is
+    symmetric under a half-turn, so a linear ramp scores 0 as well (its first
+    moment vanishes). A point at the centre pixel is weighted by the PSF.
+
+    Args:
+        config: Baseline config; uses ``psf_fwhm_px``, ``inner_radius_px`` and
+            ``outer_radius_px``.
+
+    Returns:
+        Kernel ``k`` of shape ``(2 h + 1, 2 h + 1)`` with
+        ``h = ceil(outer_radius_px)``, axis order rows x columns, float64.
+    """
+    half = int(math.ceil(config.outer_radius_px))
+    psf = psf_kernel(config.psf_sigma_px, half)
+    r = np.arange(-half, half + 1, dtype=np.float64)
+    rr = np.hypot(r[:, None], r[None, :])
+    ring = (rr >= config.inner_radius_px) & (rr <= config.outer_radius_px)
+    if not ring.any():
+        raise ValueError(
+            f"the ring inner_radius_px={config.inner_radius_px!r} <= r <= "
+            f"outer_radius_px={config.outer_radius_px!r} holds no pixel centre")
+    return psf - ring / ring.sum()
+
+
+def as_volume(volume: np.ndarray) -> np.ndarray:
+    """Check a frame volume and return it as float64.
+
+    Args:
+        volume: Frames, axis order ``(T, H, W)``, counts. Any real numeric
+            dtype (the dataset stores uint16). Must be finite.
+
+    Returns:
+        The same values as a float64 array of shape ``(T, H, W)``.
+    """
+    v = np.asarray(volume)
+    if v.ndim != 3:
+        raise ValueError(f"volume must be 3D (T, H, W); got shape {v.shape}")
+    if v.dtype == bool or not (np.issubdtype(v.dtype, np.integer)
+                               or np.issubdtype(v.dtype, np.floating)):
+        raise ValueError(f"volume must hold real numbers (counts); got dtype {v.dtype}")
+    if min(v.shape) < 1:
+        raise ValueError(f"volume must be non-empty on every axis; got shape {v.shape}")
+    v = v.astype(np.float64, copy=False)
+    if not np.isfinite(v).all():
+        raise ValueError("volume holds non-finite values; counts must be finite")
+    return v
+
+
+def contrast_score(volume: np.ndarray, config: OneFrameContrastConfig) -> np.ndarray:
+    """Per-frame local-contrast score in units of read-noise sigma.
+
+    For every pixel of every frame, ``score = (k * frame) / (read_noise * ||k||_2)``
+    where ``k`` is ``contrast_kernel(config)`` and ``*`` is 2D convolution
+    within the frame. White read noise of sigma ``read_noise_counts`` gives a
+    score of mean 0 and standard deviation 1 away from the border; a constant
+    or linear background gives 0; a point of flux ``A`` at a pixel centre gives
+    ``A * <psf, k> / (read_noise * ||k||_2)``.
+
+    Boundary: frames are extended by reflection about the edge, the last pixel
+    repeated (``scipy.ndimage`` mode ``reflect``). Within ``ceil(outer_radius_px)``
+    pixels of an edge the kernel sees mirrored pixels, so the noise there is
+    no longer exactly unit-variance and a ramp no longer cancels exactly.
+
+    The convolution is done in the Fourier domain on all frames at once; the
+    padded size leaves no circular wrap in the cropped output.
+
+    Args:
+        volume: Frames, axis order ``(T, H, W)``, counts, any real dtype.
+        config: Baseline config.
+
+    Returns:
+        Score, float32, shape ``(T, H, W)``, read-noise sigma.
+    """
+    v = as_volume(volume)
+    k = contrast_kernel(config)
+    half = k.shape[0] // 2
+    _, h, w = v.shape
+    padded = np.pad(v, ((0, 0), (half, half), (half, half)), mode="symmetric")
+    shape = (sp_fft.next_fast_len(h + 2 * half, real=True),
+             sp_fft.next_fast_len(w + 2 * half, real=True))
+    spec = sp_fft.rfft2(padded, s=shape, axes=(1, 2))
+    spec *= sp_fft.rfft2(k, s=shape)
+    full = sp_fft.irfft2(spec, s=shape, axes=(1, 2))
+    # A kernel stored from index 0 delays the output by its half-size, and the
+    # padding adds another half-size, so the frame's pixel (0, 0) lands at
+    # (2 h, 2 h). Indices [2 h, 2 h + H) read padded pixels [0, H + 2 h) only,
+    # so no wrapped value enters.
+    conv = full[:, 2 * half:2 * half + h, 2 * half:2 * half + w]
+    sigma_score = config.read_noise_counts * float(np.sqrt(np.sum(k * k)))
+    return (conv / sigma_score).astype(np.float32)
+
+
+# ---------------------------------------------------------------------------
+# Peaks and look-ups
+# ---------------------------------------------------------------------------
+
+def find_peaks(score: np.ndarray, floor: float, radius_px: int) -> dict[str, np.ndarray]:
+    """Local maxima of a score volume, within each frame, at or above a floor.
+
+    A pixel is a peak when its score is the maximum of the
+    ``(2 r + 1) x (2 r + 1)`` window centred on it in its own frame and is at
+    least ``floor``. Pixels outside the frame do not compete (the window is
+    cut at the edge). Two equal values inside one window are both peaks; on a
+    float score of noisy data such ties do not occur in practice. NaN scores
+    are treated as minus infinity: never a peak and never suppressing a
+    neighbour, so a residual with undefined pixels can be searched directly.
+
+    Args:
+        score: Score, axis order ``(T, H, W)``, any real dtype.
+        floor: Lowest peak value, in the score's units.
+        radius_px: Window half-size, in pixels, int >= 0. 0 returns every
+            pixel at or above the floor.
+
+    Returns:
+        Dict with ``t``, ``y``, ``x`` (int64 arrays of frame, row and column
+        index, shape ``(N,)``) and ``value`` (float64 scores, shape ``(N,)``),
+        sorted by ``t``, then ``y``, then ``x``.
+    """
+    s = np.asarray(score)
+    if s.ndim != 3:
+        raise ValueError(f"score must be 3D (T, H, W); got shape {s.shape}")
+    if not _is_int(radius_px) or radius_px < 0:
+        raise ValueError(f"radius_px must be an int >= 0 (pixels); got {radius_px!r}")
+    if not _is_scalar(floor) or not math.isfinite(floor):
+        raise ValueError(f"floor must be a finite number; got {floor!r}")
+    s = np.where(np.isnan(s), -np.inf, s.astype(np.float64, copy=False))
+    size = 2 * radius_px + 1
+    local_max = ndimage.maximum_filter(s, size=(1, size, size), mode="constant", cval=-np.inf)
+    t, y, x = np.nonzero((s == local_max) & (s >= floor))
+    # np.nonzero walks the array in C order, which is the (t, y, x) sort.
+    return {"t": t.astype(np.int64), "y": y.astype(np.int64), "x": x.astype(np.int64),
+            "value": s[t, y, x]}
+
+
+def max_near(score: np.ndarray, t: np.ndarray, y: np.ndarray, x: np.ndarray,
+             radius_px: float) -> np.ndarray:
+    """Maximum score within a disc around each query point, in its frame.
+
+    For query ``q`` the disc is centred at sub-pixel position
+    ``(y[q], x[q])`` in frame ``t[q]`` and holds the pixels whose centres lie
+    at a distance <= ``radius_px`` from it. It answers "did the score rise
+    near this target", which a single-pixel look-up misses when the target
+    sits between pixel centres.
+
+    Args:
+        score: Score, axis order ``(T, H, W)``. NaN entries are skipped.
+        t: Frame index per query, integer-valued, shape ``(Q,)``, each in
+            ``[0, T)``.
+        y: Row per query, pixels, sub-pixel, shape ``(Q,)``.
+        x: Column per query, pixels, sub-pixel, shape ``(Q,)``.
+        radius_px: Disc radius, in pixels, >= 0.
+
+    Returns:
+        Maximum per query, float64, shape ``(Q,)``. NaN where the disc holds
+        no pixel inside the frame (or only NaN scores).
+    """
+    s = np.asarray(score)
+    if s.ndim != 3:
+        raise ValueError(f"score must be 3D (T, H, W); got shape {s.shape}")
+    if not _is_scalar(radius_px) or not math.isfinite(radius_px) or radius_px < 0:
+        raise ValueError(f"radius_px must be a finite number >= 0 (pixels); got {radius_px!r}")
+    tq = np.atleast_1d(np.asarray(t))
+    yq = np.atleast_1d(np.asarray(y, dtype=np.float64))
+    xq = np.atleast_1d(np.asarray(x, dtype=np.float64))
+    if not (tq.ndim == yq.ndim == xq.ndim == 1 and tq.shape == yq.shape == xq.shape):
+        raise ValueError(f"t, y, x must be 1D of one length; got shapes "
+                         f"{tq.shape}, {yq.shape}, {xq.shape}")
+    n_frames, h, w = s.shape
+    if tq.size == 0:
+        return np.zeros(0, dtype=np.float64)
+    if not np.all(np.isfinite(yq)) or not np.all(np.isfinite(xq)):
+        raise ValueError("y and x must be finite")
+    tf = tq.astype(np.float64)
+    if np.any(tf != np.round(tf)) or tf.min() < 0 or tf.max() >= n_frames:
+        raise ValueError(f"t must be integer frame indices in [0, {n_frames}); "
+                         f"got range [{tf.min()}, {tf.max()}]")
+    ti = tq.astype(np.int64)
+    # Candidate pixel centres along each axis: ceil(c - r) and the next
+    # floor(2 r) + 1 integers cover [c - r, c + r]; one extra guards rounding.
+    n_off = int(math.floor(2.0 * radius_px)) + 2
+    off = np.arange(n_off)
+    iy = np.ceil(yq - radius_px).astype(np.int64)[:, None] + off[None, :]   # (Q, n)
+    ix = np.ceil(xq - radius_px).astype(np.int64)[:, None] + off[None, :]   # (Q, n)
+    d2 = (iy - yq[:, None])[:, :, None] ** 2 + (ix - xq[:, None])[:, None, :] ** 2
+    keep = (d2 <= radius_px * radius_px) \
+        & ((iy >= 0) & (iy < h))[:, :, None] & ((ix >= 0) & (ix < w))[:, None, :]
+    vals = s[ti[:, None, None], np.clip(iy, 0, h - 1)[:, :, None],
+             np.clip(ix, 0, w - 1)[:, None, :]].astype(np.float64)
+    vals = np.where(keep & ~np.isnan(vals), vals, -np.inf)
+    out = vals.max(axis=(1, 2))
+    out[out == -np.inf] = np.nan
+    return out

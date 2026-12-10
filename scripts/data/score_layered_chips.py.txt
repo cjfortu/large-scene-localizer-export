@@ -1,0 +1,255 @@
+"""Score a layered chip set (spec_0003 D8): what the chips hold and that each is its scene's crop.
+
+For a chip set cut by ``localizer.synth.layered_chips`` and the scene set it
+was cut from, this writes one JSON with the chip numbers of spec_0003
+section 5, P4.1 step 6:
+
+- counts of chips by label, by mode, by cloud-layer count, and crossed
+  (label, mode, layer count);
+- for present (target-present) chips, the distribution (min, the quantiles of
+  ``QUANTILES``, max, mean) of ground-truth voxels per chip (nonzero mask voxels in
+  the crop) and of visible targets per chip (targets with a ground-truth voxel in
+  the chip), over all present chips, by mode, by layer count, and by both;
+- the share of present chips with fewer than ``--few-truth-voxels`` ground-truth
+  voxels;
+- among present chips of target-following scenes, the share that hold the
+  followed target, the target the line of sight follows (it has a ground-truth
+  voxel in the chip), and the same among the chips whose scene
+  has more than one occupied cell, where the cell rule had a choice;
+- the count of chips by the cell rule's branch;
+- that every chip equals its crop: volume and mask equal to the scene's at
+  the recorded cell, pointing file equal to the scene's (count of N);
+- per present chip its index, mode, layer count, ground-truth voxels and visible
+  targets, so a reader can recompute every number above.
+
+Each chip is read from its record and checked against its scene in a
+worker; ``--workers`` sets how many.
+
+Usage:
+    python scripts/data/score_layered_chips.py --chip-dir <root>/layered_v2_128x128x64_sample \
+        --source-dir <root>/layered_v2_512x512x64_sample --out <analysis>/chip_scores.json --workers 8
+"""
+
+import os
+
+for _var in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
+    os.environ.setdefault(_var, "1")
+
+import argparse  # noqa: E402
+import json  # noqa: E402
+import logging  # noqa: E402
+import re  # noqa: E402
+import time  # noqa: E402
+from collections import Counter  # noqa: E402
+from multiprocessing import Pool  # noqa: E402
+from pathlib import Path  # noqa: E402
+
+import numpy as np  # noqa: E402
+
+from localizer.synth.layered import load_scene_record, scene_paths  # noqa: E402
+from localizer.synth.layered_chips import CELL_BRANCHES, chip_equals_crop  # noqa: E402
+
+logger = logging.getLogger("score_layered_chips")
+
+QUANTILES: tuple[float, ...] = (0.1, 0.25, 0.5, 0.75, 0.9)
+"""Quantiles of each per-chip distribution: the deciles at the tails and the
+quartiles, enough to see a floor on ground truth be set on evidence (spec_0003 D8
+choice (2))."""
+
+DEFAULT_FEW_TRUTH_VOXELS: int = 64
+"""Ground-truth voxels under which a present chip is counted as nearly empty: one a
+frame over 64 frames (spec_0003 P4.1 step 6)."""
+
+_STEM = re.compile(r"^vid(\d+)_([01])$")
+
+
+def list_chips(chip_dir: Path) -> list[tuple[int, int]]:
+    """The chips of a chip set, as ``(idx, label)`` sorted by idx, from its record names.
+
+    Args:
+        chip_dir: The chip set folder.
+
+    Returns:
+        ``[(idx, label), ...]``.
+
+    Raises:
+        ValueError: on a record whose name is not ``vid{idx}_{label}.npz``,
+            or on an index that appears twice.
+    """
+    out = []
+    for p in (chip_dir / "scene_meta").glob("*.npz"):
+        m = _STEM.match(p.stem)
+        if m is None:
+            raise ValueError(f"unexpected record name {p.name} under {chip_dir / 'scene_meta'}")
+        out.append((int(m.group(1)), int(m.group(2))))
+    out.sort()
+    idxs = [i for i, _ in out]
+    if len(set(idxs)) != len(idxs):
+        raise ValueError(f"an index appears under two labels in {chip_dir / 'scene_meta'}")
+    return out
+
+
+def chip_summary(args: tuple) -> dict:
+    """Read one chip's record and check it against its scene.
+
+    Args:
+        args: ``(chip_dir, source_dir, idx, label)``.
+
+    Returns:
+        ``idx``, ``label``, ``mode``, ``n_layers``, ``cell_flat``,
+        ``cell_branch``, ``n_truth_voxels``, ``n_visible_targets``,
+        ``holds_followed``, ``n_occupied_cells``, ``followed_cell_flat``,
+        ``equals_crop``.
+    """
+    chip_dir, source_dir, idx, label = args
+    rec = load_scene_record(scene_paths(chip_dir, idx, label)[2])
+    return {
+        "idx": int(idx), "label": int(label), "mode": str(rec["mode"]), "n_layers": int(rec["n_layers"]),
+        "cell_flat": int(rec["cell_flat"]), "cell_branch": str(rec["cell_branch"]),
+        "n_truth_voxels": int(rec["n_truth_voxels"]), "n_visible_targets": int(rec["target_index"].size),
+        "holds_followed": bool(rec["holds_followed"]), "n_occupied_cells": int(rec["n_occupied_cells"]),
+        "followed_cell_flat": int(rec["followed_cell_flat"]),
+        "equals_crop": bool(chip_equals_crop(chip_dir, source_dir, idx)),
+    }
+
+
+def distribution(values: list[int]) -> dict:
+    """Min, ``QUANTILES``, max and mean of a list of counts.
+
+    Args:
+        values: The counts, one per chip.
+
+    Returns:
+        ``n``, ``min``, ``q10`` ... ``q90``, ``max``, ``mean``; only ``n``
+        (zero) when the list is empty. Quantiles are NumPy's linear
+        interpolation.
+    """
+    if not values:
+        return {"n": 0}
+    a = np.asarray(values, dtype=np.float64)
+    out = {"n": int(a.size), "min": float(a.min())}
+    for q in QUANTILES:
+        out[f"q{round(q * 100):02d}"] = float(np.quantile(a, q))
+    out.update({"max": float(a.max()), "mean": float(a.mean())})
+    return out
+
+
+def _share(k: int, n: int) -> dict:
+    """``{"count": k, "n": n, "share": k / n}``, the share None when n is 0."""
+    return {"count": int(k), "n": int(n), "share": (k / n) if n else None}
+
+
+def score(summaries: list[dict], few_truth_voxels: int) -> dict:
+    """Every chip number of spec_0003 P4.1 step 6 from the per-chip summaries.
+
+    Args:
+        summaries: One ``chip_summary`` per chip.
+        few_truth_voxels: Ground-truth voxels under which a present chip counts
+            as nearly empty.
+
+    Returns:
+        The JSON-ready result (layout in the module docstring).
+    """
+    crossed: dict = {}
+    for s in summaries:
+        node = crossed.setdefault(f"label={s['label']}", {}).setdefault(f"mode={s['mode']}", {})
+        key = f"layers={s['n_layers']}"
+        node[key] = node.get(key, 0) + 1
+    present = [s for s in summaries if s["label"] == 1]
+    groups: dict[str, list[dict]] = {"all": present}
+    for s in present:
+        groups.setdefault(f"mode={s['mode']}", []).append(s)
+        groups.setdefault(f"layers={s['n_layers']}", []).append(s)
+        groups.setdefault(f"mode={s['mode']},layers={s['n_layers']}", []).append(s)
+    tracked = [s for s in present if s["mode"] == "tracked"]
+    tracked_choice = [s for s in tracked if s["n_occupied_cells"] > 1]
+    tracked_seen = [s for s in tracked if s["followed_cell_flat"] >= 0]
+    branches = Counter(s["cell_branch"] for s in summaries)
+    n_equal = sum(s["equals_crop"] for s in summaries)
+    return {
+        "n_chips": len(summaries),
+        "by_label": dict(sorted(Counter(str(s["label"]) for s in summaries).items())),
+        "by_mode": dict(sorted(Counter(s["mode"] for s in summaries).items())),
+        "by_layers": dict(sorted(Counter(str(s["n_layers"]) for s in summaries).items())),
+        "by_label_mode_layers": crossed,
+        "present": {
+            "truth_voxels": {g: distribution([s["n_truth_voxels"] for s in v]) for g, v in sorted(groups.items())},
+            "visible_targets": {g: distribution([s["n_visible_targets"] for s in v])
+                                for g, v in sorted(groups.items())},
+            "under_few_truth_voxels": {
+                "threshold_voxels": int(few_truth_voxels),
+                **_share(sum(s["n_truth_voxels"] < few_truth_voxels for s in present), len(present)),
+            },
+        },
+        "tracked_present_holds_followed": {
+            "all": _share(sum(s["holds_followed"] for s in tracked), len(tracked)),
+            "scene_more_than_one_occupied_cell": _share(sum(s["holds_followed"] for s in tracked_choice),
+                                                        len(tracked_choice)),
+            "followed_target_has_truth": _share(sum(s["holds_followed"] for s in tracked_seen), len(tracked_seen)),
+        },
+        "cell_branches": {b: int(branches.get(b, 0)) for b in CELL_BRANCHES},
+        "equals_crop": {"count": int(n_equal), "n": len(summaries), "all": n_equal == len(summaries),
+                        "failed_idx": [s["idx"] for s in summaries if not s["equals_crop"]]},
+        "per_present_chip": [{k: s[k] for k in ("idx", "mode", "n_layers", "n_truth_voxels", "n_visible_targets",
+                                                  "holds_followed", "cell_branch")} for s in present],
+    }
+
+
+def _parse_args(argv: list[str] | None) -> argparse.Namespace:
+    """Command-line arguments of ``main``."""
+    p = argparse.ArgumentParser(description="Score a layered chip set (spec_0003 D8, P4.1 step 6).")
+    p.add_argument("--chip-dir", required=True, help="The chip set folder.")
+    p.add_argument("--source-dir", required=True, help="The scene set folder the chips were cut from.")
+    p.add_argument("--out", required=True, help="Output JSON file.")
+    p.add_argument("--few-truth-voxels", type=int, default=DEFAULT_FEW_TRUTH_VOXELS,
+                   help="Ground-truth voxels under which a present chip counts as nearly empty; default 64, one a frame.")
+    p.add_argument("--workers", type=int, default=1, help="Worker processes; at most the CPUs in the affinity mask.")
+    return p.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> None:
+    """Score a chip set and write the JSON.
+
+    Args:
+        argv: Command-line arguments; None for ``sys.argv[1:]``.
+    """
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    args = _parse_args(argv)
+    chip_dir, source_dir = Path(args.chip_dir), Path(args.source_dir)
+    n_cpu = len(os.sched_getaffinity(0))
+    if not 1 <= args.workers <= n_cpu:
+        raise SystemExit(f"--workers must be in [1, {n_cpu}] (the CPUs in this process's affinity mask); "
+                         f"got {args.workers}")
+    if args.few_truth_voxels < 1:
+        raise SystemExit(f"--few-truth-voxels must be >= 1; got {args.few_truth_voxels}")
+    chips = list_chips(chip_dir)
+    if not chips:
+        raise SystemExit(f"no chip records under {chip_dir / 'scene_meta'}")
+    logger.info("scoring %d chips of %s against %s with %d workers", len(chips), chip_dir, source_dir, args.workers)
+    t0 = time.perf_counter()
+    summaries = []
+    jobs = [(chip_dir, source_dir, i, lab) for i, lab in chips]
+    # One worker runs in this process: no pool to start, and the module need
+    # not be importable by name (a test loads it from its path).
+    pool = Pool(args.workers) if args.workers > 1 else None
+    try:
+        results = pool.imap(chip_summary, jobs) if pool is not None else map(chip_summary, jobs)
+        for n_done, s in enumerate(results, 1):
+            summaries.append(s)
+            if not s["equals_crop"]:
+                logger.warning("chip %d does not equal its crop", s["idx"])
+            if n_done % 100 == 0 or n_done == len(jobs):
+                logger.info("%d/%d chips read, %.0f s", n_done, len(jobs), time.perf_counter() - t0)
+    finally:
+        if pool is not None:
+            pool.close()
+            pool.join()
+    result = {"chip_dir": chip_dir.name, "source_dir": source_dir.name, **score(summaries, args.few_truth_voxels)}
+    out = Path(args.out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(result, indent=2, sort_keys=False))
+    logger.info("wrote %s: %d chips, %d equal their crop", out, result["n_chips"], result["equals_crop"]["count"])
+
+
+if __name__ == "__main__":
+    main()

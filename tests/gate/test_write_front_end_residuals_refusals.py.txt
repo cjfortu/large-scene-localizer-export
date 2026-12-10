@@ -1,0 +1,180 @@
+"""A scene the front end refuses is skipped and logged by the residual writer (brief_0019 Note 1 item 1).
+
+``write_front_end_residuals.py`` ran its scenes in a pool and ended on the
+first exception, so one target-following scene (rate-tracked pointing) whose
+frames share too little ground stopped every scene after it. It now tells a refusal from a fault by the
+front end's own geometry (``refusal_reason``), skips a refused scene with a
+log line, lists the refused scenes at the end and exits 1 unless
+``--allow-refusals``; any other exception still stops it.
+
+The geometry is tested on pointing paths with whole-pixel values, so the
+shared window is exactly the frame's side less the path's spread and every
+expected size is exact. The writer is tested on the small target-following scenes of
+``test_write_front_end_residuals`` (192 x 192 x 32), one of which is given a
+pointing path whose first frame sits 150 px away along the rows: the frames
+then share 42 rows, under one 64 px seed tile.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import json
+
+import numpy as np
+import pytest
+
+from localizer.gate import terrain_alignment as ta
+from localizer.synth import layered as L
+from localizer.synth import layered_chips as C
+
+from tests.gate.test_write_front_end_residuals import SCENE_CFG, _module
+from tests.synth.layered_helpers import REPO, tracked_small_config
+
+ALIGNMENT = ta.load_config(REPO / "configs" / "gate" / "terrain_alignment.yaml")
+"""The frozen alignment config the writer uses by default (seed tiles 64 px, refinement tiles 32 px)."""
+
+GOOD, BAD = 2, 3
+"""Scene indices: GOOD keeps its generated pointing path, BAD is given one the front end refuses."""
+
+BAD_OFFSET_PX = 150
+"""Rows frame 0 of scene BAD is moved by: 192 - 150 = 42 shared rows, under the 64 px seed tile."""
+
+
+def _step_path(n_t: int, row_px: int, col_px: int) -> np.ndarray:
+    """A pointing path that is zero but in frame 0, which sits at ``(row_px, col_px)``.
+
+    With whole-pixel values the whole-pixel shifts are the path itself, so
+    the shared window is ``(H - |row_px|) x (W - |col_px|)`` exactly.
+
+    Returns:
+        float64 ``(n_t, 2)`` px.
+    """
+    p = np.zeros((n_t, 2))
+    p[0] = (row_px, col_px)
+    return p
+
+
+def test_reason_is_none_for_a_still_path_and_a_window_that_holds_a_tile():
+    """No refusal for a zero path, nor for a path that leaves exactly one 64 px seed tile of shared rows."""
+    w = _module("write_front_end_residuals")
+    assert w.refusal_reason((32, 192, 192), np.zeros((32, 2)), ALIGNMENT) is None
+    assert w.refusal_reason((32, 192, 192), _step_path(32, 192 - 64, 0), ALIGNMENT) is None
+
+
+def test_reason_names_the_window_one_pixel_under_a_seed_tile():
+    """63 shared rows (one under the seed tile) or 40 shared columns: refused, naming the window and the tile."""
+    w = _module("write_front_end_residuals")
+    r = w.refusal_reason((32, 192, 192), _step_path(32, 192 - 63, 0), ALIGNMENT)
+    assert r is not None and "63 x 192 px" in r and "64 px seed tile" in r and "travels 129 x 0 px" in r
+    r = w.refusal_reason((32, 192, 192), _step_path(32, 0, -152), ALIGNMENT)
+    assert r is not None and "192 x 40 px" in r and "travels 0 x 152 px" in r
+
+
+def test_reason_when_no_ground_is_shared_and_for_the_refinement_tile():
+    """A path past the frame's side shares no ground; a window that holds the seed tile but not the refinement one."""
+    w = _module("write_front_end_residuals")
+    r = w.refusal_reason((32, 192, 192), _step_path(32, 200, 0), ALIGNMENT)
+    assert r is not None and "share no ground" in r
+    # A config whose refinement tile is larger than its seed tile, to reach the second check.
+    cfg = dataclasses.replace(ALIGNMENT, coarse_tile_px=16, fine_tile_px=32)
+    r = w.refusal_reason((32, 192, 192), _step_path(32, 192 - 20, 0), cfg)
+    assert r is not None and "20 x 192 px" in r and "32 px refinement tile" in r
+
+
+def test_reason_is_none_for_a_malformed_path():
+    """A path of the wrong shape or with a non-finite value is a fault of the file, not a refusal."""
+    w = _module("write_front_end_residuals")
+    assert w.refusal_reason((32, 192, 192), np.zeros((31, 2)), ALIGNMENT) is None
+    p = np.zeros((32, 2))
+    p[3, 1] = np.nan
+    assert w.refusal_reason((32, 192, 192), p, ALIGNMENT) is None
+
+
+@pytest.fixture(scope="module")
+def scenes(tmp_path_factory):
+    """Scenes GOOD and BAD as generated, BAD then given a refused pointing path in its file and its record.
+
+    Returns:
+        ``(scene_dir, labels)``, ``labels`` index -> label.
+    """
+    src = tmp_path_factory.mktemp("refusals") / "scenes"
+    cfg = tracked_small_config(**SCENE_CFG)
+    for i in (GOOD, BAD):
+        L.generate_scene_files(cfg, i, src)
+    labels = {i: C.source_label(src, i) for i in (GOOD, BAD)}
+    n_t = SCENE_CFG["n_frames"]
+    path = _step_path(n_t, BAD_OFFSET_PX, 0)
+    np.save(L.pointing_path(src, BAD, labels[BAD]), path)
+    # The scene loader holds the pointing file equal to the record's los_displacement_px.
+    rec_p = L.scene_paths(src, BAD, labels[BAD])[2]
+    rec = L.load_scene_record(rec_p)
+    rec["los_displacement_px"] = path
+    L.save_npz_deterministic(rec_p, rec)
+    return src, labels
+
+
+def _argv(src, out, log, indices, *extra):
+    """The writer's arguments with fixed commits and one worker."""
+    return ["--data-dir", str(src), "--indices", indices, "--residual-out", str(out), "--residual-commit",
+            "abc1234", "--frozen-commit", "9716821", "--workers", "1", "--log", str(log), *extra]
+
+
+def _files(root):
+    """Every file under ``root``, relative paths, sorted."""
+    return sorted(p.relative_to(root) for p in root.rglob("*") if p.is_file()) if root.exists() else []
+
+
+def test_refused_scene_is_skipped_logged_and_listed(scenes, tmp_path):
+    """BAD is refused and gets no file; GOOD is written; exit 0 with --allow-refusals, 1 without; a rerun resumes."""
+    w = _module("write_front_end_residuals")
+    src, labels = scenes
+    out, log = tmp_path / "out", tmp_path / "log.jsonl"
+    indices = f"{GOOD},{BAD}"
+    assert w.main(_argv(src, out, log, indices, "--allow-refusals")) == 0
+    files = _files(out)
+    assert [str(f) for f in files] == [f"data_a1/vid{GOOD}_{labels[GOOD]}.npy", f"data_a3/vid{GOOD}_{labels[GOOD]}.npy",
+                                       f"front_end/vid{GOOD}_{labels[GOOD]}.npz"]
+    lines = {r["idx"]: r for r in map(json.loads, log.read_text().splitlines())}
+    assert set(lines) == {GOOD, BAD}
+    assert "refused" not in lines[GOOD] and set(lines[GOOD]["valid_voxels"]) == {"A1", "A3"}
+    bad = lines[BAD]
+    assert bad["refused"] is True and bad["label"] == labels[BAD] and bad["mode"] == "tracked"
+    assert "42 x 192 px" in bad["reason"] and "64 px seed tile" in bad["reason"]
+    assert bad["exception"].startswith("ValueError: ")
+
+    # A rerun finds both scenes in the log, writes nothing, and without the flag reports the refusal by its exit.
+    stamp = (out / files[0]).stat().st_mtime_ns
+    assert w.main(_argv(src, out, log, indices)) == 1
+    assert len(log.read_text().splitlines()) == 2 and (out / files[0]).stat().st_mtime_ns == stamp
+
+    # A fresh run without the flag: exit 1, and the good scene's files are byte-equal to the first run's.
+    out2, log2 = tmp_path / "out2", tmp_path / "log2.jsonl"
+    assert w.main(_argv(src, out2, log2, indices)) == 1
+    assert _files(out2) == files
+    for rel in files:
+        assert (out2 / rel).read_bytes() == (out / rel).read_bytes(), rel
+
+
+def test_a_fault_still_stops_the_writer(scenes, tmp_path, monkeypatch):
+    """A ValueError on a scene whose ground holds a tile is a fault and raises; so does any other exception.
+
+    The run is replaced in this process and, through the pool's fork, in its
+    worker, so the fault does not depend on the content of a scene.
+    """
+    w = _module("write_front_end_residuals")
+    src, _ = scenes
+
+    def value_error(*args, **kwargs):
+        raise ValueError("a fault that is not a refusal")
+
+    def runtime_error(*args, **kwargs):
+        raise RuntimeError("a fault of another kind")
+
+    monkeypatch.setattr(w.pf, "run_pointed_arms", value_error)
+    with pytest.raises(ValueError, match="not a refusal"):
+        w.main(_argv(src, tmp_path / "a", tmp_path / "a.jsonl", str(GOOD), "--allow-refusals"))
+    # The same ValueError on the scene whose geometry refuses it is that refusal.
+    assert w.main(_argv(src, tmp_path / "b", tmp_path / "b.jsonl", str(BAD))) == 1
+    monkeypatch.setattr(w.pf, "run_pointed_arms", runtime_error)
+    with pytest.raises(RuntimeError, match="another kind"):
+        w.main(_argv(src, tmp_path / "c", tmp_path / "c.jsonl", str(BAD), "--allow-refusals"))

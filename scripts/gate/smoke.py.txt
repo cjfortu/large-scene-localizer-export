@@ -49,7 +49,7 @@ from localizer.gate.train import (
 # NOTE on the arm: config A's production architecture is the CNN+Mamba
 # hybrid (v0_7 factory, arm 2), whose TemporalMambaBlock calls the
 # ``causal_conv1d`` CUDA kernel and therefore CANNOT run on CPU. The v0.10
-# changes under test (the §5 always-on instrumentation, the EMA stabilizer,
+# changes under test (the §5 always-on instrumentation, the weight EMA,
 # the min_lr LR-floor hook) all live in the TRAINER loop and are
 # architecture-independent — they execute identically regardless of which
 # model the factory builds. This smoke therefore drives the trainer with

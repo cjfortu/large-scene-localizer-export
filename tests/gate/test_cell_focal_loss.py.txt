@@ -1,6 +1,6 @@
 """Unit tests for ``localizer.gate.losses.CellFocalLoss``.
 
-Covers the cell aggregation (shape, the any-voxel truth rule, the maxpool
+Covers the cell aggregation (shape, the any-voxel ground-truth rule, the maxpool
 eval alignment), the focal term against a hand computation, the auxiliary
 per-voxel BCE, the optional Tversky term, argument validation and gradient
 flow. All tests are CPU-only and use small tensors.

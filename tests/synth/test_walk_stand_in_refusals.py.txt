@@ -1,0 +1,111 @@
+"""The stand-in end-to-end run's pieces for refused scenes and the raw input configuration's own
+training set (brief_0019 Note 1 item 7).
+
+The end-to-end run now lets the residual writer skip a scene the front end
+refuses, cuts the ``raw`` input configuration's training chips without
+residuals into a set of its own, and records which training scenes each
+input configuration keeps. The steps are carried out by the end-to-end run
+itself on a stand-in; these tests hold the small pieces that decide what each
+step is given.
+"""
+
+from __future__ import annotations
+
+import csv
+import json
+
+import numpy as np
+import pytest
+import yaml
+
+from localizer.synth import layered as L
+
+from tests.synth.layered_helpers import REPO
+from tests.synth.test_walk_stand_in import _module
+
+
+def test_raw_train_config_renames_the_set_and_changes_nothing_else():
+    """The raw input configuration's training chip config is the end-to-end run's with RAW_TRAIN_SUFFIX
+    on the dataset name, and a copy."""
+    w = _module("walk_stand_in")
+    train = yaml.safe_load((REPO / "configs" / "data" / "stand_in_train_chips.yaml").read_text())
+    raw = w.raw_train_config(train)
+    assert raw["dataset"] == train["dataset"] + w.RAW_TRAIN_SUFFIX
+    assert {k: v for k, v in raw.items() if k != "dataset"} == {k: v for k, v in train.items() if k != "dataset"}
+    assert train["dataset"] == yaml.safe_load((REPO / "configs" / "data" / "stand_in_train_chips.yaml")
+                                              .read_text())["dataset"]
+
+
+def test_the_raw_smoke_config_points_at_its_own_set_and_keeps_the_rest():
+    """One line changes (with a comment above it); the pos_weight block and every other key stay as shipped."""
+    w = _module("walk_stand_in")
+    text = (REPO / "configs" / "segmenter" / "stand_in_raw.yaml").read_text()
+    new = w.point_raw_arm_at(text, "stand_in_train_chips_128_raw")
+    a, b = yaml.safe_load(text), yaml.safe_load(new)
+    assert b["train_chip_dataset"] == "stand_in_train_chips_128_raw"
+    assert {k: v for k, v in a.items() if k != "train_chip_dataset"} == \
+           {k: v for k, v in b.items() if k != "train_chip_dataset"}
+    assert "# BEGIN pos_weight" in new and "# END pos_weight" in new
+    assert len(new.splitlines()) == len(text.splitlines()) + 1
+
+
+@pytest.mark.parametrize("text", ["arm: raw\n", "train_chip_dataset: a\ntrain_chip_dataset: b\n"])
+def test_the_raw_smoke_config_needs_exactly_one_line_to_change(text):
+    """No train_chip_dataset line, or two of them, is refused rather than guessed."""
+    w = _module("walk_stand_in")
+    with pytest.raises(ValueError, match="train_chip_dataset"):
+        w.point_raw_arm_at(text, "x")
+
+
+def test_refused_scenes_are_read_from_the_writer_log(tmp_path):
+    """Lines with refused true give index -> reason; written scenes give nothing."""
+    w = _module("walk_stand_in")
+    log = tmp_path / "front_end.jsonl"
+    log.write_text("\n".join(json.dumps(r) for r in (
+        {"idx": 4, "label": 1, "mode": "tracked", "files": {}},
+        {"idx": 7, "label": 0, "mode": "tracked", "refused": True, "reason": "47 x 510 px"},
+        {"idx": 9, "label": 1, "mode": "ground_stabilized", "files": {}})) + "\n")
+    assert w.refused_scenes(log) == {7: "47 x 510 px"}
+
+
+def test_chip_scenes_are_the_distinct_scenes_of_an_index(tmp_path):
+    """The scenes a chip set was cut from, sorted and once each, whatever the chips' order."""
+    w = _module("walk_stand_in")
+    path = tmp_path / "chip_index_smoke.csv"
+    with open(path, "w", newline="") as fh:
+        wr = csv.DictWriter(fh, fieldnames=["j", "scene_idx"])
+        wr.writeheader()
+        for j, s in enumerate([5, 5, 4, 9, 9, 9, 6]):
+            wr.writerow({"j": j, "scene_idx": s})
+    assert w.chip_scenes(path) == [4, 5, 6, 9]
+
+
+def test_scene_mode_reads_the_record_and_wants_one(tmp_path):
+    """A scene's mode from its record; a missing record is refused."""
+    w = _module("walk_stand_in")
+    (tmp_path / "scene_meta").mkdir()
+    L.save_npz_deterministic(tmp_path / "scene_meta" / "vid3_1.npz", {"mode": np.asarray("tracked")})
+    assert w.scene_mode(tmp_path, 3) == "tracked"
+    with pytest.raises(ValueError, match="scene 4"):
+        w.scene_mode(tmp_path, 4)
+
+
+@pytest.mark.parametrize("indices, run", [([], None), ([3], (3, 3)), ([1, 3], (1, 1)), ([0, 1, 3], (0, 1)),
+                                          ([3, 0, 1, 2], (0, 3)), ([0, 2, 3, 5, 6, 7], (5, 7))])
+def test_longest_run_of_development_scenes(indices, run):
+    """The longest run of consecutive indices, the first of equal ones, None for none."""
+    w = _module("walk_stand_in")
+    assert w.longest_run(indices) == run
+
+
+def test_set_dev_indices_changes_one_line_of_the_shipped_config():
+    """dev_indices becomes the given range; every other key and the pos_weight block stay."""
+    w = _module("walk_stand_in")
+    text = (REPO / "configs" / "segmenter" / "stand_in_raw_a3_a1.yaml").read_text()
+    new = w.set_dev_indices(text, 1, 1)
+    a, b = yaml.safe_load(text), yaml.safe_load(new)
+    assert b["dev_indices"] == [1, 1]
+    assert {k: v for k, v in a.items() if k != "dev_indices"} == {k: v for k, v in b.items() if k != "dev_indices"}
+    assert "# BEGIN pos_weight" in new and len(new.splitlines()) == len(text.splitlines()) + 1
+    with pytest.raises(ValueError, match="dev_indices"):
+        w.set_dev_indices("arm: raw\n", 0, 1)

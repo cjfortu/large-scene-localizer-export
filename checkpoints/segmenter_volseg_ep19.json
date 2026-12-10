@@ -1,7 +1,7 @@
 {
   "name": "segmenter_volseg_ep19",
   "file": "segmenter_volseg_ep19.pth",
-  "role": "segmenter (Stage 3, validated standalone, not integrated)",
+  "role": "segmenter (earlier standalone model, not the weights Stage 3 uses, not integrated)",
   "sha256": "a039922d8064a0250bcbc5da2d82d46c4dac9d3b55bde7b532d0612ca7c21a4f",
   "bytes": 73699819,
   "safetensors_sha256": "104d3543e47684375a3463cde1874cf9dfd025323482efcb9b78aebf34034578",

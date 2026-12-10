@@ -1,0 +1,208 @@
+"""The residual sets of the pointed front end: the scorer's writer and the chip cutter (brief_0014 section 8, P3.4).
+
+The scorer's ``--pointing-only`` alignment mode, with ``--residual-out``,
+writes each chosen method variant's residual in the sensor's frame with a record per
+scene; the chip cutter crops those residuals at the cells a chip set
+recorded. Tested here on one small target-following scene (rate-tracked
+pointing) from the layered generator: the scorer runs the alignment mode
+from pointing data alone and nothing else; the written residual is the
+front end's own, encoded, in the sensor's frame, with the pointing path and
+the resampling in its record; a second write is byte-equal; the cutter's
+chip is the crop of the scene file at the recorded cell and its check finds
+a changed voxel; and the followed target's ground speed is set beside the
+others' on a hand-made case.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import sys
+
+import numpy as np
+import pytest
+
+from localizer.gate import front_end_arms as fe
+from localizer.gate import pointed_front_end as pf
+from localizer.gate import registered_median as rgm
+from localizer.gate import residual_dataset as rd
+from localizer.gate import scene_predictor as sp
+from localizer.gate import sensor_artifacts as sa
+from localizer.gate import terrain_alignment as ta
+from localizer.synth import layered as L
+from localizer.synth import layered_chips as C
+
+from tests.synth.layered_helpers import REPO, tracked_small_config
+
+CONFIGS = REPO / "configs" / "gate"
+WRITE_ARMS = ["A1", "A3"]
+IDX = 2
+SCENE_CFG = dict(image_size=[192, 192], n_frames=32, render__field_period_px=512,
+                 cloud__layer_count_probs=[1.0, 0.0, 0.0], targets__chip_size=64)
+"""The ground-stabilized-counterpart test's 192 x 192 x 32 target-following scene, cloud-free
+(test_pointed_front_end): large enough for the alignment's 64 px tiles after the cut to the common ground, small
+enough for the CPU suite."""
+
+
+def _module(name: str):
+    """A script under ``scripts/data/`` as a module (the scorer imports ``score_front_ends`` beside it)."""
+    sys.path.insert(0, str(REPO / "scripts" / "data"))
+    spec = importlib.util.spec_from_file_location(name, REPO / "scripts" / "data" / f"{name}.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+@pytest.fixture(scope="module")
+def scene(tmp_path_factory):
+    """One target-following scene (``SCENE_CFG``, scene 2) and its chip (3 x 3 cells of 64 px), written by the
+    generator and cutter.
+
+    Returns:
+        ``(src, chips, idx, label)``.
+    """
+    root = tmp_path_factory.mktemp("residual_sets")
+    src, chips = root / "scenes", root / "chips"
+    L.generate_scene_files(tracked_small_config(**SCENE_CFG), IDX, src)
+    chip_cfg = C.chip_config_from_dict({"dataset": "layered_test_chips", "source_dataset": "layered_test",
+                                        "chip_seed": 20261126, "cells_per_side": 3, "chip_px": 64,
+                                        "followed_cell_probability": 0.5})
+    C.cut_chip(chip_cfg, IDX, src, chips)
+    return src, chips, IDX, C.source_label(src, IDX)
+
+
+def _score(sc, src, idx, label, out, residual_out=None) -> dict:
+    """``score_scene`` on one scene in the alignment mode from pointing data alone, variants A1 and A3.
+
+    Writes to ``residual_out`` if given.
+    """
+    a = sc.build_parser().parse_args(["--data-dir", str(src), "--indices", str(idx), "--split", "t",
+                                      "--out-dir", str(out), "--pointing-only", "--arms", *WRITE_ARMS])
+    if residual_out is not None:
+        a.residual_out, a.residual_commit, a.frozen_commit = str(residual_out), "abc1234", "9716821"
+    return sc.score_scene((str(src), idx, label, False, dict(vars(a))))
+
+
+def _pieces() -> fe.PieceConfigs:
+    """The shipped configs of the four components."""
+    return fe.PieceConfigs(cleaning=sa.load_config(CONFIGS / "sensor_artifacts.yaml"),
+                           alignment=ta.load_config(CONFIGS / "terrain_alignment.yaml"),
+                           median=rgm.load_config(CONFIGS / "registered_median.yaml"),
+                           predictor=sp.load_config(CONFIGS / "scene_predictor.yaml"))
+
+
+@pytest.fixture(scope="module")
+def written(scene, tmp_path_factory):
+    """The scorer's record of the scene and the residual folder it wrote, written twice to two folders.
+
+    Returns:
+        ``(record, first_folder, second_folder)``.
+    """
+    src, _, idx, label = scene
+    root = tmp_path_factory.mktemp("written")
+    sc = _module("score_pointed_front_ends")
+    r = _score(sc, src, idx, label, root / "run1", root / "res1")
+    _score(sc, src, idx, label, root / "run2", root / "res2")
+    return r, root / "res1", root / "res2"
+
+
+def test_pointing_only_runs_the_pointing_way_alone(written):
+    """No measured, frozen, lined or exact variant in the scene's record; the non-learned baselines and the two
+    variants are there."""
+    r, _, _ = written
+    assert r["mode"] == "tracked"
+    assert set(r["arms"]) == {"R0", "R1", "R2", "R2p", "A1", "A3"}
+    assert set(r["alignment"]) == {"pointing"}
+    assert "frozen_check" not in r
+
+
+def test_written_residual_is_the_front_end_residual_in_the_sensor_frame(scene, written):
+    """The file holds the pointed front end's own residual, encoded; the record holds what the method was given.
+
+    The residual is re-made here with ``run_pointed_arms`` on the same
+    volume and pointing file and encoded with ``encode_residual``; the
+    file must equal it bit for bit (same code, same inputs, deterministic),
+    and the valid mask must be the variant's. The record must name the sensor's
+    frame for both variants, hold the pointing path and the summed shifts, and
+    say A3's residual was resampled twice and A1's was not.
+    """
+    src, _, idx, label = scene
+    r, res1, _ = written
+    stem = f"vid{idx}_{label}"
+    vol = np.load(src / "data_all" / f"{stem}.npy")
+    pnt = np.load(L.pointing_path(src, idx, label))
+    cfg = fe.load_config(CONFIGS / "front_end_arms.yaml")
+    out, state = pf.run_pointed_arms(vol, pnt, tuple(cfg.arm(n) for n in WRITE_ARMS), _pieces())
+    rec = rd.load_record(res1, stem)
+    for arm in WRITE_ARMS:
+        res, valid, frame = rd.load_residual(res1, arm, stem, rec)
+        assert frame == rd.FRAME_SENSOR
+        assert np.array_equal(valid, out[arm].valid)
+        assert np.array_equal(res, rd.encode_residual(out[arm].residual, out[arm].valid, cfg.read_noise_counts))
+        assert np.all(res[~valid] == 0)
+        assert r["residual_valid_voxels"][arm] == int(out[arm].valid.sum())
+    assert np.array_equal(rec["pointing_px"], pnt)
+    assert np.array_equal(rec["shifts_px"], state.shifts)
+    assert np.array_equal(rec["pointing_whole_px"], state.alignment.whole_px)
+    assert bool(rec["resampled_twice_a3"]) and not bool(rec["resampled_twice_a1"])
+    assert str(rec["frozen_commit"]) == "9716821" and str(rec["commit"]) == "abc1234"
+    assert int(rec["edge_margin_sensor_frame_reach_px"]) == 6     # (3 + 1) // 2 + 4 for the shipped alignment
+    assert set(r["residual_files"]) == {f"data_a1/{stem}.npy", f"data_a3/{stem}.npy", f"front_end/{stem}.npz"}
+
+
+def test_second_write_is_byte_equal(written):
+    """Every file of a second write of the same scene equals the first, byte for byte (check (c) in small)."""
+    r, res1, res2 = written
+    for rel in r["residual_files"]:
+        assert (res1 / rel).read_bytes() == (res2 / rel).read_bytes(), rel
+
+
+def test_chip_cutter_writes_the_crop_at_the_recorded_cell_and_its_check_finds_a_change(scene, written, tmp_path):
+    """The cutter's chip of each variant equals the scene file sliced at the chip's origin, with its valid mask.
+
+    Then one voxel of a written chip is changed and the check must report
+    that variant's chip as not equal.
+    """
+    src, chips, idx, label = scene
+    _, res1, _ = written
+    cut = _module("cut_residual_chips")
+    out = tmp_path / "chips_res"
+    row = cut.cut_one(res1, chips, out, idx, "abc1234")
+    stem = f"vid{idx}_{label}"
+    crec = L.load_scene_record(chips / "scene_meta" / f"{stem}.npz")
+    r0, c0, cp = int(crec["origin_row"]), int(crec["origin_col"]), int(crec["chip_px"])
+    srec = rd.load_record(res1, stem)
+    for arm in WRITE_ARMS:
+        scene_res, scene_valid, _ = rd.load_residual(res1, arm, stem, srec)
+        chip_res, chip_valid, frame = rd.load_residual(out, arm, stem)
+        assert frame == rd.FRAME_SENSOR and chip_res.shape == (scene_res.shape[0], cp, cp)
+        assert np.array_equal(chip_res, scene_res[:, r0:r0 + cp, c0:c0 + cp])
+        assert np.array_equal(chip_valid, scene_valid[:, r0:r0 + cp, c0:c0 + cp])
+        assert row["valid_voxels"][arm] == int(chip_valid.sum())
+    assert all(v["residual_equal"] and v["valid_equal"] and v["origin_equal"]
+               for v in cut.check_one(res1, chips, out, idx)["arms"].values())
+    f = out / rd.arm_dir("A3") / f"{stem}.npy"
+    x = np.load(f)
+    x[0, cp // 2, cp // 2] += np.float16(1.0)
+    np.save(f, x)
+    res = cut.check_one(res1, chips, out, idx)["arms"]
+    assert not res["A3"]["residual_equal"] and res["A1"]["residual_equal"]
+
+
+def test_ground_speed_of_the_followed_target_beside_the_others():
+    """Two target-following present scenes, one absent and one ground-stabilized: only the first two count.
+
+    Speeds of the followed targets 0.2 and 0.4 px/frame; the other targets
+    1.0, 2.0 and 3.0. The absent scene (followed target -1) and the
+    ground-stabilized scene add nothing.
+    """
+    sc = _module("score_pointed_front_ends")
+    scenes = [{"mode": "tracked", "label": 1, "followed_target": 0, "target_speed": [0.2, 1.0, 2.0]},
+              {"mode": "tracked", "label": 1, "followed_target": 1, "target_speed": [3.0, 0.4]},
+              {"mode": "tracked", "label": 0, "followed_target": -1, "target_speed": []},
+              {"mode": "ground_stabilized", "label": 1, "followed_target": -1, "target_speed": [9.0]}]
+    v = sc._ground_speed_view(scenes)
+    assert v["scenes"] == 2
+    assert v["followed"]["n"] == 2 and v["followed"]["min"] == pytest.approx(0.2)
+    assert v["followed"]["max"] == pytest.approx(0.4) and v["followed"]["median"] == pytest.approx(0.3)
+    assert v["others"]["n"] == 3 and v["others"]["median"] == pytest.approx(2.0)
+    assert v["others"]["q25"] == pytest.approx(1.5) and v["others"]["q75"] == pytest.approx(2.5)

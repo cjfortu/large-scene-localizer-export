@@ -1,14 +1,14 @@
 """Shared building blocks for Stage 1 v0.6 SSM architectures.
 
-Implements the five reusable modules used by the four v0.6 arms per
-``documents/history/specs/stage1_v0_6_design.md`` §3:
+Implements the five reusable modules used by the four v0.6 model variants
+(the record's "arms") per ``Specs/history/stage1_v0_6_design.md`` §3:
 
 * ``TemporalMambaBlock`` (§3.1) — Vivim-style bidirectional Mamba block
-  on a 5D channels-first feature map ``(B, C, T, H, W)``. Used by Arms 1
+  on a 5D channels-first feature map ``(B, C, T, H, W)``. Used by Variants 1
   and 2 (CNN+Mamba hybrid).
 * ``TokenMambaBlock`` (§3.5) — Bidirectional Mamba block on a 5D
   channels-last token field ``(B, T_tok, H_tok, W_tok, C)``. Used by
-  Arms 3 and 4 (pure-Mamba). Scans temporal-first at each spatial-token
+  Variants 3 and 4 (pure-Mamba). Scans temporal-first at each spatial-token
   location, matching ``TemporalMambaBlock``'s scan strategy.
 * ``PatchEmbed3D`` (§3.4) — ``Conv3d(1, C_emb, kernel=(4,4,4),
   stride=(4,4,4))`` patchifier that maps the input volume to an initial
@@ -80,7 +80,7 @@ def _dt_scale_for_target_std(d_model: int, dt_init_std: float) -> float:
     Returns the converted ``dt_scale`` value. Calculating it
     per-block (since ``dt_rank`` depends on each block's channel
     width) so the actual init std hits ``dt_init_std`` across all
-    per-stage channel counts in Arm 4 (64 -> 128 -> 256 -> 512).
+    per-stage channel counts in Variant 4 (64 -> 128 -> 256 -> 512).
     """
     dt_rank = math.ceil(d_model / 16)
     return float(dt_init_std) * math.sqrt(dt_rank)
@@ -153,10 +153,10 @@ class TemporalMambaBlock(nn.Module):
 class TokenMambaBlock(nn.Module):
     """Bidirectional Mamba block on a 5D channels-last token field.
 
-    Used by Arms 3 and 4 (pure-Mamba). The temporal scan strategy is
+    Used by Variants 3 and 4 (pure-Mamba). The temporal scan strategy is
     committed in §11.7: scan temporal-first at each spatial-token
     location, *not* over the flattened ``(T_tok, H_tok, W_tok)`` token
-    order. This holds the scan-strategy axis constant across Arms 1-4
+    order. This holds the scan-strategy axis constant across Variants 1-4
     so the architectural-family axis (CNN+Mamba vs pure-Mamba) is
     isolated.
 
@@ -207,7 +207,7 @@ class TokenMambaBlock(nn.Module):
 
 
 class PatchEmbed3D(nn.Module):
-    """3D patch embedding for the pure-Mamba arms (§3.4).
+    """3D patch embedding for the pure-Mamba variants (§3.4).
 
     Applies a single ``Conv3d(in_channels, embed_dim, kernel=patch_size,
     stride=patch_size)`` to the input volume, then permutes to
@@ -250,7 +250,7 @@ class PatchEmbed3D(nn.Module):
 class TokenMerge3D(nn.Module):
     """Spatial-only ``(1, 2, 2)`` 2x2 token-merge with channel doubling.
 
-    Per §3.4, Arm 3's encoder merges along the spatial axes only (not
+    Per §3.4, Variant 3's encoder merges along the spatial axes only (not
     temporal) so the per-token sequence length ``T_tok`` stays at 16
     throughout the encoder, well above the ``d_conv=4`` degenerate
     threshold for the temporal scan.
@@ -291,7 +291,7 @@ class TokenMerge3D(nn.Module):
 
 class TokenMambaBlockConcatFusion(nn.Module):
     """Bidirectional Mamba block on a 5D channels-last token field with
-    concat-then-project fusion (v0.7 arm B variant per design §3.2).
+    concat-then-project fusion (v0.7 Variant B per design §3.2).
 
     Identical to ``TokenMambaBlock`` except the bidirectional fusion is
     ``self.fusion(torch.cat([f, b], dim=-1))`` with
@@ -309,7 +309,7 @@ class TokenMambaBlockConcatFusion(nn.Module):
         d_conv: Depthwise causal-conv kernel. Default 4.
         dt_init_std: Optional override for the Mamba ``dt`` initialization
             std. ``None`` (default) preserves Mamba's library default;
-            v0.7 arms A and B pass ``0.001`` per §5.3.
+            v0.7 Variants A and B pass ``0.001`` per §5.3.
 
     Shape:
         Input: ``(B, T_tok, H_tok, W_tok, C)``.
@@ -414,8 +414,8 @@ class TokenSplit3D(nn.Module):
     ``Linear(C, 4*out_channels)`` followed by a 2x2 spatial reshape.
 
     The default ``out_channels = C/2`` mirrors ``TokenMerge3D``'s
-    channel-doubling, which is the symmetric case used by the Arm 3
-    decoder (§3.4). Arm 4's two-stage head (§3.6) uses asymmetric
+    channel-doubling, which is the symmetric case used by the Variant 3
+    decoder (§3.4). Variant 4's two-stage head (§3.6) uses asymmetric
     factors (512->128 then 128->64); pass ``out_channels`` explicitly
     for those cases.
 

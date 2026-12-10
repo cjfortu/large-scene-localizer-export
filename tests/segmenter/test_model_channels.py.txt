@@ -1,0 +1,111 @@
+"""Tests of ``VolumetricUNet``'s input channels (spec_0005 Note 10, D17).
+
+The default model must be the model as it was before ``in_channels`` existed:
+the same ``state_dict`` keys and shapes, and at a given seed the same initial
+tensors, so every single-channel input configuration builds, trains and
+loads its files as before. The digests below were taken from the package at ``a7cd346``, the
+commit before the argument was added, in the Dell's ``localizer`` env (torch
+2.12.0+cu130, CPU), and equal the branch's there (P6.2e,
+``session_0026`` section 3).
+
+The digest of the initial tensors is the CPU generator's draws and is
+machine-dependent: on a GB10 (aarch64, the same torch) the package at
+``a7cd346`` and the merged package both give ``c899f13b...`` where the Dell
+gives ``f63974f9...``, with keys and shapes equal, and the 300-step check of
+the default raw input configuration is equal there in every step. So, as spec_0005 section 27
+says, the default model is compared with ``in_channels=1`` in one process,
+keys and tensors, on every host, and the digest is held on x86_64 (the Dell)
+alone.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import platform
+
+import pytest
+import torch
+
+from localizer.segmenter.model import VolumetricUNet
+from tests.segmenter.chip_fixtures import SHAPE
+
+KEYS_SHAPES_SHA256 = "dfd11efd5cb29c535ea2a646c4af6c8dca618a181bf2f0bbc36f8999bf931b65"
+"""sha256 of the lines ``"<key> <shape> <dtype>"`` of ``VolumetricUNet(32).state_dict()`` at ``a7cd346``."""
+
+INIT_SEED0_SHA256 = "f63974f9c8a33c45527b094e0dabd9e733988e8257687e18854f0a4391faca94"
+"""sha256 of the bytes of every tensor of ``VolumetricUNet(32).state_dict()`` after ``torch.manual_seed(0)``, at
+``a7cd346``; the CPU generator's draws, so a torch whose CPU draws differ from 2.12.0's would differ here."""
+
+N_KEYS = 154
+"""Entries of the state_dict at ``a7cd346``."""
+
+WEIGHTS_PER_CHANNEL = 32 * 3 * 3 * 3
+"""One more input channel adds one 3 x 3 x 3 kernel to each of the first convolution's 32 filters: 864 weights."""
+
+
+def _keys_shapes(sd: dict) -> str:
+    """The digest ``KEYS_SHAPES_SHA256`` is taken with."""
+    return hashlib.sha256("\n".join(f"{k} {tuple(v.shape)} {v.dtype}" for k, v in sd.items()).encode()).hexdigest()
+
+
+def _tensors(sd: dict) -> str:
+    """The digest ``INIT_SEED0_SHA256`` is taken with."""
+    return hashlib.sha256(b"".join(sd[k].detach().cpu().contiguous().numpy().tobytes() for k in sd)).hexdigest()
+
+
+def test_default_model_has_todays_keys_and_equals_in_channels_1():
+    """With the default, VolumetricUNet(32) has a7cd346's keys and shapes, and at seed 0 the explicit
+    in_channels=1 gives the same keys, order and tensors, bit for bit, in one process (spec_0005 section 27).
+    Holds on every host."""
+    torch.manual_seed(0)
+    sd = VolumetricUNet(32).state_dict()
+    assert len(sd) == N_KEYS
+    assert _keys_shapes(sd) == KEYS_SHAPES_SHA256
+    torch.manual_seed(0)
+    one = VolumetricUNet(32, in_channels=1).state_dict()
+    assert list(one) == list(sd)
+    assert all(one[k].dtype == sd[k].dtype and torch.equal(one[k], sd[k]) for k in sd)
+
+
+@pytest.mark.skipif(platform.machine() != "x86_64",
+                    reason="the initial-tensor digest is the Dell's CPU draws (x86_64); a GB10 draws others "
+                           "(spec_0005 section 27)")
+def test_default_model_has_todays_initial_tensors_on_the_dell():
+    """At seed 0, VolumetricUNet(32)'s initial tensors have the digest a7cd346's package gave on the Dell."""
+    torch.manual_seed(0)
+    assert _tensors(VolumetricUNet(32).state_dict()) == INIT_SEED0_SHA256
+
+
+@pytest.mark.parametrize("channels", [3, 5])
+def test_multi_channel_model_widens_the_first_convolution_alone(channels):
+    """With 3 or 5 channels the keys are the default's, only the first convolution's weight changes shape (its
+    input axis), the parameter count grows by 864 a channel, and the output is one logit channel of the input's
+    size, finite, for a batch of two."""
+    base = VolumetricUNet(32)
+    m = VolumetricUNet(32, in_channels=channels)
+    sb, sm = base.state_dict(), m.state_dict()
+    assert list(sm) == list(sb)
+    differ = [k for k in sb if sb[k].shape != sm[k].shape]
+    assert differ == ["down1.conv.0.weight"]
+    assert tuple(sm["down1.conv.0.weight"].shape) == (32, channels, 3, 3, 3)
+    n_base = sum(p.numel() for p in base.parameters())
+    assert sum(p.numel() for p in m.parameters()) - n_base == WEIGHTS_PER_CHANNEL * (channels - 1)
+    m.eval()
+    with torch.no_grad():
+        out = m(torch.randn((2, channels) + SHAPE))
+    assert tuple(out.shape) == (2, 1) + SHAPE and torch.isfinite(out).all()
+
+
+def test_a_file_of_one_channel_count_does_not_load_into_another():
+    """A 3-channel state_dict refuses a strict load into the 1-channel model and the 5-channel model."""
+    sd = VolumetricUNet(32, in_channels=3).state_dict()
+    for c in (1, 5):
+        with pytest.raises(RuntimeError, match="down1.conv.0.weight"):
+            VolumetricUNet(32, in_channels=c).load_state_dict(sd, strict=True)
+    VolumetricUNet(32, in_channels=3).load_state_dict(sd, strict=True)
+
+
+@pytest.mark.parametrize("bad", [0, -1, 2.0, True, "3"])
+def test_bad_in_channels_raises_naming_it(bad):
+    with pytest.raises(ValueError, match="in_channels"):
+        VolumetricUNet(32, in_channels=bad)

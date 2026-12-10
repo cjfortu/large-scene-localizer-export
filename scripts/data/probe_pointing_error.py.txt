@@ -1,0 +1,305 @@
+"""Run the front end's terrain alignment with the pointing path exact, absent and in error (brief_0019 section 4.3).
+
+A scene whose line of sight follows a target slides its terrain through the
+frames, and the front end lines the frames up only when it is given the
+pointing path, ``p(t)``, which a provided set has to make from a real
+line-of-sight record that will not be exact to the pixel as the generator's
+is. This diagnostic run shows, on a handful of scenes, what the alignment does with
+the path as recorded, with no path, and with three kinds of error at two
+sizes each (``configs/data/stand_in_pointing_error.yaml``): a constant
+offset, a drift that grows linearly over the scene, and jitter drawn anew
+each frame. It is a report of what was seen, not a tolerance.
+
+Each scene is cleaned once (``sensor_artifacts.clean``, as the front end
+does before it aligns), and the alignment (``pointed_front_end.measure_shifts``
+with ``configs/gate/terrain_alignment.yaml``) is run on the cleaned frames
+with each path. Its shifts are scored against the record's terrain
+displacement by ``score_front_ends._shift_error``, the measure the front
+end's residual writer logs; ``rms`` (mean removed) under
+``aligned_below_px`` counts as registered. A path the alignment refuses
+(no ground that every frame shares, for one) is recorded with its message
+and counts as not registered.
+
+On a target-following scene every case runs; on a scene that follows
+nothing only the exact path does, which is zero in every frame.
+
+Outputs, under ``--out-dir``: ``pointing_error.json`` (the config, per scene
+every case, and per case the count registered) and ``pointing_error.csv`` (one
+row a scene and case).
+
+Usage:
+    python scripts/data/probe_pointing_error.py --scene-dir <scratch>/stand_in_512x512x64 \\
+        --out-dir <scratch>/pointing_error_512x512x64 --workers 8
+"""
+
+from __future__ import annotations
+
+import os
+
+for _var in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
+    os.environ.setdefault(_var, "1")
+
+import argparse  # noqa: E402
+import csv  # noqa: E402
+import json  # noqa: E402
+import math  # noqa: E402
+import sys  # noqa: E402
+import time  # noqa: E402
+from multiprocessing import Pool  # noqa: E402
+from pathlib import Path  # noqa: E402
+
+import numpy as np  # noqa: E402
+import yaml  # noqa: E402
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import score_front_ends as sfe  # noqa: E402
+import score_pointed_front_ends as spf  # noqa: E402
+
+from localizer.gate import pointed_front_end as pf  # noqa: E402
+from localizer.gate import registered_median as rgm  # noqa: E402
+from localizer.gate import sensor_artifacts as sa  # noqa: E402
+from localizer.gate import terrain_alignment as ta  # noqa: E402
+
+REPO = Path(__file__).resolve().parents[2]
+"""The repository root, for the default configs."""
+
+KINDS: tuple[str, ...] = ("offset", "drift", "jitter")
+"""The kinds of pointing error, in the order of the config and the tables."""
+
+CSV_COLUMNS: tuple[str, ...] = ("stem", "idx", "label", "mode", "n_layers", "los_extent_px", "case", "kind",
+                                "size_px", "rms_px", "raw_rms_px", "aligned", "fine", "error")
+"""Columns of ``pointing_error.csv``, one row a scene and case."""
+
+
+def load_probe_config(path: str | Path) -> dict:
+    """Read and check the diagnostic run's config.
+
+    Args:
+        path: ``configs/data/stand_in_pointing_error.yaml``.
+
+    Returns:
+        The mapping: ``seed`` int, ``direction_deg`` float, ``errors`` with
+        two sizes, px, for each of ``KINDS``, ``aligned_below_px`` and
+        ``fine_below_px`` floats.
+
+    Raises:
+        ValueError: naming a missing or bad key.
+    """
+    with open(path) as fh:
+        d = yaml.safe_load(fh)
+    want = {"seed", "direction_deg", "errors", "aligned_below_px", "fine_below_px"}
+    if not isinstance(d, dict) or set(d) != want:
+        raise ValueError(f"{path}: expected exactly the keys {sorted(want)}; got "
+                         f"{sorted(d) if isinstance(d, dict) else type(d).__name__}")
+    if isinstance(d["seed"], bool) or not isinstance(d["seed"], int) or d["seed"] < 0:
+        raise ValueError(f"{path}: seed must be an integer >= 0; got {d['seed']!r}")
+    if set(d["errors"]) != set(KINDS):
+        raise ValueError(f"{path}: errors must name exactly {list(KINDS)}; got {sorted(d['errors'])}")
+    for k in KINDS:
+        v = d["errors"][k]
+        if not (isinstance(v, list) and len(v) == 2 and all(isinstance(x, (int, float)) and x > 0 for x in v)):
+            raise ValueError(f"{path}: errors.{k} must be two sizes > 0, px; got {v!r}")
+    for k in ("aligned_below_px", "fine_below_px"):
+        if not isinstance(d[k], (int, float)) or not d[k] > 0:
+            raise ValueError(f"{path}: {k} must be a number > 0; got {d[k]!r}")
+    return d
+
+
+def unit(direction_deg: float) -> np.ndarray:
+    """The unit vector ``(row, col)`` at ``direction_deg`` from the column axis toward the row axis."""
+    a = math.radians(direction_deg)
+    return np.array([math.sin(a), math.cos(a)], dtype=np.float64)
+
+
+def offset_path(p: np.ndarray, size_px: float, direction_deg: float) -> np.ndarray:
+    """The path with a constant offset: ``p(t) + size * u`` in every frame.
+
+    Args:
+        p: ``(T, 2)`` px, ``(row, col)``.
+        size_px: Length of the offset, px.
+        direction_deg: Its direction, as ``unit``.
+
+    Returns:
+        float64 ``(T, 2)`` px.
+    """
+    return np.asarray(p, dtype=np.float64) + size_px * unit(direction_deg)[None, :]
+
+
+def drift_path(p: np.ndarray, size_px: float, direction_deg: float) -> np.ndarray:
+    """The path with a drift growing linearly from 0 at frame 0 to ``size`` at the last frame.
+
+    ``p(t) + size * t / (T - 1) * u``.
+
+    Args:
+        p: ``(T, 2)`` px, ``(row, col)``, ``T >= 2``.
+        size_px: The drift at the last frame, px.
+        direction_deg: Its direction, as ``unit``.
+
+    Returns:
+        float64 ``(T, 2)`` px.
+    """
+    p = np.asarray(p, dtype=np.float64)
+    n_t = p.shape[0]
+    if n_t < 2:
+        raise ValueError(f"a drift needs at least 2 frames; got {n_t}")
+    frac = np.arange(n_t, dtype=np.float64) / (n_t - 1)
+    return p + size_px * frac[:, None] * unit(direction_deg)[None, :]
+
+
+def jitter_path(p: np.ndarray, sigma_px: float, rng: np.random.Generator) -> np.ndarray:
+    """The path with jitter drawn anew each frame: ``p(t) + e(t)``, ``e`` normal, std ``sigma`` per axis.
+
+    Args:
+        p: ``(T, 2)`` px, ``(row, col)``.
+        sigma_px: Standard deviation per axis and frame, px.
+        rng: The case's own generator (``case_rng``).
+
+    Returns:
+        float64 ``(T, 2)`` px.
+    """
+    p = np.asarray(p, dtype=np.float64)
+    return p + rng.normal(0.0, sigma_px, size=p.shape)
+
+
+def case_rng(seed: int, idx: int, kind_no: int, size_no: int) -> np.random.Generator:
+    """The generator of one scene's one case: ``default_rng(SeedSequence([seed, idx, kind_no, size_no]))``."""
+    return np.random.default_rng(np.random.SeedSequence([int(seed), int(idx), int(kind_no), int(size_no)]))
+
+
+def cases(p: np.ndarray, idx: int, followed: bool, cfg: dict) -> list[tuple[str, str, float, np.ndarray]]:
+    """The paths a scene is aligned with: ``(case, kind, size_px, path)``.
+
+    A target-following scene: ``exact``, ``none`` (zero in every frame) and
+    each kind at each size (``offset_2.0`` and so on). A scene that follows
+    nothing: ``exact`` alone.
+
+    Args:
+        p: The pointing file, ``(T, 2)`` px.
+        idx: Scene index, for the jitter's stream.
+        followed: Whether the scene follows a target.
+        cfg: ``load_probe_config``.
+
+    Returns:
+        The list, in that order.
+    """
+    p = np.asarray(p, dtype=np.float64)
+    out = [("exact", "exact", 0.0, p)]
+    if not followed:
+        return out
+    out.append(("none", "none", 0.0, np.zeros_like(p)))
+    for k, kind in enumerate(KINDS):
+        for s, size in enumerate(cfg["errors"][kind]):
+            size = float(size)
+            if kind == "offset":
+                q = offset_path(p, size, cfg["direction_deg"])
+            elif kind == "drift":
+                q = drift_path(p, size, cfg["direction_deg"])
+            else:
+                q = jitter_path(p, size, case_rng(cfg["seed"], idx, k, s))
+            out.append((f"{kind}_{size:g}", kind, size, q))
+    return out
+
+
+def probe_scene(job: tuple) -> dict:
+    """Clean one scene and align it with each of its cases' paths; score each against the record.
+
+    ``job`` is ``(scene_dir, idx, label, cfg, cleaning_config, alignment_config)``.
+
+    Returns:
+        ``{"stem", "idx", "label", "mode", "n_layers", "los_extent_px",
+        "seconds", "cases": {case: {"kind", "size_px", "rms_px",
+        "raw_rms_px", "aligned", "fine", "error"}}}``; ``rms_px`` and
+        ``raw_rms_px`` are None when the alignment refused the path.
+    """
+    scene_dir, idx, label, cfg, cleaning_path, alignment_path = job
+    t0 = time.perf_counter()
+    vol, _, rec, pnt = spf._load(Path(scene_dir), idx, label)
+    acfg = ta.load_config(alignment_path)
+    cleaned = sa.clean(rgm.as_volume(vol), sa.load_config(cleaning_path)).cleaned
+    ref = acfg.reference_index(vol.shape[0])
+    followed = str(rec["mode"]) == "tracked"
+    out = {"stem": f"vid{idx}_{label}", "idx": int(idx), "label": int(label), "mode": str(rec["mode"]),
+           "n_layers": int(rec["n_layers"]), "los_extent_px": float(np.ptp(pnt, axis=0).max()), "cases": {}}
+    for name, kind, size, q in cases(pnt, idx, followed, cfg):
+        row = {"kind": kind, "size_px": size, "rms_px": None, "raw_rms_px": None, "aligned": False, "fine": False,
+               "error": None}
+        try:
+            res = pf.measure_shifts(cleaned, q, acfg)
+            e = sfe._shift_error(res.shifts, rec, ref)
+            row.update({"rms_px": e["rms"], "raw_rms_px": e["raw_rms"], "aligned": e["rms"] < cfg["aligned_below_px"],
+                        "fine": e["rms"] < cfg["fine_below_px"]})
+        except ValueError as exc:
+            row["error"] = f"{type(exc).__name__}: {exc}"
+        out["cases"][name] = row
+    out["seconds"] = time.perf_counter() - t0
+    return out
+
+
+def summarize(scenes: list[dict]) -> dict:
+    """Per case and mode: scenes, registered, registered well, refused, and the median and largest ``rms``, px."""
+    out: dict = {}
+    for s in scenes:
+        for name, r in s["cases"].items():
+            g = out.setdefault(f"{s['mode']}/{name}", {"kind": r["kind"], "size_px": r["size_px"], "scenes": 0,
+                                                       "aligned": 0, "fine": 0, "refused": 0, "rms": []})
+            g["scenes"] += 1
+            g["aligned"] += int(r["aligned"])
+            g["fine"] += int(r["fine"])
+            g["refused"] += int(r["error"] is not None)
+            if r["rms_px"] is not None:
+                g["rms"].append(r["rms_px"])
+    for g in out.values():
+        v = g.pop("rms")
+        g["rms_median_px"] = float(np.median(v)) if v else None
+        g["rms_max_px"] = float(np.max(v)) if v else None
+    return out
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Run the diagnostic on the chosen scenes and write the JSON and the CSV."""
+    p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    p.add_argument("--scene-dir", required=True, type=Path, help="The scene set folder.")
+    p.add_argument("--out-dir", required=True, type=Path, help="Folder for pointing_error.json and .csv.")
+    p.add_argument("--indices", default=None, help="Scene indices, e.g. 0-11; default every scene of the set.")
+    p.add_argument("--config", default=str(REPO / "configs/data/stand_in_pointing_error.yaml"))
+    p.add_argument("--cleaning-config", default=str(REPO / "configs/gate/sensor_artifacts.yaml"))
+    p.add_argument("--alignment-config", default=str(REPO / "configs/gate/terrain_alignment.yaml"))
+    p.add_argument("--workers", type=int, default=1, help="Worker processes; at most the CPUs of the affinity mask.")
+    a = p.parse_args(argv)
+    n_cpu = len(os.sched_getaffinity(0))
+    if not 1 <= a.workers <= n_cpu:
+        raise SystemExit(f"--workers must be in [1, {n_cpu}] (the CPUs in this process's affinity mask)")
+    cfg = load_probe_config(a.config)
+    stems = sorted((a.scene_dir / "scene_meta").glob("vid*.npz"))
+    labels = {int(s.stem.split("_")[0][3:]): int(s.stem.split("_")[1]) for s in stems}
+    idxs = sfe._parse_indices(a.indices) if a.indices else sorted(labels)
+    missing = [i for i in idxs if i not in labels]
+    if missing:
+        raise SystemExit(f"scenes {missing} have no record under {a.scene_dir / 'scene_meta'}")
+    t0 = time.perf_counter()
+    jobs = [(str(a.scene_dir), i, labels[i], cfg, a.cleaning_config, a.alignment_config) for i in idxs]
+    with Pool(a.workers) as pool:
+        scenes = sorted(pool.map(probe_scene, jobs, chunksize=1), key=lambda s: s["idx"])
+    a.out_dir.mkdir(parents=True, exist_ok=True)
+    rep = {"scene_dir": a.scene_dir.name, "indices": idxs, "config": cfg,
+           "measure": "score_front_ends._shift_error 'rms': RMS over frames of the shifts' error against the "
+                      "record's terrain displacement relative to the reference frame, mean removed, px",
+           "summary": summarize(scenes), "scenes": scenes, "wall_seconds": time.perf_counter() - t0}
+    (a.out_dir / "pointing_error.json").write_text(json.dumps(rep, indent=1))
+    with open(a.out_dir / "pointing_error.csv", "w", newline="") as fh:
+        wr = csv.DictWriter(fh, fieldnames=CSV_COLUMNS)
+        wr.writeheader()
+        for s in scenes:
+            for name, r in s["cases"].items():
+                wr.writerow({"stem": s["stem"], "idx": s["idx"], "label": s["label"], "mode": s["mode"],
+                             "n_layers": s["n_layers"], "los_extent_px": round(s["los_extent_px"], 3), "case": name,
+                             "kind": r["kind"], "size_px": r["size_px"],
+                             "rms_px": None if r["rms_px"] is None else round(r["rms_px"], 6),
+                             "raw_rms_px": None if r["raw_rms_px"] is None else round(r["raw_rms_px"], 6),
+                             "aligned": int(r["aligned"]), "fine": int(r["fine"]), "error": r["error"] or ""})
+    print(json.dumps({k: (v["aligned"], v["scenes"], v["rms_median_px"]) for k, v in rep["summary"].items()}))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

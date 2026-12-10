@@ -1,1 +1,1 @@
-"""Gate -> classifier end-to-end (system) evaluation."""
+"""Stage 1 region-proposal model -> classifier end-to-end (system) evaluation."""

@@ -1,0 +1,76 @@
+"""The residual writer without scoring (``scripts/data/write_front_end_residuals.py``, spec_0006 D5).
+
+The writer runs the frozen front end's chosen method variants in the alignment
+mode from pointing data and writes with the scorer's own writer. Tested on the small
+target-following scene (rate-tracked pointing) of
+``test_pointed_residual_sets.py``: its files are byte-equal to those the
+scorer writes with ``--pointing-only --residual-out`` for the same scene,
+method variants and commits, and a second run skips the scene its log holds.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import sys
+
+import pytest
+
+from localizer.synth import layered as L
+from localizer.synth import layered_chips as C
+
+from tests.synth.layered_helpers import REPO, tracked_small_config
+
+SCRIPTS = REPO / "scripts" / "data"
+IDX = 2
+SCENE_CFG = dict(image_size=[192, 192], n_frames=32, render__field_period_px=512,
+                 cloud__layer_count_probs=[1.0, 0.0, 0.0], targets__chip_size=64)
+"""The 192 x 192 x 32 target-following, cloud-free scene of test_pointed_residual_sets (large enough for the
+alignment's 64 px tiles, small enough for the CPU suite)."""
+
+
+def _module(name: str):
+    """A script under ``scripts/data/`` as a module, registered under its name for worker processes."""
+    sys.path.insert(0, str(SCRIPTS))
+    if name in sys.modules:
+        return sys.modules[name]
+    spec = importlib.util.spec_from_file_location(name, SCRIPTS / f"{name}.py")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+@pytest.fixture(scope="module")
+def scene(tmp_path_factory):
+    """One small target-following scene: ``(scene_dir, idx, label)``."""
+    src = tmp_path_factory.mktemp("writer") / "scenes"
+    L.generate_scene_files(tracked_small_config(**SCENE_CFG), IDX, src)
+    return src, IDX, C.source_label(src, IDX)
+
+
+def test_writer_equals_scorer_files(scene, tmp_path):
+    """The writer's A1 and A3 residuals and record are byte-equal to the scorer's for the same scene and commits."""
+    spf = _module("score_pointed_front_ends")
+    w = _module("write_front_end_residuals")
+    src, idx, label = scene
+    a = spf.build_parser().parse_args(["--data-dir", str(src), "--indices", str(idx), "--split", "t",
+                                       "--out-dir", str(tmp_path / "score"), "--pointing-only", "--arms", "A1", "A3"])
+    a.residual_out, a.residual_commit, a.frozen_commit = str(tmp_path / "by_scorer"), "abc1234", "9716821"
+    spf.score_scene((str(src), idx, label, False, dict(vars(a))))
+    log = tmp_path / "log.jsonl"
+    argv = ["--data-dir", str(src), "--indices", str(idx), "--residual-out", str(tmp_path / "by_writer"),
+            "--residual-commit", "abc1234", "--frozen-commit", "9716821", "--workers", "1", "--log", str(log)]
+    assert w.main(argv) == 0
+    mine = sorted(p.relative_to(tmp_path / "by_writer") for p in (tmp_path / "by_writer").rglob("*") if p.is_file())
+    theirs = sorted(p.relative_to(tmp_path / "by_scorer") for p in (tmp_path / "by_scorer").rglob("*") if p.is_file())
+    assert mine == theirs and len(mine) == 3
+    for rel in mine:
+        assert (tmp_path / "by_writer" / rel).read_bytes() == (tmp_path / "by_scorer" / rel).read_bytes(), rel
+    line = json.loads(log.read_text().splitlines()[0])
+    assert line["idx"] == idx and line["mode"] == "tracked" and set(line["valid_voxels"]) == {"A1", "A3"}
+    # A second run finds the scene in its log and writes nothing.
+    stamp = (tmp_path / "by_writer" / mine[0]).stat().st_mtime_ns
+    assert w.main(argv) == 0
+    assert (tmp_path / "by_writer" / mine[0]).stat().st_mtime_ns == stamp
+    assert len(log.read_text().splitlines()) == 1

@@ -1,0 +1,81 @@
+# Stage 3 (VolumetricUNet) on the layered chips, input configuration `raw`: the chip as the sensor
+# delivered it, in read-noise sigma about the chip's own median; no pointing path.
+# Specs/spec_0005_stage3_on_layered_chips.md D1 to D8, D11, as Note 2 (section 13.3)
+# changes the schedule: WS6 P6.2a, the run of this input configuration under the fixed
+# exponential learning-rate decay. The three configs with that decay differ only in `arm`
+# and `run_name`: a difference between them is a difference of input. This file differs
+# from chips_raw.yaml, the record of what the run with the `ReduceLROnPlateau` schedule
+# ran, only in the schedule keys, `run_name`, and comments.
+# Trainer: localizer.segmenter.chip_train; launcher: scripts/segmenter/train_chips.py.
+
+arm: raw
+
+# Data (resolved under $LSL_DATA_ROOT). The residual set is read by the a1 and a3 input
+# configurations only.
+chip_dataset: layered_v2_128x128x64
+residual_dataset: layered_v2_residual_128x128x64
+
+# Read noise of the sensor, counts (1 sigma): the input's unit (spec_0002 D14; spec_0005 D3).
+read_noise_counts: 16.0
+
+# Split by index, inclusive (the owner's split of 2026-11-27; spec_0005 D5). Training on
+# 600 to 2399; the validation set 0 to 599 drives the scheduler and checkpoint selection
+# and is never reported as test data. 2400 to 2999 is the test set and is not read by a
+# training run.
+train_indices: [600, 2399]
+dev_indices: [0, 599]
+
+# Model and start (D2): VolumetricUNet(nfeats=32) as shipped, random weights, seed 0.
+seed: 0
+nfeats: 32
+
+# Optimizer as configs/segmenter/default.yaml (D7): AdamW, the only productive setting of
+# this model on record. `lr` is the rate of epoch 1.
+lr: 1.0e-3
+weight_decay: 1.0e-2
+
+# Schedule (spec_0005 Note 2 item 2, approved by the owner 2026-12-01): in epoch e, counted
+# from 1 to E = num_epochs, the rate is lr * (lr_end / lr) ** ((e - 1) / (E - 1)), held
+# for the whole epoch: 1e-3 in epoch 1, 1e-5 in epoch 150, a factor of 0.9696 an epoch, a
+# halving every 22.4 epochs. The two ends are what the runs with the `ReduceLROnPlateau`
+# schedule measured: training starts at 1e-3, every halving below it bought something, and
+# nothing moved under about 1.6e-5 (Note 2, section 13.1). A function of the epoch alone,
+# the same for every input configuration. The keys of the `ReduceLROnPlateau` schedule
+# (scheduler_factor, scheduler_patience) are not read under it.
+schedule: exponential_anneal
+lr_end: 1.0e-5
+
+# Batch 8 as shipped; 4 loader workers (spec_0005 section 4).
+batch_size: 8
+num_workers: 4
+
+# 150 epochs as shipped (D7; Note 2 item 2). This is also E of the decay's formula, so a
+# change here changes every epoch's rate.
+num_epochs: 150
+
+# D8: numbered weights every 5 epochs (30 files of 74 MB at 150 epochs), the best
+# validation micro-Dice, and the last epoch with its resume state.
+checkpoint_every: 5
+
+# D11: brief_0011 section 2's deterministic settings, on by P6.1's repeatability check
+# (handoff_0019 section 5 item 6): on a GB10 in the Tier 1 env, two 300-step runs of the
+# raw input configuration with the settings agreed in every step's loss to the float32
+# bit, and the settings cost 5.9 percent a step (1.600 s against 1.511 s at the defaults).
+deterministic: true
+
+# A progress line within an epoch at least this often, s (conventions 4.3 asks for 300).
+progress_seconds: 60.0
+
+# Probability of the voxel metrics (localizer.common.metrics).
+prob_threshold: 0.5
+
+# Output (resolved under $LSL_RUNS_ROOT).
+run_name: ws6_p6-2a/arm_raw
+
+# BEGIN pos_weight (written by scripts/segmenter/pos_weight.py; do not edit by hand)
+# spec_0005 D6: class balance of the 1800 training masks, chips 600 to 2399,
+# absent chips included, every voxel. One value for all three arms.
+# truth voxels 2 939 262 of 1 887 436 800;
+# pos_weight = (1 887 436 800 - 2 939 262) / 2 939 262 = 641.146498
+pos_weight: 641.1464979984771
+# END pos_weight

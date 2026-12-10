@@ -19,6 +19,8 @@
 | `01_parallel_scan_tree.png`, `02_mamba_block.png`, `03_bidirectional_fusion.png`, `04_se_block.png` | Background figures (parallel scan, Mamba block, bidirectional fusion, squeeze-excitation) |
 
 Pipeline status, for context: gate -> classifier is measured end to end on
-512² synthetic data; the segmenter is validated standalone only (shipped
-weights: epoch-19 checkpoint, val Dice 0.391), and its integration is open
-work.
+512x512 synthetic data. Stage 3 is a volumetric U-Net on 128x128x64 chips,
+given the raw chip and the front end's A1 and A3 residuals; its weights are
+`segmenter_m3_t10_c2_ep135` by manifest, scored on chips and not integrated
+behind the gate and classifier (`docs/segmenter.md`). The design in this
+folder is the gate's starting point and describes none of that.

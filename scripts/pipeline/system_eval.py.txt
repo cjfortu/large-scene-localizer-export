@@ -1,4 +1,5 @@
-"""Gate -> classifier end-to-end system evaluation (chip-level recall, false detections/scene).
+"""Stage 1 region-proposal model -> classifier end-to-end system evaluation
+(chip-level recall, false detections/scene).
 
 Thin wrapper around ``localizer.pipeline.system_eval.main``; same as the console
 command ``lsl-system-eval``. Run with ``--help`` for the arguments.

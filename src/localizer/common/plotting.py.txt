@@ -1,6 +1,6 @@
-"""Output utilities for the volumetric segmenter (recovered from earlier Stage 2 work).
+"""Output utilities of two training loops, ``localizer.gate.train`` and ``localizer.segmenter.train``.
 
-Saves per-epoch sample input GIFs, predicted-mask NPYs, and truth-vs-pred
+Saves per-epoch sample input GIFs, predicted-mask NPYs, and ground-truth-vs-pred
 comparison GIFs to ``{output_root}/generated_files/`` so the engineer can
 visually assess model behavior across training.
 
@@ -28,7 +28,7 @@ def save_comparison_gif(
     pred_np: np.ndarray, masks: torch.Tensor, output_root: str | Path,
     label: int, epoch: int,
 ) -> None:
-    """Save a side-by-side truth-vs-pred GIF for one sample."""
+    """Save a side-by-side ground-truth-vs-pred GIF for one sample."""
     sample_pred = np.squeeze(pred_np, axis=0)
     truth = np.squeeze(masks[0].cpu().numpy(), axis=0)
     comp_gif_path = (

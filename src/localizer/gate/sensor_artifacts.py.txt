@@ -1,0 +1,923 @@
+"""Hot pixels and single-frame hits: find them from sensor facts and replace them.
+
+Two sensor artifacts are added after the optics and are exactly one pixel wide:
+a hot pixel (one sensor pixel bright in every frame) and a cosmic-ray hit (one pixel
+bright in one frame). Light that came through the optics is never sharper than
+the PSF, and this module uses that fact and nothing about the scene.
+
+The guarantee. For a pixel-integrated Gaussian PSF, a point source whose
+brightest pixel is ``(i, j)`` leaves on the four edge neighbours of ``(i, j)``
+a mean of at least ``rho_min`` times what it leaves on ``(i, j)`` itself
+(``psf_edge_ratio_min``; ``rho_min = 0.539`` at FWHM 2.0 px, reached when the
+point sits on the pixel centre). Any light distribution is a non-negative sum
+of point sources, so on a flat background the excess over that background
+obeys ``mean(edge neighbours) >= rho_min * centre``. A single-pixel spike of
+amplitude ``A`` adds ``A`` to the centre and nothing to the neighbours: its
+ratio is 0. The per-image test (``spike_flags``) classifies as an artifact a
+pixel whose neighbour-to-centre ratio falls clearly below ``c = ratio_fraction * rho_min``,
+with both a brightness test and the shape test held at a z-score of read noise.
+At frame edges the test uses only in-frame pixels in point-symmetric pairs,
+which keeps the guarantee everywhere but the 2 x 2 block at each corner (see
+``spike_flags``).
+
+Limits. The guarantee covers light on a flat background, where the ring
+median measures that background. Where light fills the ring (a dense, sharp
+texture) the ring median rises above the background and the shape statistic
+can go negative before noise; no statistic built from the data alone avoids
+this, because every local background estimate is raised by light. On a
+static texture of independent point sources through the PSF (as sharp as
+light gets) the noise-free ratio ``S / E`` reached -0.13 over 128 x 128 px,
+so a texture peak with an excess above about ``shape_z sigma_s / 0.13``
+(23 read-noise sigma in one frame) can be flagged. The time mean has
+``sqrt(T)`` less noise, so a static scene reaches that limit at 8x lower
+contrast at T = 64: such a texture of 4 sigma per-frame contrast gave 554
+false hot pixels on 64 x 256 x 256 px, and the same field blurred by a 2 px
+Gaussian gave none at 4 sigma and 55 at 16 sigma. A scene that moves across
+the sensor during the volume blurs in the time mean and is far less exposed.
+
+Without this step a hot pixel is a fixed bright point in every frame and a hit
+is a one-frame point-like flash: both look like small targets to any detector
+downstream, and a hot pixel also survives every background model that averages
+over time.
+
+Arrays follow the dataset's axis order ``(T, H, W)``: frames x rows x columns,
+in counts. Pixel centres sit at integer coordinates.
+
+This module imports NumPy, SciPy and PyYAML, and from the package only
+``localizer.gate.one_frame_contrast``.
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass, fields
+from pathlib import Path
+
+import numpy as np
+import yaml
+from scipy import special
+
+from localizer.gate.one_frame_contrast import FWHM_TO_SIGMA, _check_keys, _is_real
+
+# Pixels per gather chunk when the ring median is evaluated at a list of pixels:
+# 2**18 pixels x 20 ring values x 8 bytes = 42 MB of working memory per chunk.
+_CHUNK_PIXELS = 2 ** 18
+
+# Offsets (dy, dx) of the eight neighbours of a pixel, for replacement.
+_EIGHT_NEIGHBOURS = np.array([(-1, -1), (-1, 0), (-1, 1), (0, -1),
+                              (0, 1), (1, -1), (1, 0), (1, 1)], dtype=np.int64)
+
+
+# ---------------------------------------------------------------------------
+# Configuration
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class SensorArtifactConfig:
+    """Values of the hot-pixel and hit cleaner, loaded from YAML.
+
+    Every field is required, so the YAML file is the only place a value is set
+    (``configs/gate/sensor_artifacts.yaml`` carries the reasons). A bad value
+    raises at construction, naming the field and what was expected.
+
+    Attributes:
+        psf_fwhm_px: Full width at half maximum of the Gaussian PSF, in
+            pixels, > 0. A sensor fact; sets ``rho_min``.
+        read_noise_counts: Standard deviation of the white Gaussian read
+            noise, in counts, > 0. A sensor fact.
+        ring_inner_radius_px: Inner radius of the background ring, in pixels,
+            > 1, so the ring holds neither the pixel nor its four edge
+            neighbours (the shape statistic's noise formula assumes the three
+            terms share no pixel).
+        ring_outer_radius_px: Outer radius of the background ring, in pixels,
+            > ``ring_inner_radius_px``. The ring is every pixel centre at a
+            distance in ``[inner, outer]`` from the pixel.
+        excess_z: Brightness test: a flagged pixel exceeds the ring median by
+            at least ``excess_z`` noise sigma. > 0.
+        shape_z: Shape test: a flagged pixel's shape statistic lies below
+            ``-shape_z`` times its own noise sigma. > 0.
+        ratio_fraction: The ratio threshold as a fraction of ``rho_min``,
+            ``c = ratio_fraction * rho_min``, in ``(0, 1)``: 0 would make a
+            spike indistinguishable from flat noise, 1 would put light at the
+            threshold.
+        hot_frame_fraction: A pixel flagged in at least this fraction of the
+            frames is a hot pixel, in ``(0, 1]``.
+        spread_cell_px: Side of the cell over which ``shape_spread`` measures
+            the scene's own spread of the shape statistic, px, int >= 8.
+        spread_step_px: Spacing of the sample pixels of ``shape_spread``,
+            px, int in ``[1, spread_cell_px]``.
+    """
+
+    psf_fwhm_px: float
+    read_noise_counts: float
+    ring_inner_radius_px: float
+    ring_outer_radius_px: float
+    excess_z: float
+    shape_z: float
+    ratio_fraction: float
+    hot_frame_fraction: float
+    spread_cell_px: int
+    spread_step_px: int
+
+    def __post_init__(self) -> None:
+        """Validate every field so a bad config fails at load, not mid-run."""
+        for name in ("psf_fwhm_px", "read_noise_counts", "ring_inner_radius_px",
+                     "ring_outer_radius_px", "excess_z", "shape_z", "ratio_fraction",
+                     "hot_frame_fraction"):
+            value = getattr(self, name)
+            if not _is_real(value) or not math.isfinite(value) or value <= 0:
+                raise ValueError(f"{name} must be a finite number > 0; got {value!r}")
+        if self.ring_inner_radius_px <= 1.0:
+            raise ValueError(
+                f"ring_inner_radius_px must be > 1 px so the ring excludes the pixel and "
+                f"its four edge neighbours; got {self.ring_inner_radius_px!r}")
+        if self.ring_outer_radius_px <= self.ring_inner_radius_px:
+            raise ValueError(
+                f"ring_outer_radius_px must be > ring_inner_radius_px; got "
+                f"ring_inner_radius_px={self.ring_inner_radius_px!r}, "
+                f"ring_outer_radius_px={self.ring_outer_radius_px!r}")
+        if ring_offsets(self.ring_inner_radius_px, self.ring_outer_radius_px).shape[0] == 0:
+            raise ValueError(
+                f"the ring {self.ring_inner_radius_px!r} <= r <= "
+                f"{self.ring_outer_radius_px!r} px holds no pixel centre")
+        if self.ratio_fraction >= 1.0:
+            raise ValueError(f"ratio_fraction must be in (0, 1); got {self.ratio_fraction!r}")
+        if self.hot_frame_fraction > 1.0:
+            raise ValueError(
+                f"hot_frame_fraction must be in (0, 1]; got {self.hot_frame_fraction!r}")
+        if not isinstance(self.spread_cell_px, int) or isinstance(self.spread_cell_px, bool) \
+                or self.spread_cell_px < 8:
+            raise ValueError(f"spread_cell_px must be an int >= 8 (px); got {self.spread_cell_px!r}")
+        if not isinstance(self.spread_step_px, int) or isinstance(self.spread_step_px, bool) \
+                or not 1 <= self.spread_step_px <= self.spread_cell_px:
+            raise ValueError(f"spread_step_px must be an int in [1, spread_cell_px] (px); "
+                             f"got {self.spread_step_px!r}")
+
+    @property
+    def psf_sigma_px(self) -> float:
+        """Gaussian sigma of the PSF, in pixels, from its FWHM."""
+        return self.psf_fwhm_px * FWHM_TO_SIGMA
+
+    @classmethod
+    def from_mapping(cls, mapping: dict) -> "SensorArtifactConfig":
+        """Build a config from a mapping that holds exactly the dataclass's keys.
+
+        Args:
+            mapping: One entry per field. A missing or unknown key raises and
+                names the key.
+
+        Returns:
+            The validated config.
+        """
+        _check_keys(cls, mapping, "sensor artifact")
+        return cls(**{f.name: mapping[f.name] for f in fields(cls)})
+
+
+def load_config(path: str | Path) -> SensorArtifactConfig:
+    """Load a sensor artifact config from a YAML file.
+
+    Args:
+        path: YAML file whose top level is a mapping with exactly the fields
+            of ``SensorArtifactConfig``.
+
+    Returns:
+        The validated config.
+    """
+    with open(path) as f:
+        doc = yaml.safe_load(f)
+    if not isinstance(doc, dict):
+        raise ValueError(f"{path}: top level must be a mapping; got {type(doc).__name__}")
+    return SensorArtifactConfig.from_mapping(doc)
+
+
+# ---------------------------------------------------------------------------
+# The PSF guarantee
+# ---------------------------------------------------------------------------
+
+def _pixel_integrated_1d(sigma_px: float, offsets: np.ndarray, half_size: int) -> np.ndarray:
+    """Fraction of a 1D Gaussian that falls in each pixel, for shifted centres.
+
+    The 2D pixel-integrated Gaussian is separable, so its footprint is the
+    outer product of two of these profiles.
+
+    Args:
+        sigma_px: Gaussian sigma, in pixels, > 0.
+        offsets: Sub-pixel position of the Gaussian's centre relative to pixel
+            0, in pixels, shape ``(N,)``.
+        half_size: Pixels ``-h .. h`` are evaluated, int >= 1.
+
+    Returns:
+        Profiles, float64, shape ``(N, 2 h + 1)``; entry ``(n, k)`` is the
+        integral over ``[k - h - 0.5, k - h + 0.5]`` of a unit Gaussian
+        centred at ``offsets[n]``.
+    """
+    r = np.arange(-half_size, half_size + 1, dtype=np.float64)[None, :]
+    d = r - np.asarray(offsets, dtype=np.float64)[:, None]
+    scale = sigma_px * math.sqrt(2.0)
+    return 0.5 * (special.erf((d + 0.5) / scale) - special.erf((d - 0.5) / scale))
+
+
+def psf_edge_ratio_grid(psf_fwhm_px: float, n_grid: int = 41) -> tuple[np.ndarray, np.ndarray]:
+    """Edge-neighbour-to-centre ratio of a point source over sub-pixel offsets.
+
+    For a point at offset ``(dy, dx)`` from a pixel centre, the footprint is
+    the pixel-integrated Gaussian PSF (erf integration over each square
+    pixel). The pixel with the largest value is the centre; the ratio is the
+    mean of its four edge neighbours divided by its value. Because the
+    footprint is the outer product of two 1D profiles, the brightest pixel is
+    the brightest of each profile and the ratio is
+    ``(R_y + R_x) / 4`` with ``R = (g[i - 1] + g[i + 1]) / g[i]`` per axis.
+
+    It exists so ``psf_edge_ratio_min`` and its tests read the same table.
+
+    Args:
+        psf_fwhm_px: PSF full width at half maximum, in pixels, > 0.
+        n_grid: Grid points per axis over ``[-0.5, 0.5]``, an odd int >= 3 so
+            zero offset is on the grid. Default 41 (a 0.025 px step).
+
+    Returns:
+        ``(offsets, ratio)``: offsets in pixels, float64, shape ``(n_grid,)``;
+        ratio, float64, shape ``(n_grid, n_grid)``, axis order
+        ``(dy, dx)``, dimensionless.
+    """
+    if not _is_real(psf_fwhm_px) or not math.isfinite(psf_fwhm_px) or psf_fwhm_px <= 0:
+        raise ValueError(f"psf_fwhm_px must be a finite number > 0 (pixels); got {psf_fwhm_px!r}")
+    if not isinstance(n_grid, int) or isinstance(n_grid, bool) or n_grid < 3 or n_grid % 2 == 0:
+        raise ValueError(f"n_grid must be an odd int >= 3; got {n_grid!r}")
+    offsets = np.linspace(-0.5, 0.5, n_grid)
+    # Half-size 2 holds the brightest pixel (index -1, 0 or 1 for offsets in
+    # [-0.5, 0.5], ties at +/-0.5) and both of its neighbours.
+    g = _pixel_integrated_1d(psf_fwhm_px * FWHM_TO_SIGMA, offsets, 2)     # (n, 5)
+    i = np.argmax(g, axis=1)
+    rows = np.arange(n_grid)
+    axis_ratio = (g[rows, i - 1] + g[rows, i + 1]) / g[rows, i]           # (n,)
+    ratio = 0.25 * (axis_ratio[:, None] + axis_ratio[None, :])
+    return offsets, ratio
+
+
+def psf_edge_ratio_min(psf_fwhm_px: float, n_grid: int = 41) -> float:
+    """Lowest edge-neighbour-to-centre ratio a point source can leave.
+
+    This is ``rho_min`` of the guarantee: light through the PSF leaves on the
+    four edge neighbours of its brightest pixel a mean of at least
+    ``rho_min`` times that pixel's value, so a pixel whose neighbours fall
+    far below that cannot be light. The minimum is reached with the point on
+    the pixel centre (0.539 at FWHM 2.0 px); a sharper PSF gives a lower
+    value.
+
+    Args:
+        psf_fwhm_px: PSF full width at half maximum, in pixels, > 0.
+        n_grid: Grid points per axis over the offset square ``[-0.5, 0.5]^2``,
+            odd int >= 3. Default 41.
+
+    Returns:
+        The minimum ratio over the grid, dimensionless, in ``(0, 1)``.
+    """
+    return float(psf_edge_ratio_grid(psf_fwhm_px, n_grid)[1].min())
+
+
+def ring_offsets(inner_radius_px: float, outer_radius_px: float) -> np.ndarray:
+    """Integer offsets of the pixel centres in a ring around a pixel.
+
+    Args:
+        inner_radius_px: Smallest centre distance included, in pixels.
+        outer_radius_px: Largest centre distance included, in pixels.
+
+    Returns:
+        Offsets ``(dy, dx)``, int64, shape ``(n_ring, 2)``, in row-major order,
+        every one with ``inner <= hypot(dy, dx) <= outer``.
+    """
+    half = int(math.floor(outer_radius_px))
+    r = np.arange(-half, half + 1)
+    dy, dx = np.meshgrid(r, r, indexing="ij")
+    d = np.hypot(dy, dx)
+    keep = (d >= inner_radius_px) & (d <= outer_radius_px)
+    return np.stack([dy[keep], dx[keep]], axis=1).astype(np.int64)
+
+
+def _ring_mask(y: np.ndarray, x: np.ndarray, height: int, width: int,
+               offsets: np.ndarray) -> np.ndarray:
+    """Which ring offsets each listed pixel uses.
+
+    An offset is used when it and its point reflection both fall inside the
+    frame, so the ring stays point-symmetric about the pixel: ring values
+    toward a nearby bright point are matched by values on the far side, as in
+    the interior, and the median stays near the background. A ring merely cut
+    at the edge keeps only the side toward the frame, where a bright point
+    inside the frame raises most of it. Over isolated points placed on a
+    grid reaching 3 px beyond the edges, pixels outside the corner blocks
+    reached ``S / E = -3.8`` with a cut ring and stayed at
+    ``S / E >= 0.23`` with the symmetric ring. Where no symmetric pair fits (the
+    2 x 2 block at each corner for a ring of radius 2 to 3 px) every in-frame
+    offset is used, and the guarantee of ``spike_flags`` does not hold there.
+
+    Args:
+        y: Row per pixel, int64, shape ``(P,)``.
+        x: Column per pixel, int64, shape ``(P,)``.
+        height: Frame height ``H``, pixels.
+        width: Frame width ``W``, pixels.
+        offsets: Ring offsets ``(dy, dx)``, int64, shape ``(n_ring, 2)``.
+
+    Returns:
+        Mask, bool, shape ``(P, n_ring)``.
+    """
+    def inside(sign: int) -> np.ndarray:
+        """Mask ``(P, n_ring)``: offset times ``sign`` (+1 or -1) lands in the frame."""
+        yy = y[:, None] + sign * offsets[None, :, 0]
+        xx = x[:, None] + sign * offsets[None, :, 1]
+        return (yy >= 0) & (yy < height) & (xx >= 0) & (xx < width)
+
+    forward = inside(1)
+    symmetric = forward & inside(-1)
+    none = ~symmetric.any(axis=1)
+    symmetric[none] = forward[none]
+    return symmetric
+
+
+def ring_count_map(height: int, width: int, offsets: np.ndarray) -> np.ndarray:
+    """Number of ring pixels each pixel's ring median uses.
+
+    The full ring in the interior; the point-symmetric part inside the frame
+    near an edge; every in-frame ring pixel where no symmetric pair fits (see
+    ``_ring_mask``). A pixel near an edge has fewer ring pixels and a noisier
+    ring median.
+
+    Args:
+        height: Frame height ``H``, pixels.
+        width: Frame width ``W``, pixels.
+        offsets: Ring offsets ``(dy, dx)``, int64, shape ``(n_ring, 2)``.
+
+    Returns:
+        Counts, int64, shape ``(H, W)``.
+    """
+    y, x = (a.reshape(-1) for a in np.indices((height, width), dtype=np.int64))
+    return _ring_mask(y, x, height, width, offsets).sum(axis=1).reshape(height, width)
+
+
+def neighbour_count_map(height: int, width: int) -> np.ndarray:
+    """Number of neighbours the shape statistic averages, per pixel.
+
+    4 in the interior (the four edge neighbours); 2 on an edge row or column
+    (the two in-frame neighbours along the edge) and at a corner (the two
+    inward neighbours). See ``spike_flags`` for why an edge pixel uses the
+    pair along the edge.
+
+    Args:
+        height: Frame height ``H``, pixels, >= 3.
+        width: Frame width ``W``, pixels, >= 3.
+
+    Returns:
+        Counts, int64, shape ``(H, W)``.
+    """
+    n = np.full((height, width), 2, dtype=np.int64)
+    n[1:-1, 1:-1] = 4
+    return n
+
+
+def shape_noise_map(config: SensorArtifactConfig, rho_min: float, height: int,
+                    width: int) -> np.ndarray:
+    """Noise sigma of the shape statistic, per pixel, in units of the pixel noise.
+
+    The shape statistic is ``S = e - c E = mean(n) - c p - (1 - c) b`` with
+    ``p`` the pixel, ``n`` its ``k`` neighbours and ``b`` the median of its
+    ``m`` in-frame ring pixels. The three terms share no pixel (the ring
+    starts beyond 1 px), so under white noise of sigma 1 their variances add:
+    ``1/k + c^2 + (1 - c)^2 var_b``, with ``var_b = pi / (2 m)`` the
+    large-sample variance of a median of ``m`` Gaussian samples. The formula
+    is at or above the exact variance for every ring size that occurs (m = 20:
+    0.0785 against 0.0734; m = 4: 0.393 against 0.298; m = 2: 0.785 against
+    0.5), so the test is conservative: about 0.3 percent in the interior
+    factor, more near edges.
+
+    Args:
+        config: Cleaner config; uses the ring radii and ``ratio_fraction``.
+        rho_min: The PSF's ratio floor, from ``psf_edge_ratio_min``.
+        height: Frame height ``H``, pixels, >= 3.
+        width: Frame width ``W``, pixels, >= 3.
+
+    Returns:
+        ``sigma_s / noise_sigma``, float64, shape ``(H, W)``, dimensionless;
+        0.604 in the interior at the shipped config.
+    """
+    c = config.ratio_fraction * rho_min
+    offsets = ring_offsets(config.ring_inner_radius_px, config.ring_outer_radius_px)
+    m = ring_count_map(height, width, offsets)
+    k = neighbour_count_map(height, width)
+    var_b = math.pi / (2.0 * m)
+    return np.sqrt(1.0 / k + c * c + (1.0 - c) ** 2 * var_b)
+
+
+# ---------------------------------------------------------------------------
+# The per-image test
+# ---------------------------------------------------------------------------
+
+def _as_images(images: np.ndarray, name: str, min_side: int) -> np.ndarray:
+    """Check a stack of images and return it as float64.
+
+    Args:
+        images: Images, axis order ``(N, H, W)``, counts, any real dtype.
+        name: Argument name, for error messages.
+        min_side: Smallest allowed ``H`` and ``W``, in pixels.
+
+    Returns:
+        The same values as float64, shape ``(N, H, W)``.
+    """
+    v = np.asarray(images)
+    if v.ndim != 3:
+        raise ValueError(f"{name} must be 3D (N, H, W); got shape {v.shape}")
+    if v.dtype == bool or not (np.issubdtype(v.dtype, np.integer)
+                               or np.issubdtype(v.dtype, np.floating)):
+        raise ValueError(f"{name} must hold real numbers (counts); got dtype {v.dtype}")
+    if v.shape[0] < 1:
+        raise ValueError(f"{name} must hold at least one image; got shape {v.shape}")
+    if v.shape[1] < min_side or v.shape[2] < min_side:
+        raise ValueError(f"{name} images must be at least {min_side} x {min_side} px; "
+                         f"got shape {v.shape}")
+    v = v.astype(np.float64, copy=False)
+    if not np.isfinite(v).all():
+        raise ValueError(f"{name} holds non-finite values; counts must be finite")
+    return v
+
+
+def _min_side(config: SensorArtifactConfig) -> int:
+    """Smallest frame side the spike test accepts, in pixels.
+
+    At least 3 so every edge pixel that is not a corner has both neighbours
+    along its edge, and at least ``floor(ring_outer_radius_px) + 1`` so the
+    ring can reach into the frame from a corner. Whether every pixel then has
+    an in-frame ring pixel is checked on the count map, which raises if not.
+    """
+    return max(3, int(math.floor(config.ring_outer_radius_px)) + 1)
+
+
+def _ring_median_at(images: np.ndarray, t: np.ndarray, y: np.ndarray, x: np.ndarray,
+                    offsets: np.ndarray) -> np.ndarray:
+    """Median of the ring pixels around listed pixels, chosen by ``_ring_mask``.
+
+    Ring pixels outside the frame are left out (not mirrored), so a spike on
+    an edge never sees a copy of itself or of its neighbours. For an even
+    number of ring pixels the median is the mean of the two middle values.
+    SciPy's ``median_filter`` returns the upper of the two instead, which sits
+    0.061 sigma above the noise mean for 20 samples and would bias the shape
+    statistic; the symmetric median keeps it centred under noise.
+
+    Args:
+        images: Images, float64, axis order ``(N, H, W)``, counts.
+        t: Image index per pixel, int64, shape ``(P,)``.
+        y: Row per pixel, int64, shape ``(P,)``.
+        x: Column per pixel, int64, shape ``(P,)``.
+        offsets: Ring offsets ``(dy, dx)``, int64, shape ``(n_ring, 2)``.
+
+    Returns:
+        Ring median per pixel, float64, shape ``(P,)``, counts. Every listed
+        pixel must have at least one in-frame ring pixel.
+    """
+    _, h, w = images.shape
+    out = np.empty(t.shape[0], dtype=np.float64)
+    for start in range(0, t.shape[0], _CHUNK_PIXELS):
+        sl = slice(start, start + _CHUNK_PIXELS)
+        yy = y[sl, None] + offsets[None, :, 0]                        # (P, n_ring)
+        xx = x[sl, None] + offsets[None, :, 1]
+        inside = _ring_mask(y[sl], x[sl], h, w, offsets)
+        vals = images[t[sl, None], np.clip(yy, 0, h - 1), np.clip(xx, 0, w - 1)]
+        # Unused entries sort to the end as +inf; the median of the m used
+        # values is the mean of sorted entries (m - 1) // 2 and m // 2.
+        vals = np.sort(np.where(inside, vals, np.inf), axis=1)
+        m = inside.sum(axis=1)
+        lo = np.take_along_axis(vals, ((m - 1) // 2)[:, None], axis=1)[:, 0]
+        hi = np.take_along_axis(vals, (m // 2)[:, None], axis=1)[:, 0]
+        out[sl] = 0.5 * (lo + hi)
+    return out
+
+
+def _neighbour_mean(images: np.ndarray) -> np.ndarray:
+    """Mean of the neighbours the shape statistic uses, at every pixel.
+
+    Interior: the four edge neighbours. Edge row or column (not a corner): the
+    two neighbours along the edge. Corner: the two inward neighbours.
+
+    Args:
+        images: Images, float64, axis order ``(N, H, W)``, counts,
+            ``H, W >= 3``.
+
+    Returns:
+        Neighbour mean, float64, shape ``(N, H, W)``, counts.
+    """
+    v = images
+    n = np.empty_like(v)
+    n[:, 1:-1, 1:-1] = 0.25 * (v[:, :-2, 1:-1] + v[:, 2:, 1:-1]
+                               + v[:, 1:-1, :-2] + v[:, 1:-1, 2:])
+    n[:, 0, 1:-1] = 0.5 * (v[:, 0, :-2] + v[:, 0, 2:])
+    n[:, -1, 1:-1] = 0.5 * (v[:, -1, :-2] + v[:, -1, 2:])
+    n[:, 1:-1, 0] = 0.5 * (v[:, :-2, 0] + v[:, 2:, 0])
+    n[:, 1:-1, -1] = 0.5 * (v[:, :-2, -1] + v[:, 2:, -1])
+    n[:, 0, 0] = 0.5 * (v[:, 1, 0] + v[:, 0, 1])
+    n[:, 0, -1] = 0.5 * (v[:, 1, -1] + v[:, 0, -2])
+    n[:, -1, 0] = 0.5 * (v[:, -2, 0] + v[:, -1, 1])
+    n[:, -1, -1] = 0.5 * (v[:, -2, -1] + v[:, -1, -2])
+    return n
+
+
+def _check_noise(noise_sigma_counts: float) -> None:
+    """Raise unless the noise sigma is a finite number > 0 (counts)."""
+    if not isinstance(noise_sigma_counts, (int, float, np.integer, np.floating)) \
+            or isinstance(noise_sigma_counts, bool) or not math.isfinite(noise_sigma_counts) \
+            or noise_sigma_counts <= 0:
+        raise ValueError(f"noise_sigma_counts must be a finite number > 0 (counts); "
+                         f"got {noise_sigma_counts!r}")
+
+
+def _prepare(images: np.ndarray, config: SensorArtifactConfig,
+             noise_sigma_counts: float) -> tuple[np.ndarray, np.ndarray, float, np.ndarray]:
+    """Shared checks and constants of ``spike_statistics`` and ``spike_flags``.
+
+    Returns:
+        ``(v, offsets, c, sigma_s)``: images as float64 ``(N, H, W)``; ring
+        offsets ``(n_ring, 2)``; ratio threshold ``c``; shape-statistic noise
+        sigma in counts, float64 ``(H, W)``.
+    """
+    v = _as_images(images, "images", _min_side(config))
+    _check_noise(noise_sigma_counts)
+    offsets = ring_offsets(config.ring_inner_radius_px, config.ring_outer_radius_px)
+    _, h, w = v.shape
+    if ring_count_map(h, w, offsets).min() < 1:
+        raise ValueError(f"images of {h} x {w} px leave a pixel with no ring pixel inside "
+                         f"the frame; use larger images")
+    rho_min = psf_edge_ratio_min(config.psf_fwhm_px)
+    c = config.ratio_fraction * rho_min
+    sigma_s = noise_sigma_counts * shape_noise_map(config, rho_min, h, w)
+    return v, offsets, c, sigma_s
+
+
+@dataclass(frozen=True)
+class SpikeStatistics:
+    """The two statistics of the per-image test at every pixel.
+
+    Attributes:
+        excess: ``E = p - b``, float64, shape ``(N, H, W)``, counts.
+        shape: ``S = e - c E`` with ``e = mean(neighbours) - b``, float64,
+            shape ``(N, H, W)``, counts.
+        ring_median: ``b``, float64, shape ``(N, H, W)``, counts.
+        shape_sigma_counts: Noise sigma of ``S`` under white noise, float64,
+            shape ``(H, W)``, counts.
+        ratio_threshold: ``c = ratio_fraction * rho_min``, dimensionless.
+    """
+
+    excess: np.ndarray
+    shape: np.ndarray
+    ring_median: np.ndarray
+    shape_sigma_counts: np.ndarray
+    ratio_threshold: float
+
+
+def spike_statistics(images: np.ndarray, config: SensorArtifactConfig,
+                     noise_sigma_counts: float) -> SpikeStatistics:
+    """Excess and shape statistics of the spike test at every pixel.
+
+    The reference computation behind ``spike_flags``: the ring median is
+    evaluated at every pixel, which ``spike_flags`` avoids. It exists so the
+    statistics' noise and the fast path can be checked against it. Meant for
+    small images: it holds ``n_ring`` values per pixel per chunk.
+
+    Args:
+        images: Images, axis order ``(N, H, W)``, counts, any real dtype,
+            finite, ``H, W >= max(3, floor(ring_outer_radius_px) + 1)``.
+        config: Cleaner config.
+        noise_sigma_counts: White noise sigma of one pixel of ``images``,
+            counts, > 0.
+
+    Returns:
+        The statistics, see ``SpikeStatistics``.
+    """
+    v, offsets, c, sigma_s = _prepare(images, config, noise_sigma_counts)
+    t, y, x = (a.reshape(-1) for a in np.indices(v.shape, dtype=np.int64))
+    b = _ring_median_at(v, t, y, x, offsets).reshape(v.shape)
+    excess = v - b
+    shape = (_neighbour_mean(v) - b) - c * excess
+    return SpikeStatistics(excess=excess, shape=shape, ring_median=b,
+                           shape_sigma_counts=sigma_s, ratio_threshold=c)
+
+
+MAD_TO_SIGMA = 1.4826
+"""Standard deviation over median absolute deviation for a normal distribution."""
+
+
+def shape_spread(images: np.ndarray, config: SensorArtifactConfig,
+                 noise_sigma_counts: float) -> np.ndarray:
+    """Robust spread of the shape statistic in each cell of each image, measured from the image.
+
+    The read-noise sigma of ``S`` (``shape_noise_map``) is its spread on a
+    flat background. Light that fills the ring (a sharp terrain texture, a
+    cloud's structure) scatters ``S`` further, and against a ring median it
+    leaves ``S`` somewhat below 0 before any noise (module docstring), so at
+    the read-noise sigma such pixels pass for spikes: on validation scenes
+    of the layered set, 34 to 219 terrain pixels per scene as hot pixels in
+    the time-mean image. This measures, per cell of
+    ``spread_cell_px`` and per image, ``1.4826 * MAD(S)`` over a grid of
+    sample pixels ``spread_step_px`` apart; spikes are a small minority of
+    pixels and leave the median absolute deviation where the light puts it.
+    It is a fact of the scene measured from its pixels, not a value given to
+    the method.
+
+    Args:
+        images: Images, axis order ``(N, H, W)``, counts.
+        config: Cleaner config; uses ``spread_cell_px`` and ``spread_step_px``.
+        noise_sigma_counts: White noise sigma of one pixel, counts, > 0.
+
+    Returns:
+        Spread of ``S``, float64 ``(N, ny, nx)`` counts, with
+        ``ny = max(1, H // spread_cell_px)`` and likewise ``nx``; pixel row
+        ``y`` belongs to cell row ``min(y // spread_cell_px, ny - 1)``.
+    """
+    v, offsets, c, _ = _prepare(images, config, noise_sigma_counts)
+    n, h, w = v.shape
+    cell, step = config.spread_cell_px, config.spread_step_px
+    ny, nx = max(1, h // cell), max(1, w // cell)
+    ys = np.arange(step // 2, h, step, dtype=np.int64)
+    xs = np.arange(step // 2, w, step, dtype=np.int64)
+    gy, gx = np.meshgrid(ys, xs, indexing="ij")
+    t = np.repeat(np.arange(n, dtype=np.int64), gy.size)
+    y = np.tile(gy.ravel(), n)
+    x = np.tile(gx.ravel(), n)
+    b = _ring_median_at(v, t, y, x, offsets)
+    p = v[t, y, x]
+    shape = ((_neighbour_mean(v)[t, y, x] - b) - c * (p - b)).reshape(n, ys.size, xs.size)
+    cy = np.minimum(ys // cell, ny - 1)
+    cx = np.minimum(xs // cell, nx - 1)
+    out = np.empty((n, ny, nx), dtype=np.float64)
+    for iy in range(ny):
+        for ix in range(nx):
+            block = shape[:, cy == iy][:, :, cx == ix].reshape(n, -1)
+            med = np.median(block, axis=1, keepdims=True)
+            out[:, iy, ix] = MAD_TO_SIGMA * np.median(np.abs(block - med), axis=1)
+    return out
+
+
+def spike_flags(images: np.ndarray, config: SensorArtifactConfig,
+                noise_sigma_counts: float, scene_spread: bool = False) -> np.ndarray:
+    """Classify as artifacts the pixels that are sharper than the PSF allows: single-pixel spikes.
+
+    Per pixel, with ``p`` its value, ``b`` the median of the in-frame ring
+    pixels at distance ``[ring_inner_radius_px, ring_outer_radius_px]`` and
+    ``e`` the mean of its neighbours minus ``b``: ``E = p - b`` and
+    ``S = e - c E`` with ``c = ratio_fraction * rho_min``. A pixel is flagged
+    when ``E >= excess_z * noise_sigma`` and ``S < -shape_z * sigma_s``, with
+    ``sigma_s`` the noise sigma of ``S`` at that pixel (``shape_noise_map``).
+
+    Light of any amplitude on a flat background has ``S = (rho - c) E >= 0``
+    before noise when the ring sees only the background. A point's own PSF
+    tail raises the ring median by at most 4.5 percent of the point's peak at
+    FWHM 2 px (a centred point), which lowers ``S`` by ``(1 - c)`` times that
+    and still leaves ``S >= 0.24 E``. So light is flagged only by a noise
+    excursion of more than ``shape_z`` sigma, never deterministically, while a
+    spike of amplitude ``A`` moves ``S`` by ``-c A``.
+
+    Frame edges. Nothing outside the frame is used and nothing is mirrored.
+    The pixel-integrated Gaussian is separable, so the mean of the two
+    neighbours along one axis over the centre is at least ``rho_min`` for a
+    point anywhere, inside the frame or out. An edge pixel therefore uses the
+    two neighbours along its edge and keeps the guarantee. It does not use the
+    inward neighbour: for light from beyond the edge the edge pixel is a local
+    maximum that decays inward, the inward ratio falls toward 0, and a
+    mirrored copy repeats that decay on both sides (on a periodic texture,
+    mirroring classified one edge pixel as an artifact in 13 of 121 noisy
+    frames). The ring
+    is likewise kept point-symmetric about the pixel (``_ring_mask``). With
+    both, an isolated pixel-integrated point anywhere, inside the frame or
+    beyond its edge, leaves ``S >= 0.23 E`` at every pixel outside the 2 x 2
+    corner blocks. At the four corner pixels no axis has both neighbours in
+    the frame and the two inward neighbours are used; in the corner blocks
+    the ring is one-sided. A spike there is still found, but the guarantee
+    does not hold for light from just outside the corner.
+
+    Fast path. Since ``S = (mean(n) - p) + (1 - c) E``, the two tests together
+    imply ``p - mean(n) > shape_z sigma_s + (1 - c) excess_z noise_sigma``
+    (``1 - c > 0``). That bound needs no median, so the ring median is
+    computed only at the pixels that pass it; it never drops a pixel the full
+    test classifies as an artifact. The bound is lowered by ``1e-6 noise_sigma`` to absorb
+    floating-point rounding (values of counts up to 65535 round at 1e-11).
+
+    Args:
+        images: Images, axis order ``(N, H, W)``, counts, any real dtype,
+            finite, ``H, W >= max(3, floor(ring_outer_radius_px) + 1)``.
+        config: Cleaner config.
+        noise_sigma_counts: White noise sigma of one pixel of ``images``,
+            counts, > 0. Read noise for a raw frame, read noise over
+            ``sqrt(T)`` for a mean of ``T`` frames.
+        scene_spread: When True, the sigma of ``S`` at a pixel is the larger
+            of its read-noise value and ``shape_spread`` of its cell in its
+            image. This only raises the bar, so light the plain test never
+            classifies as an artifact is not classified as one either. Default
+            False, the plain test.
+
+    Returns:
+        True where a pixel is classified as an artifact, bool, shape
+        ``(N, H, W)``.
+    """
+    v, offsets, c, sigma_s = _prepare(images, config, noise_sigma_counts)
+    n, h, w = v.shape
+    if scene_spread:
+        spread = shape_spread(v, config, noise_sigma_counts)                    # (N, ny, nx)
+        ry = np.minimum(np.arange(h) // config.spread_cell_px, spread.shape[1] - 1)
+        rx = np.minimum(np.arange(w) // config.spread_cell_px, spread.shape[2] - 1)
+        sigma_s = np.maximum(sigma_s[None], spread[:, ry][:, :, rx])           # (N, H, W)
+    else:
+        sigma_s = np.broadcast_to(sigma_s[None], v.shape)
+    excess_floor = config.excess_z * noise_sigma_counts
+    nbar = _neighbour_mean(v)
+    bound = (config.shape_z * sigma_s + (1.0 - c) * excess_floor
+             - 1e-6 * noise_sigma_counts)                                    # (N, H, W)
+    t, y, x = np.nonzero((v - nbar) > bound)
+    flags = np.zeros(v.shape, dtype=bool)
+    if t.size == 0:
+        return flags
+    b = _ring_median_at(v, t, y, x, offsets)
+    excess = v[t, y, x] - b
+    shape = (nbar[t, y, x] - b) - c * excess
+    hit = (excess >= excess_floor) & (shape < -config.shape_z * sigma_s[t, y, x])
+    flags[t[hit], y[hit], x[hit]] = True
+    return flags
+
+
+# ---------------------------------------------------------------------------
+# Replacement and artifact correction
+# ---------------------------------------------------------------------------
+
+def _mean_of_good(volume: np.ndarray, good: np.ndarray, t: np.ndarray, y: np.ndarray,
+                  x: np.ndarray, offsets: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Sum and count of the usable pixels at given offsets from listed pixels.
+
+    A pixel at an offset is usable when it lies inside the frame (no
+    mirroring: a pixel is never averaged with copies of its own neighbours)
+    and ``good`` is True there.
+
+    Args:
+        volume: Frames, float64, axis order ``(T, H, W)``, counts.
+        good: Usable pixels, bool, shape ``(T, H, W)``.
+        t: Frame per listed pixel, int64, shape ``(P,)``.
+        y: Row per listed pixel, int64, shape ``(P,)``.
+        x: Column per listed pixel, int64, shape ``(P,)``.
+        offsets: ``(dy, dx)`` offsets, int64, shape ``(K, 2)``.
+
+    Returns:
+        ``(total, count)``: float64 sum of usable values, counts, shape
+        ``(P,)``; int64 number of usable pixels, shape ``(P,)``.
+    """
+    _, h, w = volume.shape
+    total = np.zeros(t.shape[0], dtype=np.float64)
+    count = np.zeros(t.shape[0], dtype=np.int64)
+    for dy, dx in offsets:
+        yy = y + dy
+        xx = x + dx
+        inside = (yy >= 0) & (yy < h) & (xx >= 0) & (xx < w)
+        yc = np.clip(yy, 0, h - 1)
+        xc = np.clip(xx, 0, w - 1)
+        ok = inside & good[t, yc, xc]
+        total += np.where(ok, volume[t, yc, xc], 0.0)
+        count += ok
+    return total, count
+
+
+def replace_pixels(volume: np.ndarray, replaced: np.ndarray, *,
+                   ring_inner_radius_px: float = 2.0,
+                   ring_outer_radius_px: float = 3.0) -> np.ndarray:
+    """Replace masked pixels by the mean of their unmasked neighbours, per frame.
+
+    Each replaced pixel takes the mean of its 8 neighbours that are inside the
+    frame and not replaced themselves; if none qualifies (a cluster of
+    replaced pixels), the mean of the unreplaced pixels of the ring
+    ``[ring_inner_radius_px, ring_outer_radius_px]``; if still none, it keeps
+    its value. Every other pixel is unchanged.
+
+    The weights depend only on ``replaced``, so for a fixed mask the result is
+    linear in ``volume``: ``replace_pixels(a + b, m) = replace_pixels(a, m) +
+    replace_pixels(b, m)``. That is what lets the same mask be applied to the
+    separate additive parts of a scene and have the parts still add up to the
+    cleaned whole.
+
+    Args:
+        volume: Frames, axis order ``(T, H, W)``, counts, any real dtype,
+            finite.
+        replaced: Pixels to replace, bool, shape ``(T, H, W)``.
+        ring_inner_radius_px: Inner radius of the fallback ring, pixels.
+            Default 2.0, the shipped config's ``ring_inner_radius_px``.
+        ring_outer_radius_px: Outer radius of the fallback ring, pixels,
+            > ``ring_inner_radius_px``. Default 3.0, the shipped config's
+            ``ring_outer_radius_px``.
+
+    Returns:
+        Cleaned frames, float64, shape ``(T, H, W)``, counts.
+    """
+    v = _as_images(volume, "volume", 1)
+    m = np.asarray(replaced)
+    if m.dtype != bool or m.shape != v.shape:
+        raise ValueError(f"replaced must be a bool array of the volume's shape {v.shape}; "
+                         f"got dtype {m.dtype}, shape {m.shape}")
+    for name, value in (("ring_inner_radius_px", ring_inner_radius_px),
+                        ("ring_outer_radius_px", ring_outer_radius_px)):
+        if not _is_real(value) or not math.isfinite(value) or value <= 0:
+            raise ValueError(f"{name} must be a finite number > 0 (pixels); got {value!r}")
+    if ring_outer_radius_px <= ring_inner_radius_px:
+        raise ValueError(f"ring_outer_radius_px must be > ring_inner_radius_px; got "
+                         f"{ring_inner_radius_px!r}, {ring_outer_radius_px!r}")
+    out = v.copy()
+    t, y, x = np.nonzero(m)
+    if t.size == 0:
+        return out
+    good = ~m
+    total, count = _mean_of_good(v, good, t, y, x, _EIGHT_NEIGHBOURS)
+    use = count > 0
+    out[t[use], y[use], x[use]] = total[use] / count[use]
+    rest = ~use
+    if rest.any():
+        tr, yr, xr = t[rest], y[rest], x[rest]
+        ring = ring_offsets(ring_inner_radius_px, ring_outer_radius_px)
+        total_r, count_r = _mean_of_good(v, good, tr, yr, xr, ring)
+        ok = count_r > 0
+        out[tr[ok], yr[ok], xr[ok]] = total_r[ok] / count_r[ok]
+    return out
+
+
+@dataclass(frozen=True)
+class CleaningResult:
+    """What ``clean`` found and the frames with it removed.
+
+    Attributes:
+        cleaned: Frames with hot pixels and hits replaced, float64, axis order
+            ``(T, H, W)``, counts.
+        replaced: Pixels that were replaced, bool, ``(T, H, W)``: ``hits``
+            or a hot pixel in any frame.
+        hot_pixels: Hot sensor pixels, bool, ``(H, W)``.
+        hits: Single-frame hits, bool, ``(T, H, W)``; never on a hot pixel.
+        rho_min: The PSF's edge-neighbour ratio floor used, dimensionless.
+    """
+
+    cleaned: np.ndarray
+    replaced: np.ndarray
+    hot_pixels: np.ndarray
+    hits: np.ndarray
+    rho_min: float
+
+
+def clean(volume: np.ndarray, config: SensorArtifactConfig) -> CleaningResult:
+    """Find hot pixels and hits in a raw frame volume and replace them.
+
+    1. Classify single-pixel spikes in every frame as artifacts
+       (``spike_flags`` at the read noise). The plain test: with the scene's spread as a floor here too, a
+       textured cell's floor of several read-noise sigma hid hot pixels of 30
+       to 47 sigma and half the hits on validation scenes, while without it
+       a strongly textured cloud leaves some of its own voxels flagged as hits
+       (reported against the record in the phase's handoff).
+    2. A pixel flagged in at least ``hot_frame_fraction * T`` frames is a hot
+       pixel: a hit lasts one frame, so a pixel flagged in that many frames is
+       fixed on the sensor.
+    3. Faint hot pixels: the per-pixel time mean over the frames in which the
+       pixel was not flagged (all frames where it was flagged in every one),
+       tested by ``spike_flags`` at read noise over ``sqrt(T)`` with the
+       scene's own spread of the shape statistic, measured on the mean image,
+       as a floor on its sigma (``scene_spread``): read noise falls by
+       ``sqrt(T)`` in the mean and a still texture does not, and without the
+       floor terrain pixels pass for faint hot pixels. The mean of light is light, so the guarantee carries over
+       (within the limits in the module docstring); a median over time of
+       moving cloud would make sharp features that the test could classify as
+       artifacts.
+    4. Hot pixels are the union of 2 and 3; hits are the remaining artifact pixels.
+    5. Replace both (``replace_pixels``) with the config's ring as fallback.
+
+    A missed hit of amplitude ``A`` adds ``A / T`` to the time mean, which is
+    far below the mean's own detection limit for any hit too faint to be
+    flagged in its frame, so a hit is not mistaken for a hot pixel. With
+    ``T = 1`` a hit and a hot pixel are the same thing and every artifact pixel
+    is reported as a hot pixel.
+
+    Args:
+        volume: Raw frames, axis order ``(T, H, W)``, counts, any real dtype
+            (the dataset stores uint16), finite, non-empty,
+            ``H, W >= max(3, floor(ring_outer_radius_px) + 1)``.
+        config: Cleaner config.
+
+    Returns:
+        The artifact-correction result, see ``CleaningResult``.
+    """
+    v = _as_images(volume, "volume", _min_side(config))
+    n_frames = v.shape[0]
+    rho_min = psf_edge_ratio_min(config.psf_fwhm_px)
+
+    flags = spike_flags(v, config, config.read_noise_counts)                  # (T, H, W)
+    count = flags.sum(axis=0)                                                  # (H, W)
+    hot_bright = count >= config.hot_frame_fraction * n_frames
+
+    keep = ~flags
+    n_keep = keep.sum(axis=0)
+    mean_kept = np.sum(v, axis=0, where=keep) / np.maximum(n_keep, 1)
+    mean_img = np.where(n_keep > 0, mean_kept, v.mean(axis=0))                 # (H, W)
+    hot_faint = spike_flags(mean_img[None], config, config.read_noise_counts / math.sqrt(n_frames),
+                            scene_spread=True)[0]
+
+    hot = hot_bright | hot_faint
+    hits = flags & ~hot[None]
+    replaced = hits | hot[None]
+    cleaned = replace_pixels(v, replaced, ring_inner_radius_px=config.ring_inner_radius_px,
+                             ring_outer_radius_px=config.ring_outer_radius_px)
+    return CleaningResult(cleaned=cleaned, replaced=replaced, hot_pixels=hot, hits=hits,
+                          rho_min=rho_min)

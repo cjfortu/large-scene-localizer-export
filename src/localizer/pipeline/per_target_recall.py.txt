@@ -1,27 +1,41 @@
-"""Per-target end-to-end recall + loss decomposition (A, B1) — inference-only.
+"""Per-target end-to-end recall + breakdown of missed targets by stage (A, B1) — inference-only.
 
-Re-aggregates the Tier-2 end-to-end pipeline (gate -> 4x4 128px chips -> Stage-2)
-to the TARGET level (the unit the >=0.95 bar is defined on), and decomposes any
-loss into gate-miss vs Stage-2-reject.
+Re-aggregates the pipeline of the end-to-end (system-level) evaluation, the record's Tier-2
+(the Stage 1 region-proposal model -> 4x4 128px chips -> Stage-2), to the TARGET level (the
+unit the >=0.95 bar is defined on), and breaks every missed target down by stage:
+proposal-model miss vs false negative at the classifier (Stage 2).
 
 Target instances: no per-target metadata exists in the dataset (binary masks
-only), so a target = a 3D connected component (6-conn) of the truth mask. This
+only), so a target = a 3D connected component (6-conn) of the ground-truth mask. This
 MERGES targets whose space-time tracks touch/cross (dense GRF clusters), so the
 component count is a lower bound on individual movers and a "target" here is a
 connected target GROUP. Reported with the per-scene count distribution.
 
 Per present scene:
-  - gate -> chip flags (4x4); each flagged chip's 128px crop -> Stage-2 -> pos.
-    chip_survived = flag AND Stage2-positive.
+  - Stage 1 -> chip-level positive predictions (4x4); each predicted-positive chip's 128px crop -> Stage-2 -> pos.
+    chip_survived = Stage 1 positive AND Stage2-positive.
   - target components -> each component's occupied chip set (time-collapsed) and
     centroid chip.
 Per target (component):
-  - caught iff >=1 occupied chip is chip_survived (gate-flagged AND S2-positive).
-  - lenient (centroid): the component's centroid chip is chip_survived.
-  - loss class (if uncaught): gate-miss = gate flagged NONE of its chips;
-    Stage2-reject = gate flagged >=1 but all flagged target-chips were S2-negative.
+  - detected iff >=1 occupied chip is chip_survived (Stage 1 positive AND S2-positive).
+  - centroid-chip recall (``per_target_recall_lenient``): the component's centroid chip is
+    chip_survived.
+  - stage that missed it (if missed): proposal-model miss = Stage 1 predicted NONE of its chips
+    positive; false negative at the Stage2 classifier (``stage2_reject``) = Stage 1 predicted >=1 positive but all predicted-positive target-chips were
+    S2-negative.
 
-Needs a CUDA GPU for practical speed (the gate's Mamba kernels); with the
+Region-proposal method. ``--proposer`` selects the chip proposals. The default, ``gate``, is the
+path above. ``registered_residual`` takes them from
+``localizer.gate.registered_residual`` and builds no proposal model; the classifier step,
+the target groups, and the breakdown of missed targets by stage are unchanged. The keys of
+that breakdown keep their names so the two runs read side by side: with that
+region-proposal method,
+``gate_miss`` counts groups none of whose chips was proposed (no proposal),
+and ``stage2_reject`` counts groups with a proposed chip that the classifier
+scored negative on every proposed chip. ``meta.proposer`` and ``meta.loss_classes``
+record this.
+
+Needs a CUDA GPU for practical speed (the proposal model's Mamba kernels); with the
 pure-PyTorch Mamba reference it also runs on CPU, slowly.
 """
 
@@ -44,6 +58,12 @@ from localizer.common.data import make_dataloaders as seg_loaders
 from localizer.classifier.model import Mover3DCNNTrans
 from localizer.common.checkpoint_io import load_weights
 from localizer.common.paths import add_root_args, resolve_under
+from localizer.gate.registered_residual import RegisteredResidualConfig
+from localizer.pipeline.proposers import (
+    DEFAULT_PROPOSER,
+    PROPOSER_CHOICES,
+    make_chip_proposer,
+)
 
 GATE_BUILD = dict(arm=2, nfeats=32, fusion="sum", stem_stride=2, dt_init_std=None)
 LOW_RES_POOL = (2, 4, 4)
@@ -80,11 +100,28 @@ def load_stage2(path, device):
 
 
 @torch.no_grad()
-def chip_survived(gate, stage2, vol_t, device):
-    """(4,4) bools: gate flag, and survived (flag AND Stage2-positive)."""
-    logits = gate(vol_t.unsqueeze(0).to(device)).float()
-    pos = (torch.sigmoid(logits) > THR)[0, 0].cpu().numpy()        # (32,128,128)
-    flags = pos.reshape(pos.shape[0], NCHIP, CHIP_LR, NCHIP, CHIP_LR).any(axis=(0, 2, 4))
+def chip_survived(gate, stage2, vol_t, device, propose=None):
+    """Chip proposals, and chips predicted positive by both stages, for one scene.
+
+    Args:
+        gate: The proposal model, used when ``propose`` is None; may be None otherwise.
+        stage2: Classifier; maps a ``(1, 1, 64, 128, 128)`` crop to a probability.
+        vol_t: Scene tensor ``(1, 64, 512, 512)``, values in ``{0, 1}``.
+        device: Torch device.
+        propose: Callable ``vol_t -> (4, 4) bool`` chip proposals. None means the
+            Stage 1 path (any voxel with sigmoid > 0.5 in the chip), exactly as
+            before the option that selects the region-proposal method existed.
+
+    Returns:
+        ``(flags, surv)``: ``(4, 4)`` bool proposed chips, and chips predicted
+        positive by both stages (proposed AND classifier-positive).
+    """
+    if propose is None:
+        logits = gate(vol_t.unsqueeze(0).to(device)).float()
+        pos = (torch.sigmoid(logits) > THR)[0, 0].cpu().numpy()    # (32,128,128)
+        flags = pos.reshape(pos.shape[0], NCHIP, CHIP_LR, NCHIP, CHIP_LR).any(axis=(0, 2, 4))
+    else:
+        flags = np.asarray(propose(vol_t), dtype=bool)              # (4,4)
     surv = np.zeros((NCHIP, NCHIP), bool)
     for r in range(NCHIP):
         for c in range(NCHIP):
@@ -121,7 +158,23 @@ def target_components(mask_full):
     return comps, n
 
 
-def eval_arm(arm, gate, stage2, dataset, present_idx, comp_cache, device):
+def eval_arm(arm, gate, stage2, dataset, present_idx, comp_cache, device, propose=None):
+    """Group-level recall (micro-averaged over groups) and the breakdown of missed targets by stage,
+    for one region-proposal method over the present scenes.
+
+    Args:
+        arm: Label stored in the result.
+        gate: The proposal model, used when ``propose`` is None.
+        stage2: Classifier.
+        dataset: ``MoverDataset`` (low_res).
+        present_idx: Dataset indices of the target-present scenes.
+        comp_cache: ``{index: components}`` from ``target_components``.
+        device: Torch device.
+        propose: Chip-level region-proposal method, or None for the Stage 1 path.
+
+    Returns:
+        Dict of the per-group tallies described in the module docstring.
+    """
     caught = lenient = total = 0
     gate_miss = s2_reject = 0
     foot_caught, foot_lost = [], []
@@ -129,7 +182,7 @@ def eval_arm(arm, gate, stage2, dataset, present_idx, comp_cache, device):
     for i in present_idx:
         s = dataset[i]
         vol = torch.as_tensor(s["volume"])
-        flags, surv = chip_survived(gate, stage2, vol, device)
+        flags, surv = chip_survived(gate, stage2, vol, device, propose=propose)
         comps = comp_cache[i]
         per_scene_counts.append(len(comps))
         for chips, (cr, cc), nchips in comps:
@@ -171,6 +224,32 @@ def eval_arm(arm, gate, stage2, dataset, present_idx, comp_cache, device):
     }
 
 
+def build_arg_parser():
+    """Command-line interface; see the module docstring.
+
+    Returns:
+        The ``argparse.ArgumentParser``. With no option given it selects the
+        Stage 1 as the region-proposal method and the default Stage 1 and classifier checkpoints.
+    """
+    p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    p.add_argument("--dataset", default=DEFAULT_DATASET,
+                   help="dataset name under the data root, or an absolute path")
+    p.add_argument("--gate-ckpt", action="append", default=None,
+                   help="Stage 1 region-proposal model checkpoint as LABEL=PATH or PATH "
+                        "(repeatable); relative paths resolve under the checkpoints root. Default: "
+                        + ", ".join(DEFAULT_GATE_CKPTS))
+    p.add_argument("--classifier-ckpt", default=DEFAULT_CLASSIFIER_CKPT,
+                   help="classifier checkpoint; relative paths resolve under the checkpoints root")
+    p.add_argument("--out", required=True, help="output JSON path")
+    p.add_argument("--proposer", choices=PROPOSER_CHOICES, default=DEFAULT_PROPOSER,
+                   help="chip-level region-proposal method: the Stage 1 region-proposal model (default) "
+                        "or the non-learned registered-residual method, which builds no proposal model")
+    p.add_argument("--rr-config", default=None,
+                   help="registered-residual YAML (required with --proposer registered_residual)")
+    add_root_args(p, ("data", "ckpt"))
+    return p
+
+
 def main(argv=None):
     """Run the evaluation; see the module docstring.
 
@@ -180,21 +259,21 @@ def main(argv=None):
     Returns:
         Process exit code (0 on success).
     """
-    p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    p.add_argument("--dataset", default=DEFAULT_DATASET,
-                   help="dataset name under the data root, or an absolute path")
-    p.add_argument("--gate-ckpt", action="append", default=None,
-                   help="gate checkpoint as LABEL=PATH or PATH (repeatable); relative "
-                        "paths resolve under the checkpoints root. Default: "
-                        + ", ".join(DEFAULT_GATE_CKPTS))
-    p.add_argument("--classifier-ckpt", default=DEFAULT_CLASSIFIER_CKPT,
-                   help="classifier checkpoint; relative paths resolve under the checkpoints root")
-    p.add_argument("--out", required=True, help="output JSON path")
-    add_root_args(p, ("data", "ckpt"))
+    p = build_arg_parser()
     args = p.parse_args(argv)
+    if args.proposer == "registered_residual":
+        if args.rr_config is None:
+            p.error("--proposer registered_residual needs --rr-config")
+        if args.gate_ckpt:
+            p.error("--gate-ckpt does not apply to --proposer registered_residual")
+    elif args.rr_config is not None:
+        p.error("--rr-config applies only to --proposer registered_residual")
     data_dir = resolve_under("data", args.dataset, args.data_root_dir)
-    gate_ckpts = {k: resolve_under("ckpt", v, args.ckpt_root_dir)
-                  for k, v in _parse_gate_ckpts(args.gate_ckpt or DEFAULT_GATE_CKPTS).items()}
+    if args.proposer == "gate":
+        gate_ckpts = {k: resolve_under("ckpt", v, args.ckpt_root_dir)
+                      for k, v in _parse_gate_ckpts(args.gate_ckpt or DEFAULT_GATE_CKPTS).items()}
+    else:
+        gate_ckpts = {}
     s2_ckpt = resolve_under("ckpt", args.classifier_ckpt, args.ckpt_root_dir)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"device={device} host={socket.gethostname()}")
@@ -205,7 +284,7 @@ def main(argv=None):
     dataset = vl.dataset
     present_idx = [i for i in range(len(dataset)) if int(dataset[i]["label"]) == 1]
     print(f"val scenes={len(dataset)} present={len(present_idx)}")
-    # cache target components once (mask-only; arm-independent)
+    # cache target components once (mask-only; run-independent)
     print("--- caching target components (3D CC) ---", flush=True)
     comp_cache = {}
     tot = 0
@@ -216,20 +295,42 @@ def main(argv=None):
     print(f"  total target components (groups) = {tot}  (~{tot/len(present_idx):.1f}/scene)")
     stage2 = load_stage2(s2_ckpt, device)
     results = {}
-    for arm, gpath in gate_ckpts.items():
+    if args.proposer == "gate":
+        runs = list(gate_ckpts.items())
+        rr_cfg = None
+    else:
+        rr_cfg = RegisteredResidualConfig.from_yaml(args.rr_config)
+        runs = [("registered_residual", None)]
+    for arm, gpath in runs:
         print(f"--- {arm} ---", flush=True)
-        gate = load_gate(gpath, device)
-        r = eval_arm(arm, gate, stage2, dataset, present_idx, comp_cache, device)
+        if gpath is not None:
+            gate = load_gate(gpath, device)
+            r = eval_arm(arm, gate, stage2, dataset, present_idx, comp_cache, device)
+        else:
+            propose = make_chip_proposer("registered_residual", n_chip=NCHIP,
+                                         chip_px=CHIP_IN, rr_config=rr_cfg)
+            r = eval_arm(arm, None, stage2, dataset, present_idx, comp_cache, device,
+                         propose=propose)
         results[arm] = r
         print(f"  {arm}: per-target recall={r['per_target_recall']:.4f} ({r['caught']}/{r['total_targets']}) "
-              f"lenient={r['per_target_recall_lenient']:.4f} | loss: gate-miss={r['gate_miss']} "
+              f"lenient={r['per_target_recall_lenient']:.4f} | loss: proposal-model-miss={r['gate_miss']} "
               f"S2-reject={r['stage2_reject']} (S2 {r['stage2_reject_pct_of_loss']*100:.0f}% of loss)")
     payload = {"meta": {"target_def": "3D CC (6-conn) of mask = connected target GROUP",
                         "chip_grid": f"{NCHIP}x{NCHIP}", "chip_px": CHIP_IN,
                         "stage2_ckpt": str(s2_ckpt), "gate_ckpts": {k: str(v) for k, v in gate_ckpts.items()},
                         "data_root": str(data_dir),
-                        "caveat": "CC merges touching/crossing tracks in dense clusters; count is lower bound on movers"},
+                        "caveat": "CC merges touching/crossing tracks in dense clusters; count is lower bound on movers",
+                        "proposer": args.proposer},
                "results": results}
+    if rr_cfg is not None:
+        payload["meta"]["rr_config"] = {"path": str(args.rr_config),
+                                        "max_shift_px": rr_cfg.max_shift_px,
+                                        "min_valid_frames": rr_cfg.min_valid_frames,
+                                        "tie_margin": rr_cfg.tie_margin}
+        payload["meta"]["loss_classes"] = {
+            "gate_miss": "no proposal: the proposer flagged none of the group's chips",
+            "stage2_reject": "classifier reject: a chip of the group was proposed and the "
+                             "classifier called every proposed chip of the group negative"}
     outp = Path(args.out); outp.parent.mkdir(parents=True, exist_ok=True)
     outp.write_text(json.dumps(payload, indent=2, default=str))
     print(f"wrote {outp}")

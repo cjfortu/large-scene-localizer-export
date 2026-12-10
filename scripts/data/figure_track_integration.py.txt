@@ -1,0 +1,130 @@
+"""Figures of WS5 P5.1 (Specs/spec_0004_track_integration.md section 9, P5.1 step 7).
+
+``scene``: one frame of one scene, shown as an input's matched-filter score
+(N) and as one integrator's score at the same colour scale, with the visible
+targets ringed and the followed target (in a target-following scene, the
+target the line of sight follows) in its own colour. The scene record is
+read for the rings only. ``recall``: the median recall at each scene's
+per-scene T_1 (the operating threshold at 1 false positive per scene-frame)
+by integrator for each subset of scenes, read from the scorer's aggregated
+JSON.
+
+Usage:
+    python scripts/data/figure_track_integration.py scene --data-dir <scenes> --residual-dir <residuals> \\
+        --idx 8 --frame 32 --arm A3 --integrator S9 --out fig.png --json fig.json
+    python scripts/data/figure_track_integration.py recall --summary development.json --arm A3 --out fig.png
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt  # noqa: E402
+import numpy as np  # noqa: E402
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import score_front_ends as sfe  # noqa: E402
+
+from localizer.gate import front_end_arms as fe  # noqa: E402
+from localizer.gate import residual_dataset as rd  # noqa: E402
+from localizer.gate import track_integration as ti  # noqa: E402
+
+REPO = Path(__file__).resolve().parents[2]
+SCALE_SIGMA = (-3.0, 12.0)          # one colour scale for both panels, score units
+RING_PX = 6.0                       # ring radius around a visible target, px
+GROUP_ORDER = ("gs_0", "gs_1", "gs_2", "tr_0", "tr_1", "tr_2")
+
+
+def scene_figure(a: argparse.Namespace) -> None:
+    """Two panels of one frame: the input's own score and the integrated score, same scale, targets ringed."""
+    from localizer.synth.layered import load_scene_record
+
+    lab = 0 if a.idx % 4 == 3 else 1
+    stem = f"vid{a.idx}_{lab}"
+    rec = load_scene_record(Path(a.data_dir) / "scene_meta" / f"{stem}.npz")
+    rrec = rd.load_record(a.residual_dir, stem)
+    res, valid, _ = rd.load_residual(a.residual_dir, a.arm, stem, rrec)
+    fcfg = fe.load_config(a.front_end_config)
+    cfg = ti.load_config(a.config)
+    s = ti.matched_score(res, valid, fcfg.psf_fwhm_px, fcfg.matched_filter_half_size_px)
+    integ = ti.integrate(s, rrec["shifts_px"], cfg, 2.0, 2, ("N", a.integrator))
+    n_t, h, w = s.shape
+    tr = sfe._truth(rec, n_t, h, w)
+    vis = tr["ii"][tr["tt"] == a.frame]
+    pos = tr["tpos"][vis, a.frame]
+    followed = int(rec["followed_target"])
+    fig, axes = plt.subplots(1, 2, figsize=(10, 5.2), constrained_layout=True)
+    for ax, name in zip(axes, ("N", a.integrator)):
+        im = ax.imshow(integ[name].score[a.frame], cmap="gray", vmin=SCALE_SIGMA[0], vmax=SCALE_SIGMA[1],
+                       interpolation="nearest")
+        for i, (py, px) in zip(vis, pos):
+            col = "red" if (rec["mode"] == "tracked" and i == followed) else "cyan"
+            ax.add_patch(plt.Circle((px, py), RING_PX, fill=False, color=col, lw=0.8))
+        ax.set_title(f"{a.arm} {name}" if name != "N" else f"{a.arm} score (N)", fontsize=10)
+        ax.set_xticks([]); ax.set_yticks([])
+    fig.colorbar(im, ax=axes, shrink=0.8, label="score")
+    fig.suptitle(f"scene {a.idx}, {rec['mode']}, {int(rec['n_layers'])} layer(s), frame {a.frame}", fontsize=11)
+    fig.savefig(a.out, dpi=a.dpi)
+    if a.json:
+        Path(a.json).write_text(json.dumps({"idx": a.idx, "frame": a.frame, "arm": a.arm, "integrator": a.integrator,
+                                            "mode": str(rec["mode"]), "n_layers": int(rec["n_layers"]),
+                                            "visible_targets": vis.tolist(), "followed_target": followed,
+                                            "scale_sigma": SCALE_SIGMA}, indent=1))
+
+
+def recall_figure(a: argparse.Namespace) -> None:
+    """Median recall at per-scene T_1 (track-aware) by integrator, one line per subset, for one input.
+
+    Track-aware matching sets apart the detections beside a track and counts
+    them as neither true nor false positives.
+    """
+    summ = json.loads(Path(a.summary).read_text())
+    names = [n for n in ti.INTEGRATORS if f"{a.arm}:{n}:track_aware" in summ["tables"]]
+    fig, ax = plt.subplots(figsize=(7, 4.2), constrained_layout=True)
+    for g in GROUP_ORDER:
+        y = [summ["tables"][f"{a.arm}:{n}:track_aware"].get(g, {}).get("median_recall_at_own_T1") for n in names]
+        if all(v is None for v in y):
+            continue
+        n_sc = summ["tables"][f"{a.arm}:N:track_aware"].get(g, {}).get("present")
+        ax.plot(range(len(names)), [np.nan if v is None else v for v in y], marker="o",
+                ls="-" if g.startswith("gs") else "--", label=f"{g} ({n_sc} present)")
+    ax.set_xticks(range(len(names)), names)
+    ax.set_ylabel("median recall at per-scene T_1 (track-aware)")
+    ax.set_ylim(0, 1)
+    ax.grid(alpha=0.3)
+    ax.legend(fontsize=8, ncol=2)
+    ax.set_title(f"{a.arm}: median per-scene recall at per-scene T_1, validation scenes", fontsize=10)
+    fig.savefig(a.out, dpi=a.dpi)
+
+
+def main() -> None:
+    """Draw one figure."""
+    p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    sub = p.add_subparsers(dest="kind", required=True)
+    sc = sub.add_parser("scene")
+    sc.add_argument("--data-dir", required=True)
+    sc.add_argument("--residual-dir", required=True)
+    sc.add_argument("--idx", type=int, required=True)
+    sc.add_argument("--frame", type=int, default=32)
+    sc.add_argument("--arm", default="A3")
+    sc.add_argument("--integrator", default="S9")
+    sc.add_argument("--config", default=str(REPO / "configs/gate/track_integration.yaml"))
+    sc.add_argument("--front-end-config", default=str(REPO / "configs/gate/front_end_arms.yaml"))
+    sc.add_argument("--json", default=None)
+    rc = sub.add_parser("recall")
+    rc.add_argument("--summary", required=True)
+    rc.add_argument("--arm", default="A3")
+    for q in (sc, rc):
+        q.add_argument("--out", required=True)
+        q.add_argument("--dpi", type=int, default=100)
+    a = p.parse_args()
+    (scene_figure if a.kind == "scene" else recall_figure)(a)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,97 @@
+{
+  "arms": {
+    "raw": {
+      "seconds_per_step_after_warmup": 1.5922936667804606,
+      "seconds_per_step_mean": 1.5976636792323553,
+      "dev_pass_seconds": 40.77107577701099,
+      "peak_memory_gib": 16.62031126022339,
+      "all_losses_finite": true,
+      "steps_per_epoch": 225,
+      "epoch_seconds": 399.03715080261463,
+      "projected_hours_150_epochs": 16.626547950108943,
+      "dev_after_200_steps": {
+        "loss": 0.4585522989432017,
+        "micro_precision": 0.03159978713968446,
+        "micro_recall": 0.8637589804017387,
+        "micro_dice": 0.060969079457689146,
+        "tp": 876705,
+        "fp": 26867311,
+        "fn": 138283,
+        "absent_predicted_voxels_per_chip": 44393.4,
+        "sample_dice": 0.08190127186477185,
+        "chips": 600
+      },
+      "determinism": {
+        "deterministic": true,
+        "cudnn_deterministic": true,
+        "cudnn_benchmark": false,
+        "deterministic_algorithms": true,
+        "CUBLAS_WORKSPACE_CONFIG": ":4096:8"
+      }
+    },
+    "a1": {
+      "seconds_per_step_after_warmup": 1.5922877698632267,
+      "seconds_per_step_mean": 1.5975325108191465,
+      "dev_pass_seconds": 40.78241131687537,
+      "peak_memory_gib": 16.62031126022339,
+      "all_losses_finite": true,
+      "steps_per_epoch": 225,
+      "epoch_seconds": 399.0471595361014,
+      "projected_hours_150_epochs": 16.62696498067089,
+      "dev_after_200_steps": {
+        "loss": 0.33302732636531196,
+        "micro_precision": 0.03344205077625774,
+        "micro_recall": 0.9140470032956807,
+        "micro_dice": 0.06452339721442212,
+        "tp": 888897,
+        "fp": 25691321,
+        "fn": 83588,
+        "absent_predicted_voxels_per_chip": 41687.26,
+        "sample_dice": 0.05862822481741508,
+        "chips": 600
+      },
+      "determinism": {
+        "deterministic": true,
+        "cudnn_deterministic": true,
+        "cudnn_benchmark": false,
+        "deterministic_algorithms": true,
+        "CUBLAS_WORKSPACE_CONFIG": ":4096:8"
+      }
+    },
+    "a3": {
+      "seconds_per_step_after_warmup": 1.589828447020975,
+      "seconds_per_step_mean": 1.5949529734090901,
+      "dev_pass_seconds": 40.713280687108636,
+      "peak_memory_gib": 16.62031126022339,
+      "all_losses_finite": true,
+      "steps_per_epoch": 225,
+      "epoch_seconds": 398.424681266828,
+      "projected_hours_150_epochs": 16.601028386117832,
+      "dev_after_200_steps": {
+        "loss": 0.29380886336167655,
+        "micro_precision": 0.05690725040693343,
+        "micro_recall": 0.9318052689472105,
+        "micro_dice": 0.10726368834717964,
+        "tp": 820011,
+        "fp": 13589594,
+        "fn": 60013,
+        "absent_predicted_voxels_per_chip": 21163.413333333334,
+        "sample_dice": 0.017856174303839605,
+        "chips": 600
+      },
+      "determinism": {
+        "deterministic": true,
+        "cudnn_deterministic": true,
+        "cudnn_benchmark": false,
+        "deterministic_algorithms": true,
+        "CUBLAS_WORKSPACE_CONFIG": ":4096:8"
+      }
+    }
+  },
+  "slowest_epoch_seconds": 399.0471595361014,
+  "projected_hours_150_epochs_slowest": 16.62696498067089,
+  "epochs_by_D7": 150,
+  "D7_stop": false,
+  "rule": "150 epochs if they fit in 36 h at the slowest arm's rate, else the largest multiple of 10 that fits; under 50 is a stop (spec_0005 D7)",
+  "all_finite": true
+}

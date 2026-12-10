@@ -1,0 +1,1560 @@
+"""Layered-scene generator: terrain, cloud crossing it, targets and hot pixels, ground-stabilized or target-following.
+
+Builds the scenes of ``layered_v2_512x512x64``
+(``Specs/spec_0003_tracked_layered_dataset.md``, which builds on
+``Specs/spec_0002_layered_scene_dataset.md`` as amended 2026-11-23 and
+changes only the pointing). It exists because the swarm sets' background is
+one binary pattern under a whole-pixel shift, which a non-learned baseline
+removes exactly. These scenes hold a grey-level terrain, semi-transparent
+cloud layers crossing it at their own velocities, point targets on curved
+and reversing paths with a brightness set against the terrain's variation,
+and hot pixels and single-frame cosmic-ray hits, each exactly one pixel.
+Nothing fixed to the terrain or to a cloud is added to look like a target:
+the terrain's own texture already holds such things (spec_0002 R5, D8).
+
+A scene is in one of two modes for all its frames (spec_0003 D2, D3). In a
+ground-stabilized scene the sensor's knowledge of its own state removes
+most of the terrain's motion, and what cannot be corrected is left in: a
+slow drift, a small jitter in every frame, and episodes of larger jitter.
+In a target-following scene (rate-tracked pointing) the line of sight
+follows one target exactly. With ``p(t) = g_k(t) - g_k(0)``, the followed
+target's path over the ground since frame 0, everything the optics see is
+displaced by ``-p(t)`` on top of the steps below, so the followed target is
+held where it starts, moved only by the residual drift and the jitter, and
+the terrain slides under it along the reverse of its path. Hot pixels and
+hits are in the sensor and do not move. A target-following scene is the
+ground-stabilized scene of the same draws seen through a moving window
+(spec_0003 D4).
+
+A frame is built in the order light travels (spec_0002 D2). For frame ``t``:
+
+1. The terrain field, displaced by ``d_terr(t) = v_res t + j(t) - p(t)``:
+   the residual drift plus that frame's jitter, less the line of sight,
+   which is zero in a ground-stabilized scene.
+2. Targets, point sources at positions given over the ground and displaced
+   with the terrain.
+3. The cloud layers from the lowest up. Layer ``l`` is displaced by
+   ``v_l t + j(t) - p(t)``; with transmittance ``A = exp(-tau)`` and own
+   brightness ``E`` it turns what is below it, ``R``, into
+   ``R A + E (1 - A)``. Terrain and targets are below every layer and are
+   dimmed alike.
+4. The optics: the Gaussian PSF and the integration over each pixel.
+5. The sensor: hot pixels and single-frame hits, read noise, quantization to
+   whole counts. Jitter and the line of sight move everything the optics see
+   and nothing that is in the sensor.
+
+The jitter ``j(t)`` is an independent normal draw per frame and axis. Its
+standard deviation is the scene's steady value, except inside an episode, a
+run of consecutive frames in which it is that episode's larger value; where
+two episodes overlap the larger value holds (spec_0002 D5).
+
+Extended fields are periodic Fourier series displaced by exact phase ramps
+and composited above the pixel grid (``localizer.synth.fields``); targets go
+through the PSF and the pixel analytically. A target's dimming is the
+product of ``exp(-tau_l)`` at its position, with each cloud's optical depth
+evaluated exactly from its band-limited series. Following a target shifts
+terrain, targets and cloud alike, so it changes no target's dimming.
+
+Determinism (spec_0002 D10, spec_0003 D4). A scene depends on its index and
+the dataset seed and on nothing else: ``SeedSequence([dataset_seed,
+idx]).spawn(6)`` gives the streams for terrain, cloud, targets, sensor
+artifacts, sensor and tracking, in that order; the first five are what a
+five-way spawn gave, so a ground-stabilized scene is what spec_0002's
+generator made of the same config. The tracking stream draws the mode and
+then the followed target. A ground-stabilized absent scene draws nothing
+from the target stream; a target-following absent scene draws its target
+set as the same index forced present does, follows one of them, and leaves
+the targets out (spec_0003 D5). Either way an absent scene equals what the
+same index gives as a present scene with its targets left out.
+
+Brightness. Inside the renderer every brightness is in multiples of the read
+noise sigma; the volume and the parts are in counts (``sigma =
+sensor.read_noise_counts``).
+
+Outputs per scene, under ``<dataset folder>/`` (four files):
+
+- ``data_all/vid{idx}_{label}.npy``: uint16 ``(T, H, W)`` counts.
+- ``label_msk/vid{idx}_{label}_mask.npy``: uint8 ``(T, H, W)``, 255 where a
+  target is visible (one target's own contribution, after cloud, PSF and
+  pixel, before noise, is at least ``truth_threshold_sigma``), else 0.
+- ``pointing/vid{idx}_{label}.npy``: float64 ``(T, 2)``, the line of
+  sight's displacement ``p(t)`` over the ground since frame 0, px,
+  ``(row, col)``; zero for a ground-stabilized scene. What a method is
+  given beside the volume (spec_0003 D7, D11).
+- ``scene_meta/vid{idx}_{label}.npz``: the scene record, a zip of ``.npy``
+  arrays written with fixed timestamps so its bytes repeat. Arrays, with
+  ``N`` targets, ``K`` hot pixels, ``Q`` single-frame hits, ``E`` jitter
+  episodes, ``L`` cloud layers, ``T`` frames; positions are ``(row, col)``
+  px with pixel centres at integers; "image" coordinates are the frame's,
+  "terrain" coordinates the ground's:
+
+  - scalars: ``idx``, ``label``, ``dataset_seed``, ``n_layers``,
+    ``psf_fwhm_px``, ``read_noise_counts``, ``terrain_mean_sigma``,
+    ``terrain_contrast_sigma``, ``terrain_slope``,
+    ``terrain_outer_scale_px``, ``terrain_region_share``,
+    ``terrain_region_outer_scale_px``, ``hit_rate_per_frame``,
+    ``steady_jitter_sigma_px``, ``n_episodes``, ``n_set_draws``;
+  - motion: ``terrain_drift_velocity`` ``(2,)`` px/frame; ``jitter_px``
+    ``(T, 2)``; ``jitter_sigma_px`` ``(T,)``, the standard deviation each
+    frame's jitter was drawn at; ``episode_start_frame``,
+    ``episode_n_frames`` ``(E,)`` int and ``episode_jitter_sigma_px``
+    ``(E,)``; ``residual_displacement_px`` ``(T, 2)`` = ``v_res t + j(t)``;
+    ``terrain_displacement_px`` ``(T, 2)``, the terrain's whole displacement
+    in the frame, ``v_res t + j(t) - p(t)``;
+  - pointing (spec_0003 D7): ``mode`` str, one of ``MODE_NAMES``;
+    ``followed_target`` int64, the followed target's index, -1 for a
+    ground-stabilized scene and for a target-following absent scene;
+    ``followed_anchor_px`` ``(2,)``, the followed target's image position at
+    frame 0 (for an absent scene, of the target left out), NaN when
+    ground-stabilized; ``follow_fallback`` bool (``follow_candidates``);
+    ``los_displacement_px`` ``(T, 2)``, ``p(t)``, equal to the pointing file;
+  - per layer ``(L,)``: ``cloud_coverage``, ``cloud_tau_p90``,
+    ``cloud_slope``, ``cloud_outer_scale_px``, ``cloud_brightness_sigma``,
+    ``cloud_texture_rel_std``, ``cloud_threshold``, ``cloud_tau_scale``;
+    ``cloud_velocity`` ``(L, 2)``; ``cloud_displacement_px`` ``(L, T, 2)``;
+  - targets: ``target_pos_image`` and ``target_pos_terrain`` ``(N, T, 2)``,
+    ``target_peak_sigma`` ``(N,)`` (centred on a pixel in clear sky),
+    ``target_peak_multiple`` ``(N,)`` (the drawn multiple of the terrain
+    variation), ``target_peak_at_floor`` ``(N,)`` bool (the floor set the
+    peak), ``target_transmittance`` ``(N, T)``, ``target_path_kind``
+    ``(N,)`` int8 (index into ``path_kind_names``), ``target_mean_speed``
+    ``(N,)`` px/frame, ``target_track_span_px`` ``(N, L + 2)`` (terrain's
+    frame, each layer's, and the frame the sensor actually had: in a
+    target-following scene the image track), ``target_path_draws``,
+    ``target_span_redraws``, ``target_speed_redraws`` ``(N,)`` int;
+  - ground truth: ``truth_t``, ``truth_y``, ``truth_x``, ``truth_target`` int16
+    ``(M,)``, one entry per (target, voxel) where that target's own
+    contribution is at least the threshold, so a voxel two targets share is
+    listed for each;
+  - hot pixels: ``hot_pixel_pos`` ``(K, 2)`` int64 image pixel,
+    ``hot_pixel_peak_sigma`` ``(K,)``;
+  - single-frame hits: ``hit_t`` ``(Q,)``, ``hit_pos`` ``(Q, 2)`` int64,
+    ``hit_peak_sigma`` ``(Q,)``;
+  - realized values: ``realized_terrain_std_rendered_sigma`` (terrain field
+    std after PSF and pixel, the "terrain variation" of the spec),
+    ``realized_psf_edge_ratio`` (an edge neighbour's share over the centre
+    pixel's for a centred point), ``realized_cloud_covered_dark`` and
+    ``realized_cloud_covered_clear`` ``(L,)`` (share of a layer's covered
+    area passing under 5 percent and over half of the light),
+    ``realized_cloud_field_dark`` ``(L,)`` (share of the whole field passing
+    under 5 percent), ``realized_frame32_transmittance_dark`` (share of frame
+    32 with total transmittance under 5 percent);
+  - ``path_kind_names`` ``(6,)`` str; ``config_json`` str (the resolved
+    config).
+
+NumPy, SciPy, PyYAML and threadpoolctl; no torch and nothing from
+``localizer`` outside ``localizer.synth``.
+"""
+
+from __future__ import annotations
+
+import argparse
+import functools
+import hashlib
+import io
+import json
+import logging
+import math
+import os
+import resource
+import socket
+import subprocess
+import sys
+import time
+import zipfile
+from dataclasses import dataclass, field
+from multiprocessing import Pool
+from pathlib import Path
+
+import numpy as np
+
+from localizer.synth import fields as fl
+from localizer.synth.layered_config import (
+    PATH_KINDS, LayeredConfig, config_to_dict, load_config,
+)
+from localizer.synth.target_paths import (
+    path_velocities, positions_from_velocities, spans_in_frames, track_span_px,
+)
+
+
+logger = logging.getLogger(__name__)
+
+STREAM_NAMES: tuple[str, ...] = ("terrain", "cloud", "targets", "sensor_artifacts", "sensor", "tracking")
+"""The scene's random streams, in the order they are spawned (spec_0002 D10).
+The sixth, ``tracking``, is spawned after the other five (spec_0003 D4), so
+``SeedSequence.spawn`` gives the first five exactly what a five-way spawn
+gave, and drawing the mode and the followed target changes no other draw."""
+
+MODE_NAMES: tuple[str, ...] = ("ground_stabilized", "tracked")
+"""A scene's pointing mode, as stored in the scene record's ``mode``
+(spec_0003 D2): ground-stabilized, or following one target."""
+
+DARK_TRANSMITTANCE: float = 0.05
+"""Transmittance under which a pixel is counted as blacked out (spec section 4's
+"passes under 5 percent of the light")."""
+
+
+class ClippedVoxelError(RuntimeError):
+    """Raised when a voxel would fall outside the uint16 range (spec D3: a clipped
+    voxel is a failed test)."""
+
+
+# ---------------------------------------------------------------------------
+# Streams and labels
+# ---------------------------------------------------------------------------
+
+def scene_streams(dataset_seed: int, idx: int) -> dict[str, np.random.Generator]:
+    """The five independent random streams of one scene.
+
+    Args:
+        dataset_seed: The dataset's seed.
+        idx: Scene index, >= 0.
+
+    Returns:
+        Mapping from each name of ``STREAM_NAMES`` to its generator. The
+        first five are those of spec_0002 D10 unchanged.
+    """
+    if idx < 0:
+        raise ValueError(f"scene index must be >= 0; got {idx}")
+    children = np.random.SeedSequence([int(dataset_seed), int(idx)]).spawn(len(STREAM_NAMES))
+    return {name: np.random.default_rng(seq) for name, seq in zip(STREAM_NAMES, children)}
+
+
+def scene_label(cfg: LayeredConfig, idx: int) -> int:
+    """1 for a target-present scene, 0 for target-absent (``idx % m == m - 1``)."""
+    m = cfg.absent_modulo
+    return 0 if idx % m == m - 1 else 1
+
+
+# ---------------------------------------------------------------------------
+# Scene description
+# ---------------------------------------------------------------------------
+
+@dataclass
+class CloudLayer:
+    """One rigid cloud layer.
+
+    Attributes:
+        velocity: ``(2,)`` px/frame.
+        coverage: Share of the field under cloud.
+        tau_p90: Optical depth at the 90th percentile of the covered area.
+        slope: b of the layer's fields.
+        outer_scale_px: 1/k0 of the layer's fields, px.
+        brightness_sigma: The layer's mean own brightness, sigma.
+        texture_rel_std: Std of its brightness over the mean.
+        threshold: The optical-depth field is zero where the unit field
+            ``g`` is at or below this.
+        tau_scale: Optical depth per unit of ``g`` above the threshold.
+        g_coarse: Series of ``g`` on the 1 sample/px grid, band-limited.
+        g_render: The same series on the render grid.
+        h_render: Series of the unit texture field on the render grid.
+        covered_dark, covered_clear, field_dark: Realized shares (module
+            docstring).
+    """
+
+    velocity: np.ndarray
+    coverage: float
+    tau_p90: float
+    slope: float
+    outer_scale_px: float
+    brightness_sigma: float
+    texture_rel_std: float
+    threshold: float
+    tau_scale: float
+    g_coarse: np.ndarray
+    g_render: np.ndarray
+    h_render: np.ndarray
+    covered_dark: float
+    covered_clear: float
+    field_dark: float
+
+
+@dataclass
+class Scene:
+    """Everything drawn for one scene; ``render_scene`` turns it into a volume.
+
+    Positions are ``(row, col)`` px. Arrays over frames have ``T`` rows.
+    Tests may edit a scene (a target's track, a layer's velocity) before
+    rendering it; the record is written from the scene as rendered.
+
+    Attributes:
+        cfg: The dataset config.
+        idx: Scene index.
+        label: 1 present, 0 absent.
+        render_oversample: Composite grid, samples per px.
+        psf_fwhm_px: The scene's PSF FWHM, px.
+        steady_jitter_sigma_px: The jitter std per axis outside episodes, px.
+        episode_start: ``(E,)`` int, first frame of each episode.
+        episode_length: ``(E,)`` int, frames of each episode.
+        episode_sigma: ``(E,)`` jitter std per axis inside each episode, px.
+        jitter_sigma: ``(T,)`` the std each frame's jitter was drawn at, px.
+        jitter: ``(T, 2)`` px.
+        terrain_velocity: ``(2,)`` the terrain's residual drift, px/frame.
+        terrain_params: Drawn terrain values (contrast, slope, ...).
+        terrain_render: Terrain series on the render grid, sigma (mean
+            included).
+        terrain_rendered_std: Terrain std after PSF and pixel, sigma.
+        layers: Cloud layers, lowest first.
+        target_ground: ``(N, T, 2)`` ground tracks, terrain coordinates.
+        target_peak: ``(N,)`` sigma.
+        target_kind: ``(N,)`` int8 index into ``PATH_KINDS``.
+        target_mean_speed: ``(N,)`` px/frame.
+        target_draws: ``(N, 3)`` int: path draws, span redraws, speed
+            redraws.
+        n_set_draws: Target sets drawn (1 when the first set was kept).
+        target_peak_multiple: ``(N,)`` drawn multiple of the terrain
+            variation.
+        target_peak_at_floor: ``(N,)`` bool, the floor set the peak.
+        hot_pos: ``(K, 2)`` int64 image pixel of each hot pixel.
+        hot_peak: ``(K,)`` sigma.
+        hit_rate: The scene's mean hits per frame.
+        hit_t: ``(Q,)`` frame of each hit.
+        hit_pos: ``(Q, 2)`` int64 image pixel of each hit.
+        hit_peak: ``(Q,)`` sigma.
+        noise_state: Bit-generator state the read noise is drawn from, so a
+            scene renders the same every time.
+        tracked: True when the line of sight follows a target (spec_0003
+            D2, D3).
+        followed: Index of the followed target among ``target_ground``;
+            -1 for a ground-stabilized scene and for a target-following absent scene,
+            whose followed target was drawn and left out (spec_0003 D5).
+        los: ``(T, 2)`` the line of sight's displacement over the ground
+            since frame 0, ``p(t)``, px; zero for a ground-stabilized scene.
+            Everything the optics see is displaced by ``-p(t)``.
+        followed_anchor: ``(2,)`` image position of the followed target at
+            frame 0, px (for an absent scene, of the target left out); NaN
+            for a ground-stabilized scene.
+        follow_fallback: True when no target was visible as followed and
+            the followed target came from those visible in the
+            ground-stabilized scene (``follow_candidates``).
+    """
+
+    cfg: LayeredConfig
+    idx: int
+    label: int
+    render_oversample: int
+    psf_fwhm_px: float
+    steady_jitter_sigma_px: float
+    episode_start: np.ndarray
+    episode_length: np.ndarray
+    episode_sigma: np.ndarray
+    jitter_sigma: np.ndarray
+    jitter: np.ndarray
+    terrain_velocity: np.ndarray
+    terrain_params: dict
+    terrain_render: np.ndarray
+    terrain_rendered_std: float
+    layers: list
+    target_ground: np.ndarray
+    target_peak: np.ndarray
+    target_kind: np.ndarray
+    target_mean_speed: np.ndarray
+    target_draws: np.ndarray
+    n_set_draws: int
+    target_peak_multiple: np.ndarray
+    target_peak_at_floor: np.ndarray
+    hot_pos: np.ndarray
+    hot_peak: np.ndarray
+    hit_rate: float
+    hit_t: np.ndarray
+    hit_pos: np.ndarray
+    hit_peak: np.ndarray
+    noise_state: dict
+    tracked: bool = False
+    followed: int = -1
+    los: np.ndarray | None = None
+    followed_anchor: np.ndarray = field(default_factory=lambda: np.full(2, np.nan))
+    follow_fallback: bool = False
+
+    def __post_init__(self) -> None:
+        """Give a scene built without a line of sight a zero one (ground-stabilized)."""
+        if self.los is None:
+            self.los = np.zeros((self.cfg.n_frames, 2))
+
+    # Derived quantities --------------------------------------------------
+
+    @property
+    def n_frames(self) -> int:
+        """Frames T."""
+        return self.cfg.n_frames
+
+    @property
+    def psf_sigma(self) -> float:
+        """PSF sigma, px."""
+        return fl.psf_sigma_px(self.psf_fwhm_px)
+
+    @property
+    def residual_disp(self) -> np.ndarray:
+        """``(T, 2)`` what the ground correction or the target-following pointing left, ``v_res t + j(t)``, px.
+
+        The terrain's whole displacement in a ground-stabilized scene; in a
+        target-following scene the followed target's displacement from its start
+        (spec_0003 D3).
+        """
+        t = np.arange(self.n_frames, dtype=np.float64)[:, None]
+        return self.terrain_velocity[None, :] * t + self.jitter
+
+    @property
+    def terrain_disp(self) -> np.ndarray:
+        """``(T, 2)`` the terrain's whole displacement in the frame, ``v_res t + j(t) - p(t)``, px.
+
+        ``p(t)`` (``los``) is zero for a ground-stabilized scene, so this is
+        ``v_res t + j(t)`` there exactly (spec_0002 D2). In a target-following
+        scene the terrain slides by the reverse of the followed target's path.
+        """
+        if not self.tracked:
+            return self.residual_disp
+        return self.residual_disp - self.los
+
+    def layer_disp(self, k: int) -> np.ndarray:
+        """``(T, 2)`` displacement ``v_l t + j(t) - p(t)`` of layer ``k``, px."""
+        t = np.arange(self.n_frames, dtype=np.float64)[:, None]
+        d = self.layers[k].velocity[None, :] * t + self.jitter
+        return d if not self.tracked else d - self.los
+
+    @property
+    def target_image(self) -> np.ndarray:
+        """``(N, T, 2)`` image positions of the targets, px."""
+        return self.target_ground + self.terrain_disp[None, :, :]
+
+    def layer_tau_at(self, k: int, rows: np.ndarray, cols: np.ndarray, t: np.ndarray) -> np.ndarray:
+        """Optical depth of layer ``k`` at image points in given frames.
+
+        Args:
+            k: Layer index.
+            rows: Image rows, px, any shape.
+            cols: Image columns, px, same shape.
+            t: Frame of each point, int, same shape.
+
+        Returns:
+            float64 optical depth, same shape.
+        """
+        lay = self.layers[k]
+        d = self.layer_disp(k)
+        t = np.asarray(t)
+        g = fl.evaluate_at_points(lay.g_coarse, self.cfg.render.field_period_px,
+                                  np.asarray(rows) - d[t, 0], np.asarray(cols) - d[t, 1],
+                                  self.cfg.cloud.band_limit_cyc_per_px)
+        return lay.tau_scale * np.maximum(g - lay.threshold, 0.0)
+
+    def transmittance_of_tracks(self, pos: np.ndarray, layers: list[int] | None = None) -> np.ndarray:
+        """Total transmittance over point tracks, the product of each layer's ``exp(-tau)``.
+
+        Args:
+            pos: ``(P, T, 2)`` image positions, px.
+            layers: Layer indices to include; None for all.
+
+        Returns:
+            float64 ``(P, T)`` in ``[0, 1]``.
+        """
+        p, n_t = pos.shape[0], pos.shape[1]
+        out = np.ones((p, n_t), dtype=np.float64)
+        if p == 0:
+            return out
+        tt = np.broadcast_to(np.arange(n_t)[None, :], (p, n_t))
+        for k in (range(len(self.layers)) if layers is None else layers):
+            out *= np.exp(-self.layer_tau_at(k, pos[..., 0], pos[..., 1], tt))
+        return out
+
+
+# ---------------------------------------------------------------------------
+# Drawing a scene
+# ---------------------------------------------------------------------------
+
+@functools.lru_cache(maxsize=8)
+def _grf_sampler(image_side: int, chip_size: int, square_edge: int, fraction_range: tuple,
+                 fraction_beta: tuple, corr_length: tuple, count_range: tuple,
+                 count_noise_sigma: float, jitter: float):
+    """The swarm generator's ``grf_cluster`` sampler, set up without its output folders.
+
+    ``localizer.synth.swarm.DataGenerator`` creates its output folders in its
+    constructor; the sampler needs none of that. This builds the object
+    without running the constructor and sets exactly the attributes that
+    ``_build_grf_cholesky`` and ``_sample_grf_cluster_targets`` read, so the
+    sampler draws what it draws for the swarm sets (spec D7, and the test of
+    spec section 6 that compares the two).
+
+    Args:
+        image_side: Scene side H = W, px.
+        chip_size: Chip side, px.
+        square_edge: The sampler's ``square_edge``, px.
+        fraction_range, fraction_beta, corr_length, count_range,
+        count_noise_sigma, jitter: The ``grf_*`` values.
+
+    Returns:
+        A ``DataGenerator`` whose ``_sample_grf_cluster_targets(rng)`` is the
+        sampler.
+    """
+    from localizer.synth.swarm import DataGenerator
+
+    gen = object.__new__(DataGenerator)
+    gen.H = gen.W = int(image_side)
+    gen.chip_size = int(chip_size)
+    gen.square_edge = int(square_edge)
+    gen.grf_fraction_range = tuple(fraction_range)
+    gen.grf_fraction_beta = tuple(fraction_beta)
+    gen.grf_corr_length = tuple(corr_length)
+    gen.grf_count_range = tuple(count_range)
+    gen.grf_count_noise_sigma = float(count_noise_sigma)
+    gen.grf_jitter = float(jitter)
+    gen._grf_chol_L = gen._build_grf_cholesky()
+    return gen
+
+
+def sample_target_starts(cfg: LayeredConfig, rng: np.random.Generator) -> np.ndarray:
+    """Target start chips and counts from the ``grf_cluster`` sampler.
+
+    Args:
+        cfg: The dataset config.
+        rng: The scene's target stream.
+
+    Returns:
+        float64 ``(N, 2)`` integer start positions as the sampler returns
+        them, ``(col, row)`` (the swarm convention).
+    """
+    tc = cfg.targets
+    gen = _grf_sampler(cfg.image_size[0], tc.chip_size, tc.grf_square_edge, tc.grf_fraction_range,
+                       tc.grf_fraction_beta, tc.grf_corr_length, tc.grf_count_range,
+                       tc.grf_count_noise_sigma, tc.grf_jitter)
+    return gen._sample_grf_cluster_targets(rng)
+
+
+def _u(rng: np.random.Generator, lo_hi: tuple) -> float:
+    """One draw from U[lo, hi]."""
+    return float(rng.uniform(lo_hi[0], lo_hi[1]))
+
+
+def _direction(rng: np.random.Generator) -> np.ndarray:
+    """A unit vector ``(row, col)`` of uniform direction."""
+    th = float(rng.uniform(0.0, 2.0 * math.pi))
+    return np.array([math.sin(th), math.cos(th)])
+
+
+def _draw_terrain(cfg: LayeredConfig, rng: np.random.Generator, render_s: int) -> tuple:
+    """Draw the terrain's residual drift, statistics and field.
+
+    The drift is what the sensor's own state left of the terrain's motion
+    over the ground (spec D5): a constant velocity of uniform direction. The
+    field is ``mean + contrast (sqrt(1 - share) P + sqrt(share) Rg)``,
+    with ``P`` a unit power-law field and ``Rg`` a unit region map: a smooth
+    field cut into bands of equal width, each band given its own level, so
+    its borders are sharp at the definition grid.
+
+    Args:
+        cfg: The dataset config.
+        rng: The terrain stream.
+        render_s: Render grid, samples per px.
+
+    Returns:
+        ``(drift velocity (2,) px/frame, params dict, series on the render
+        grid)``.
+    """
+    tc, rc = cfg.terrain, cfg.render
+    speed = _u(rng, cfg.motion.drift_speed_px_per_frame)
+    velocity = speed * _direction(rng)
+    params = {
+        "contrast_sigma": _u(rng, tc.contrast_sigma),
+        "slope": _u(rng, tc.spectral_slope),
+        "outer_scale_px": _u(rng, tc.outer_scale_px),
+        "region_share": _u(rng, tc.region_share),
+        "region_outer_scale_px": _u(rng, tc.region_outer_scale_px),
+    }
+    s_def = rc.field_oversample
+    n_def = rc.field_period_px * s_def
+    n_ren = rc.field_period_px * render_s
+    p_def = fl.power_law_coefficients(rng, rc.field_period_px, s_def, params["slope"],
+                                      params["outer_scale_px"])
+    q = fl.field_on_grid(fl.power_law_coefficients(
+        rng, rc.field_period_px, s_def, tc.region_field_slope, params["region_outer_scale_px"]))
+    band = np.floor(q * tc.region_bands_per_std).astype(np.int64)
+    del q
+    lo = int(band.min())
+    levels = rng.standard_normal(int(band.max()) - lo + 1)
+    region = levels[band - lo]
+    del band
+    region -= region.mean()
+    sd = float(region.std())
+    if not sd > 0:
+        raise RuntimeError("terrain region map came out flat; region_bands_per_std too low")
+    region /= sd
+    r_def = fl.coefficients_from_grid(region)
+    del region
+    share = params["region_share"]
+    c_def = params["contrast_sigma"] * (math.sqrt(1.0 - share) * p_def + math.sqrt(share) * r_def)
+    del p_def, r_def
+    c_ren = c_def if n_ren == n_def else fl.resize_coefficients(c_def, n_ren)
+    c_ren[0, 0] += cfg.sensor.terrain_mean_sigma
+    return velocity, params, c_ren
+
+
+def _rendered_std(c: np.ndarray, render_s: int, psf_sigma: float) -> float:
+    """Std of a field after the PSF and the pixel, from its series (Parseval).
+
+    Args:
+        c: Series on the render grid.
+        render_s: Render grid, samples per px.
+        psf_sigma: PSF sigma, px.
+
+    Returns:
+        The std, in the field's units.
+    """
+    fy, fx = fl.rfft_freqs(c.shape[0], render_s)
+    return math.sqrt(fl.spectral_variance(c * fl.psf_pixel_transfer(fy, fx, psf_sigma)))
+
+
+def draw_jitter(cfg: LayeredConfig, rng: np.random.Generator) -> dict:
+    """Draw the jitter of every frame: a steady level and zero or more episodes (spec D5).
+
+    The steady standard deviation is drawn per scene, the episode count from
+    ``episode_counts``, and per episode a length (each of the range equally
+    likely), a start uniform over the starts that keep it inside the scene,
+    and its own standard deviation. A frame inside an episode has that
+    episode's standard deviation in place of the steady one, the larger
+    where episodes overlap. The jitter is then an independent normal draw per
+    frame and axis at the frame's standard deviation.
+
+    Args:
+        cfg: The dataset config.
+        rng: The sensor stream.
+
+    Returns:
+        Mapping: ``steady`` (px), ``start`` and ``length`` ``(E,)`` int64,
+        ``sigma`` ``(E,)`` px, ``sigma_per_frame`` ``(T,)`` px and
+        ``jitter`` ``(T, 2)`` px.
+    """
+    mc = cfg.motion
+    n_t = cfg.n_frames
+    steady = _u(rng, mc.steady_jitter_sigma_px)
+    n_ep = int(mc.episode_counts[int(rng.integers(len(mc.episode_counts)))])
+    lo, hi = mc.episode_length_frames
+    length = rng.integers(lo, hi + 1, size=n_ep).astype(np.int64)
+    start = rng.integers(0, n_t - length + 1).astype(np.int64).reshape(n_ep)
+    ep_sigma = rng.uniform(mc.episode_jitter_sigma_px[0], mc.episode_jitter_sigma_px[1], size=n_ep)
+    in_ep = np.zeros(n_t, dtype=bool)
+    ep_level = np.zeros(n_t)
+    for e in range(n_ep):                       # at most a few episodes per scene
+        sl = slice(int(start[e]), int(start[e] + length[e]))
+        in_ep[sl] = True
+        ep_level[sl] = np.maximum(ep_level[sl], ep_sigma[e])
+    sigma_t = np.where(in_ep, ep_level, steady)
+    jitter = rng.standard_normal((n_t, 2)) * sigma_t[:, None]
+    return {"steady": steady, "start": start, "length": length, "sigma": ep_sigma,
+            "sigma_per_frame": sigma_t, "jitter": jitter}
+
+
+def _draw_clouds(cfg: LayeredConfig, rng: np.random.Generator, render_s: int) -> list[CloudLayer]:
+    """Draw the scene's cloud layers.
+
+    Each layer's velocity is drawn until it differs from every lower layer's
+    by at least ``min_velocity_difference``, so two layers never move as
+    one. No difference is required against the terrain's drift: with the
+    terrain held nearly still, that rule would forbid any slow cloud, and a
+    cloud may barely move over the ground (spec D6, Amendment 2). Its
+    optical-depth field is ``tau = s max(0, g - c)``: zero outside the
+    cloud, rising continuously from its edge; ``c`` puts ``coverage`` of the
+    field under cloud and ``s`` puts the 90th percentile of the covered area
+    at ``tau_p90``, so a layer's cores are opaque.
+
+    Args:
+        cfg: The dataset config.
+        rng: The cloud stream.
+        render_s: Render grid, samples per px.
+
+    Returns:
+        The layers, lowest first.
+
+    Raises:
+        RuntimeError: when a velocity meeting the difference rule is not
+            found within ``max_velocity_draws``.
+    """
+    cc, rc = cfg.cloud, cfg.render
+    n_layers = int(rng.choice(len(cc.layer_count_probs), p=np.asarray(cc.layer_count_probs)))
+    # Velocities of the layers drawn so far; the terrain's drift is not among
+    # them (Amendment 2), so the first layer is accepted on its first draw.
+    velocities: list[np.ndarray] = []
+    layers: list[CloudLayer] = []
+    n_ren = rc.field_period_px * render_s
+    for k in range(n_layers):
+        for _draw in range(cc.max_velocity_draws):
+            v = _u(rng, cc.speed_px_per_frame) * _direction(rng)
+            if all(np.linalg.norm(v - w) >= cc.min_velocity_difference for w in velocities):
+                break
+        else:
+            raise RuntimeError(
+                f"cloud layer {k}: no velocity {cc.min_velocity_difference} px/frame from "
+                f"{len(velocities)} others in {cc.max_velocity_draws} draws")
+        velocities.append(v)
+        coverage = _u(rng, cc.coverage)
+        tau_p90 = _u(rng, cc.tau_p90)
+        slope = _u(rng, cc.spectral_slope)
+        outer = _u(rng, cc.outer_scale_px)
+        offset = _u(rng, cc.brightness_offset_sigma)
+        above = bool(rng.random() < cc.brightness_above_prob)
+        rel = _u(rng, cc.texture_rel_std)
+        g = fl.power_law_coefficients(rng, rc.field_period_px, 1, slope, outer, cc.band_limit_cyc_per_px)
+        h = fl.power_law_coefficients(rng, rc.field_period_px, 1, slope, outer, cc.band_limit_cyc_per_px)
+        g_grid = fl.field_on_grid(g)
+        threshold = float(np.quantile(g_grid, 1.0 - coverage))
+        excess = g_grid - threshold
+        covered = excess > 0
+        tau_scale = tau_p90 / float(np.quantile(excess[covered], 0.9))
+        a_grid = np.exp(-tau_scale * np.maximum(excess, 0.0))
+        layers.append(CloudLayer(
+            velocity=v, coverage=coverage, tau_p90=tau_p90, slope=slope, outer_scale_px=outer,
+            brightness_sigma=cfg.sensor.terrain_mean_sigma + (offset if above else -offset),
+            texture_rel_std=rel, threshold=threshold, tau_scale=tau_scale, g_coarse=g,
+            g_render=fl.resize_coefficients(g, n_ren), h_render=fl.resize_coefficients(h, n_ren),
+            covered_dark=float((a_grid[covered] < DARK_TRANSMITTANCE).mean()),
+            covered_clear=float((a_grid[covered] > 0.5).mean()),
+            field_dark=float((a_grid < DARK_TRANSMITTANCE).mean())))
+    return layers
+
+
+def _check_footprint(cfg: LayeredConfig, name: str, disp: np.ndarray) -> None:
+    """Refuse a scene in which a periodic field would show the same content twice.
+
+    Along each axis the field coordinates a scene sees span the frame plus
+    both margins plus the range of the displacement over the frames; that
+    must be shorter than the period (spec D11).
+
+    Args:
+        cfg: The dataset config.
+        name: The field's name, for the message.
+        disp: ``(T, 2)`` the field's displacement, px.
+
+    Raises:
+        ValueError: naming the field, the axis, and the extent.
+    """
+    h, w = cfg.image_size
+    m = cfg.render.margin_px
+    period = cfg.render.field_period_px
+    for axis, side in ((0, h), (1, w)):
+        extent = side + 2 * m + float(disp[:, axis].max() - disp[:, axis].min())
+        if extent >= period:
+            raise ValueError(
+                f"{name}: the scene sees {extent:.1f} px of the field along axis {axis}, at or over "
+                f"its period {period} px; content would repeat (raise render.field_period_px)")
+
+
+def _draw_sensor_artifacts(cfg: LayeredConfig, rng: np.random.Generator) -> dict:
+    """Draw the hot pixels and the single-frame hits (spec D8).
+
+    Hot pixels: a count drawn per scene, each at its own pixel of the frame
+    (drawn without replacement, so no two share a pixel), each a constant
+    offset. Hits: a mean rate per frame drawn per scene, a Poisson count per
+    frame, each hit one pixel of its frame, anywhere.
+
+    Args:
+        cfg: The dataset config.
+        rng: The sensor-artifact stream.
+
+    Returns:
+        Mapping with ``hot_pos`` ``(K, 2)`` int64, ``hot_peak`` ``(K,)``,
+        ``hit_rate``, ``hit_t`` ``(Q,)``, ``hit_pos`` ``(Q, 2)`` int64 and
+        ``hit_peak`` ``(Q,)``; positions are ``(row, col)`` pixels.
+    """
+    ac = cfg.sensor_artifacts
+    h, w = cfg.image_size
+    n_t = cfg.n_frames
+    n_hot = int(rng.integers(ac.hot_pixel_count[0], ac.hot_pixel_count[1] + 1))
+    flat = rng.choice(h * w, size=n_hot, replace=False)
+    hot_pos = np.stack([flat // w, flat % w], axis=1).astype(np.int64).reshape(n_hot, 2)
+    hot_peak = rng.uniform(ac.hot_pixel_peak_sigma[0], ac.hot_pixel_peak_sigma[1], size=n_hot)
+
+    rate = _u(rng, ac.hit_rate_per_frame)
+    per_frame = rng.poisson(rate, size=n_t)
+    hit_t = np.repeat(np.arange(n_t, dtype=np.int64), per_frame)
+    hit_pos = np.stack([rng.integers(0, h, size=hit_t.size), rng.integers(0, w, size=hit_t.size)],
+                       axis=1).astype(np.int64).reshape(hit_t.size, 2)
+    hit_peak = rng.uniform(ac.hit_peak_sigma[0], ac.hit_peak_sigma[1], size=hit_t.size)
+    return {"hot_pos": hot_pos, "hot_peak": hot_peak, "hit_rate": rate,
+            "hit_t": hit_t, "hit_pos": hit_pos, "hit_peak": hit_peak}
+
+
+def _truth_frames(scene: Scene, pos: np.ndarray, a: np.ndarray) -> np.ndarray:
+    """Which targets have a ground-truth voxel in which frames, at given image tracks.
+
+    A target's brightest pixel in a frame is the one nearest its position;
+    it is ground truth when its own contribution there, after the transmittance
+    ``a``, is at least the threshold and the pixel lies in the frame.
+
+    Args:
+        scene: The scene, with its targets set.
+        pos: ``(N, T, 2)`` image positions, px.
+        a: ``(N, T)`` total transmittance over each track.
+
+    Returns:
+        bool ``(N, T)``.
+    """
+    sig = scene.psf_sigma
+    flux = scene.target_peak / fl.centred_peak_share(sig)
+    near = np.rint(pos)
+    peak = fl.pixel_psf_1d(near[..., 0] - pos[..., 0], sig) * fl.pixel_psf_1d(near[..., 1] - pos[..., 1], sig)
+    val = flux[:, None] * a * peak
+    h, w = scene.cfg.image_size
+    inside = (near[..., 0] >= 0) & (near[..., 0] < h) & (near[..., 1] >= 0) & (near[..., 1] < w)
+    return (val >= scene.cfg.truth_threshold_sigma) & inside
+
+
+def _target_visible_anywhere(scene: Scene) -> bool:
+    """True when at least one target has a ground-truth voxel in at least one frame.
+
+    Args:
+        scene: The scene, with its targets set.
+
+    Returns:
+        Whether the scene holds a ground-truth voxel.
+    """
+    if scene.target_ground.shape[0] == 0:
+        return False
+    pos = scene.target_image
+    return bool(np.any(_truth_frames(scene, pos, scene.transmittance_of_tracks(pos))))
+
+
+def follow_candidates(scene: Scene) -> tuple[np.ndarray, bool]:
+    """The targets a target-following scene may follow: those whose peak signal reaches the
+    ground-truth threshold (spec_0003 D3).
+
+    Each target is tested as it would be seen if it were the one followed:
+    held at its start plus the residual drift and jitter,
+    ``g_i(0) + v_res t + j(t)``. Its transmittance is the one it has in the
+    ground-stabilized scene, since following shifts terrain, target and
+    cloud alike and leaves the target's place under each cloud unchanged.
+    A target that is visible in some frame when followed is a candidate.
+    If none is (a set whose only ground truth comes from targets seen at a
+    better pixel phase), the candidates are the targets with ground truth in the
+    ground-stabilized scene, which the target-set rule of spec_0002 D7
+    guarantees is not empty.
+
+    Args:
+        scene: A scene with its targets drawn and no line of sight yet.
+
+    Returns:
+        ``(indices (C,) int64, fallback)``; ``fallback`` is True when the
+        second rule gave the candidates.
+    """
+    if scene.tracked:
+        raise ValueError("follow_candidates needs the scene before its line of sight is set")
+    n = scene.target_ground.shape[0]
+    if n == 0:
+        raise ValueError(f"scene {scene.idx}: no target to follow")
+    a = scene.transmittance_of_tracks(scene.target_image)
+    held = scene.target_ground[:, :1, :] + scene.residual_disp[None, :, :]
+    cand = np.nonzero(_truth_frames(scene, held, a).any(axis=1))[0]
+    if cand.size:
+        return cand.astype(np.int64), False
+    cand = np.nonzero(_truth_frames(scene, scene.target_image, a).any(axis=1))[0]
+    return cand.astype(np.int64), True
+
+
+def apply_following(scene: Scene, k: int) -> None:
+    """Point the line of sight along target ``k``'s ground path, in place (spec_0003 D3).
+
+    Sets ``p(t) = g_k(t) - g_k(0)``. Everything the optics see is then
+    displaced by ``-p(t)`` on top of spec_0002 D2, so target ``k`` sits at
+    ``g_k(0) + v_res t + j(t)``: where it started, moved only by the
+    residual drift and the jitter.
+
+    Args:
+        scene: A scene with its targets drawn and no line of sight yet.
+        k: Index of the target to follow.
+    """
+    if scene.tracked:
+        raise ValueError(f"scene {scene.idx} already follows target {scene.followed}")
+    if not 0 <= k < scene.target_ground.shape[0]:
+        raise ValueError(f"scene {scene.idx}: target {k} out of range [0, {scene.target_ground.shape[0]})")
+    g = scene.target_ground[k]
+    scene.followed_anchor = g[0] + scene.residual_disp[0]
+    scene.los = g - g[0]
+    scene.tracked = True
+    scene.followed = int(k)
+
+
+def _draw_targets(scene: Scene, rng: np.random.Generator) -> None:
+    """Draw the target set of a present scene, with the redraws of spec D7, in place.
+
+    Per set: the sampler's starts plus a uniform sub-pixel offset, then a
+    peak per target, a drawn multiple of the scene's terrain variation (the
+    terrain's std after the PSF and the pixel) raised to the floor where it
+    falls short (spec R8, D7), then a path per target drawn again while its
+    track
+    spans under ``min_track_span_px`` in any layer's frame or the sensor's,
+    or while it breaks the speed cap. The whole set is drawn again while no
+    target has a ground-truth voxel.
+
+    Args:
+        scene: The scene with everything but its targets; its target
+            fields are filled.
+        rng: The target stream.
+
+    Raises:
+        RuntimeError: when a budget of ``max_path_draws`` or
+            ``max_set_draws`` runs out.
+    """
+    cfg = scene.cfg
+    tc = cfg.targets
+    n_t = cfg.n_frames
+    kinds = list(PATH_KINDS)
+    weights = np.asarray([tc.path_weights[k] for k in kinds])
+    layer_v = np.asarray([lay.velocity for lay in scene.layers]).reshape(-1, 2)
+    d0 = scene.terrain_disp[0]
+    for set_draw in range(1, tc.max_set_draws + 1):
+        starts_cr = sample_target_starts(cfg, rng)
+        n = starts_cr.shape[0]
+        offsets = rng.random((n, 2))
+        start_img = starts_cr[:, ::-1] + offsets             # (row, col)
+        multiple = rng.uniform(tc.peak_multiple_of_terrain_std[0], tc.peak_multiple_of_terrain_std[1], size=n)
+        drawn = multiple * scene.terrain_rendered_std             # sigma
+        at_floor = drawn < tc.peak_floor_sigma
+        peaks = np.where(at_floor, tc.peak_floor_sigma, drawn)
+        ground = np.empty((n, n_t, 2))
+        kind_idx = np.empty(n, dtype=np.int8)
+        mean_speed = np.empty(n)
+        draws = np.zeros((n, 3), dtype=np.int64)
+        for i in range(n):
+            for attempt in range(1, tc.max_path_draws + 1):
+                k = int(rng.choice(len(kinds), p=weights))
+                m = _u(rng, tc.mean_speed_px_per_frame)
+                vel = path_velocities(rng, kinds[k], m, n_t - 1, tc.path_shapes, tc.max_speed_px_per_frame)
+                if vel is None:
+                    draws[i, 2] += 1
+                    continue
+                track = positions_from_velocities(start_img[i] - d0, vel)
+                spans = spans_in_frames(track, scene.terrain_velocity, scene.jitter, layer_v)
+                if float(spans.min()) < tc.min_track_span_px:
+                    draws[i, 1] += 1
+                    continue
+                ground[i], kind_idx[i], mean_speed[i] = track, k, m
+                draws[i, 0] = attempt
+                break
+            else:
+                raise RuntimeError(
+                    f"scene {scene.idx}, target {i}: no path met the span and speed rules in "
+                    f"{tc.max_path_draws} draws")
+        scene.target_ground, scene.target_peak = ground, peaks
+        scene.target_peak_multiple, scene.target_peak_at_floor = multiple, at_floor
+        scene.target_kind, scene.target_mean_speed, scene.target_draws = kind_idx, mean_speed, draws
+        scene.n_set_draws = set_draw
+        if _target_visible_anywhere(scene):
+            return
+    raise RuntimeError(f"scene {scene.idx}: every one of {tc.max_set_draws} target sets was hidden")
+
+
+def build_scene(cfg: LayeredConfig, idx: int, force_label: int | None = None,
+                render_oversample: int | None = None, force_tracked: bool | None = None) -> Scene:
+    """Draw everything of one scene from its index and the dataset seed.
+
+    The five streams of spec_0002 D10 draw the sensor, terrain, cloud,
+    sensor artifacts and targets as before. The tracking stream then draws
+    the mode (target-following with ``tracking.tracked_probability``) and,
+    for a target-following scene, the followed target among
+    ``follow_candidates`` (spec_0003 D2 to D5). A target-following absent
+    scene draws its target set as the same index forced present would,
+    follows one of them, and leaves the targets out, so the terrain's motion
+    does not tell the label. The footprint check runs on the displacements
+    the scene actually has.
+
+    Args:
+        cfg: The dataset config.
+        idx: Scene index, >= 0.
+        force_label: 1 or 0 to override the label rule (tests of label
+            independence); None to follow ``absent_modulo``.
+        render_oversample: Composite grid, samples per px; None for the
+            config's. Must divide ``field_oversample``.
+        force_tracked: True or False to override the drawn mode (tests);
+            None to draw it. The mode's draw is made either way, so the
+            followed target's draw is the same.
+
+    Returns:
+        The scene, ready for ``render_scene``.
+
+    Raises:
+        ValueError: on a field footprint that would repeat, or a bad
+            argument.
+        RuntimeError: when a redraw budget runs out.
+    """
+    s = cfg.render.render_oversample if render_oversample is None else int(render_oversample)
+    if s < 1 or cfg.render.field_oversample % s:
+        raise ValueError(f"render_oversample {s} must divide field_oversample {cfg.render.field_oversample}")
+    if force_label not in (None, 0, 1):
+        raise ValueError(f"force_label must be None, 0 or 1; got {force_label!r}")
+    label = scene_label(cfg, idx) if force_label is None else int(force_label)
+    st = scene_streams(cfg.dataset_seed, idx)
+
+    sens = st["sensor"]
+    psf = float(cfg.sensor.psf_fwhm_choices_px[int(sens.integers(len(cfg.sensor.psf_fwhm_choices_px)))])
+    jit = draw_jitter(cfg, sens)
+    noise_state = sens.bit_generator.state
+
+    velocity, tparams, terrain_c = _draw_terrain(cfg, st["terrain"], s)
+    layers = _draw_clouds(cfg, st["cloud"], s)
+
+    art = _draw_sensor_artifacts(cfg, st["sensor_artifacts"])
+    scene = Scene(
+        cfg=cfg, idx=int(idx), label=label, render_oversample=s, psf_fwhm_px=psf,
+        steady_jitter_sigma_px=jit["steady"], episode_start=jit["start"], episode_length=jit["length"],
+        episode_sigma=jit["sigma"], jitter_sigma=jit["sigma_per_frame"], jitter=jit["jitter"],
+        terrain_velocity=velocity, terrain_params=tparams,
+        terrain_render=terrain_c, terrain_rendered_std=0.0, layers=layers,
+        target_ground=np.empty((0, cfg.n_frames, 2)), target_peak=np.empty(0),
+        target_kind=np.empty(0, dtype=np.int8), target_mean_speed=np.empty(0),
+        target_draws=np.empty((0, 3), dtype=np.int64), n_set_draws=0,
+        target_peak_multiple=np.empty(0), target_peak_at_floor=np.empty(0, dtype=bool),
+        hot_pos=art["hot_pos"], hot_peak=art["hot_peak"], hit_rate=art["hit_rate"],
+        hit_t=art["hit_t"], hit_pos=art["hit_pos"], hit_peak=art["hit_peak"], noise_state=noise_state)
+    c_no_mean = terrain_c.copy()
+    c_no_mean[0, 0] = 0.0
+    scene.terrain_rendered_std = _rendered_std(c_no_mean, s, scene.psf_sigma)
+
+    if force_tracked is not None and not isinstance(force_tracked, bool):
+        raise ValueError(f"force_tracked must be None, True or False; got {force_tracked!r}")
+    trk = st["tracking"]
+    tracked = bool(trk.random() < cfg.tracking.tracked_probability)
+    if force_tracked is not None:
+        tracked = bool(force_tracked)
+
+    if not tracked:
+        # Ground-stabilized: exactly spec_0002's order (footprint, then targets).
+        _check_footprint(cfg, "terrain", scene.terrain_disp)
+        for k in range(len(layers)):
+            _check_footprint(cfg, f"cloud layer {k}", scene.layer_disp(k))
+        if label == 1:
+            _draw_targets(scene, st["targets"])
+        return scene
+
+    # Target-following: the target set is drawn in the ground-stabilized geometry, for
+    # an absent scene too (spec_0003 D4, D5), then the line of sight follows
+    # one target and the footprint is checked on what the window now sees.
+    _draw_targets(scene, st["targets"])
+    cand, fallback = follow_candidates(scene)
+    apply_following(scene, int(cand[int(trk.integers(cand.size))]))
+    scene.follow_fallback = fallback
+    _check_footprint(cfg, "terrain", scene.terrain_disp)
+    for k in range(len(layers)):
+        _check_footprint(cfg, f"cloud layer {k}", scene.layer_disp(k))
+    if label == 0:
+        n_t = cfg.n_frames
+        scene.followed = -1
+        scene.target_ground, scene.target_peak = np.empty((0, n_t, 2)), np.empty(0)
+        scene.target_kind, scene.target_mean_speed = np.empty(0, dtype=np.int8), np.empty(0)
+        scene.target_draws, scene.n_set_draws = np.empty((0, 3), dtype=np.int64), 0
+        scene.target_peak_multiple, scene.target_peak_at_floor = np.empty(0), np.empty(0, dtype=bool)
+    return scene
+
+
+# ---------------------------------------------------------------------------
+# Rendering
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class RenderSwitches:
+    """Which parts of a scene to render; all on for the dataset.
+
+    Tests turn parts off to check one thing at a time. A switch changes only
+    what is rendered, never what was drawn.
+
+    Attributes:
+        terrain_texture: When False the terrain is flat at its mean.
+        cloud_layers: Indices of the layers to render; None for all.
+        targets: Render the targets (the ground-truth mask is computed either way).
+        hot_pixels: Render the hot pixels.
+        hits: Render the single-frame hits.
+        noise: Add read noise.
+    """
+
+    terrain_texture: bool = True
+    cloud_layers: tuple | None = None
+    targets: bool = True
+    hot_pixels: bool = True
+    hits: bool = True
+    noise: bool = True
+
+
+ALL_ON = RenderSwitches()
+
+
+@dataclass
+class Rendered:
+    """A rendered scene.
+
+    Attributes:
+        volume: uint16 ``(T, H, W)`` counts.
+        mask: uint8 ``(T, H, W)``, 255 on ground truth.
+        truth: int16 ``(M, 4)`` columns ``t, y, x, target``.
+        target_transmittance: ``(N, T)`` as rendered.
+        frame32_dark: Share of frame 32 (or the middle frame) with total
+            transmittance under 5 percent.
+        parts: With ``keep_parts``, float64 ``(T, H, W)`` counts for
+            ``background`` (terrain and cloud after the optics), ``targets``,
+            ``sensor`` (hot pixels and hits) and ``noise``; the volume is the
+            rounded sum of the four in that order. Empty otherwise.
+    """
+
+    volume: np.ndarray
+    mask: np.ndarray
+    truth: np.ndarray
+    target_transmittance: np.ndarray
+    frame32_dark: float
+    parts: dict = field(default_factory=dict)
+
+
+def _pixel_frame(h: int, w: int, pos: np.ndarray, peak: np.ndarray) -> np.ndarray:
+    """A frame holding single-pixel sensor additions, in sigma.
+
+    Args:
+        h: Frame rows.
+        w: Frame columns.
+        pos: ``(K, 2)`` int image pixels.
+        peak: ``(K,)`` values, sigma.
+
+    Returns:
+        float64 ``(H, W)``; two additions at one pixel add.
+    """
+    out = np.zeros((h, w))
+    if pos.shape[0]:
+        np.add.at(out, (pos[:, 0], pos[:, 1]), peak)
+    return out
+
+
+def render_scene(scene: Scene, switches: RenderSwitches = ALL_ON, keep_parts: bool = False) -> Rendered:
+    """Render a scene into its volume, ground-truth mask and ground-truth list.
+
+    One pass per frame, each a whole-frame array operation (spec section 9
+    allows a loop over the frames): composite terrain and cloud on the
+    render grid, apply the PSF and the pixel, add the targets, the hot
+    pixels, the frame's hits and the noise, quantize.
+
+    Args:
+        scene: From ``build_scene``.
+        switches: Parts to render.
+        keep_parts: Return the four parts in counts as well.
+
+    Returns:
+        The rendered scene.
+
+    Raises:
+        ClippedVoxelError: when a voxel falls outside ``[0, 65535]``.
+    """
+    cfg = scene.cfg
+    n_t = cfg.n_frames
+    h, w = cfg.image_size
+    s = scene.render_oversample
+    m = cfg.render.margin_px
+    period = cfg.render.field_period_px
+    nw = (h + 2 * m) * s
+    sig_c = float(cfg.sensor.read_noise_counts)
+    thr = cfg.truth_threshold_sigma
+    psf_sigma = scene.psf_sigma
+    radius = fl.patch_radius_px(psf_sigma)
+    origin = (-float(m), -float(m))
+    active = list(range(len(scene.layers))) if switches.cloud_layers is None else list(switches.cloud_layers)
+    share = fl.centred_peak_share(psf_sigma)
+
+    tgt_pos = scene.target_image
+    tgt_a = scene.transmittance_of_tracks(tgt_pos, active)
+    tgt_flux = scene.target_peak / share
+    terr_disp = scene.terrain_disp
+    layer_disp = [scene.layer_disp(k) for k in range(len(scene.layers))]
+
+    # Hot pixels are in the sensor: the same pixels in every frame, untouched by
+    # jitter and cloud.
+    hot = _pixel_frame(h, w, scene.hot_pos, scene.hot_peak) if switches.hot_pixels else np.zeros((h, w))
+    noise_rng = np.random.Generator(np.random.PCG64())
+    noise_rng.bit_generator.state = scene.noise_state
+
+    volume = np.empty((n_t, h, w), dtype=np.uint16)
+    mask = np.zeros((n_t, h, w), dtype=np.uint8)
+    truth_rows: list[np.ndarray] = []
+    parts = {k: np.empty((n_t, h, w)) for k in ("background", "targets", "sensor", "noise")} if keep_parts else {}
+    t_mid = min(32, n_t - 1)
+    frame32_dark = 0.0
+
+    for t in range(n_t):
+        if switches.terrain_texture:
+            comp = fl.render_window(scene.terrain_render, period, s, tuple(terr_disp[t]), origin, nw)
+        else:
+            comp = np.full((nw, nw), cfg.sensor.terrain_mean_sigma)
+        a_total = np.ones((nw, nw)) if t == t_mid else None
+        for k in active:
+            lay = scene.layers[k]
+            g = fl.render_window(lay.g_render, period, s, tuple(layer_disp[k][t]), origin, nw)
+            a = np.exp(-lay.tau_scale * np.maximum(g - lay.threshold, 0.0))
+            e = lay.brightness_sigma * (1.0 + lay.texture_rel_std * fl.render_window(
+                lay.h_render, period, s, tuple(layer_disp[k][t]), origin, nw))
+            comp = comp * a + e * (1.0 - a)            # R A + E (1 - A): attenuate, then emit
+            if a_total is not None:
+                a_total *= a
+        if a_total is not None:
+            r0 = m * s
+            frame32_dark = float((a_total[r0:r0 + h * s:s, r0:r0 + w * s:s] < DARK_TRANSMITTANCE).mean())
+        bg = fl.psf_pixel_filter_and_sample(comp, s, psf_sigma, m, h, w)
+
+        tg = np.zeros((h, w))
+        if tgt_pos.shape[0]:
+            r_idx, c_idx, vals = fl.point_patches(tgt_pos[:, t, 0], tgt_pos[:, t, 1],
+                                                  tgt_flux * tgt_a[:, t], psf_sigma, radius)
+            if switches.targets:
+                fl.add_patches(tg, r_idx, c_idx, vals)
+            rr = np.broadcast_to(r_idx[:, :, None], vals.shape)
+            cc = np.broadcast_to(c_idx[:, None, :], vals.shape)
+            kk = np.broadcast_to(np.arange(vals.shape[0])[:, None, None], vals.shape)
+            hit = (vals >= thr) & (rr >= 0) & (rr < h) & (cc >= 0) & (cc < w)
+            if np.any(hit):
+                mask[t, rr[hit], cc[hit]] = 255
+                truth_rows.append(np.stack([np.full(int(hit.sum()), t), rr[hit], cc[hit], kk[hit]], axis=1))
+
+        sn = hot.copy()
+        if switches.hits:
+            sel = scene.hit_t == t
+            if np.any(sel):
+                sn += _pixel_frame(h, w, scene.hit_pos[sel], scene.hit_peak[sel])
+        nz = noise_rng.standard_normal((h, w)) if switches.noise else np.zeros((h, w))
+
+        bg_c, tg_c, sn_c, nz_c = bg * sig_c, tg * sig_c, sn * sig_c, nz * sig_c
+        total = np.rint(bg_c + tg_c + sn_c + nz_c)
+        lo, hi = float(total.min()), float(total.max())
+        if lo < 0 or hi > 65535:
+            raise ClippedVoxelError(
+                f"scene {scene.idx} frame {t}: voxel range [{lo}, {hi}] counts leaves [0, 65535]")
+        volume[t] = total.astype(np.uint16)
+        if keep_parts:
+            parts["background"][t], parts["targets"][t] = bg_c, tg_c
+            parts["sensor"][t], parts["noise"][t] = sn_c, nz_c
+
+    truth = (np.concatenate(truth_rows).astype(np.int16) if truth_rows
+             else np.empty((0, 4), dtype=np.int16))
+    return Rendered(volume=volume, mask=mask, truth=truth, target_transmittance=tgt_a,
+                    frame32_dark=frame32_dark, parts=parts)
+
+
+# ---------------------------------------------------------------------------
+# The scene record
+# ---------------------------------------------------------------------------
+
+def scene_record(scene: Scene, rendered: Rendered) -> dict[str, np.ndarray]:
+    """Arrays of the scene record (layout in the module docstring).
+
+    Args:
+        scene: The scene.
+        rendered: Its rendering with every switch on.
+
+    Returns:
+        Mapping from array name to array.
+    """
+    cfg = scene.cfg
+    lay = scene.layers
+    n_l = len(lay)
+    tp = scene.terrain_params
+
+    def per_layer(attr: str) -> np.ndarray:
+        return np.asarray([getattr(x, attr) for x in lay], dtype=np.float64)
+
+    spans = np.empty((scene.target_ground.shape[0], n_l + 2))
+    layer_v = np.asarray([x.velocity for x in lay]).reshape(-1, 2)
+    for i in range(spans.shape[0]):
+        spans[i] = spans_in_frames(scene.target_ground[i], scene.terrain_velocity, scene.jitter, layer_v)
+    if scene.tracked and spans.shape[0]:
+        # The last column is the span in the frame the sensor actually had
+        # (spec_0003 D4): in a target-following scene, the image track, which for the
+        # followed target is only the residual drift and jitter. The terrain's
+        # and the layers' columns do not depend on the line of sight.
+        img = scene.target_image
+        spans[:, -1] = [track_span_px(img[i]) for i in range(img.shape[0])]
+    sig = scene.psf_sigma
+    edge_ratio = float(fl.pixel_psf_1d(np.array(1.0), sig) / fl.pixel_psf_1d(np.array(0.0), sig))
+    rec = {
+        "idx": np.asarray(scene.idx), "label": np.asarray(scene.label),
+        "dataset_seed": np.asarray(cfg.dataset_seed), "n_layers": np.asarray(n_l),
+        "psf_fwhm_px": np.asarray(scene.psf_fwhm_px),
+        "read_noise_counts": np.asarray(float(cfg.sensor.read_noise_counts)),
+        "terrain_mean_sigma": np.asarray(float(cfg.sensor.terrain_mean_sigma)),
+        "terrain_contrast_sigma": np.asarray(tp["contrast_sigma"]), "terrain_slope": np.asarray(tp["slope"]),
+        "terrain_outer_scale_px": np.asarray(tp["outer_scale_px"]),
+        "terrain_region_share": np.asarray(tp["region_share"]),
+        "terrain_region_outer_scale_px": np.asarray(tp["region_outer_scale_px"]),
+        "hit_rate_per_frame": np.asarray(scene.hit_rate),
+        "n_set_draws": np.asarray(scene.n_set_draws),
+        "terrain_drift_velocity": scene.terrain_velocity,
+        "steady_jitter_sigma_px": np.asarray(scene.steady_jitter_sigma_px),
+        "n_episodes": np.asarray(scene.episode_start.size),
+        "episode_start_frame": scene.episode_start.astype(np.int64),
+        "episode_n_frames": scene.episode_length.astype(np.int64),
+        "episode_jitter_sigma_px": scene.episode_sigma.astype(np.float64),
+        "jitter_sigma_px": scene.jitter_sigma, "jitter_px": scene.jitter,
+        "terrain_displacement_px": scene.terrain_disp,
+        "residual_displacement_px": scene.residual_disp,
+        "mode": np.asarray(MODE_NAMES[int(scene.tracked)]),
+        "followed_target": np.asarray(scene.followed, dtype=np.int64),
+        "followed_anchor_px": np.asarray(scene.followed_anchor, dtype=np.float64),
+        "follow_fallback": np.asarray(bool(scene.follow_fallback)),
+        "los_displacement_px": np.asarray(scene.los, dtype=np.float64),
+        "cloud_velocity": layer_v.astype(np.float64),
+        "cloud_displacement_px": (np.stack([scene.layer_disp(k) for k in range(n_l)])
+                                  if n_l else np.empty((0, cfg.n_frames, 2))),
+        "cloud_coverage": per_layer("coverage"), "cloud_tau_p90": per_layer("tau_p90"),
+        "cloud_slope": per_layer("slope"), "cloud_outer_scale_px": per_layer("outer_scale_px"),
+        "cloud_brightness_sigma": per_layer("brightness_sigma"),
+        "cloud_texture_rel_std": per_layer("texture_rel_std"), "cloud_threshold": per_layer("threshold"),
+        "cloud_tau_scale": per_layer("tau_scale"),
+        "target_pos_image": scene.target_image, "target_pos_terrain": scene.target_ground,
+        "target_peak_sigma": scene.target_peak, "target_peak_multiple": scene.target_peak_multiple,
+        "target_peak_at_floor": scene.target_peak_at_floor.astype(bool),
+        "target_transmittance": rendered.target_transmittance,
+        "target_path_kind": scene.target_kind.astype(np.int8), "target_mean_speed": scene.target_mean_speed,
+        "target_track_span_px": spans,
+        "target_path_draws": scene.target_draws[:, 0], "target_span_redraws": scene.target_draws[:, 1],
+        "target_speed_redraws": scene.target_draws[:, 2],
+        "truth_t": rendered.truth[:, 0], "truth_y": rendered.truth[:, 1], "truth_x": rendered.truth[:, 2],
+        "truth_target": rendered.truth[:, 3],
+        "hot_pixel_pos": scene.hot_pos.astype(np.int64), "hot_pixel_peak_sigma": scene.hot_peak,
+        "hit_t": scene.hit_t.astype(np.int64), "hit_pos": scene.hit_pos.astype(np.int64),
+        "hit_peak_sigma": scene.hit_peak,
+        "realized_terrain_std_rendered_sigma": np.asarray(scene.terrain_rendered_std),
+        "realized_psf_edge_ratio": np.asarray(edge_ratio),
+        "realized_cloud_covered_dark": per_layer("covered_dark"),
+        "realized_cloud_covered_clear": per_layer("covered_clear"),
+        "realized_cloud_field_dark": per_layer("field_dark"),
+        "realized_frame32_transmittance_dark": np.asarray(rendered.frame32_dark),
+        "path_kind_names": np.asarray(PATH_KINDS),
+        "config_json": np.asarray(json.dumps(config_to_dict(cfg), sort_keys=True)),
+    }
+    return rec
+
+
+def save_npz_deterministic(path: str | Path, arrays: dict[str, np.ndarray]) -> None:
+    """Write arrays as an ``.npz`` whose bytes depend only on the arrays.
+
+    ``numpy.savez`` stamps each member with the current time, so two writes
+    of the same scene would differ. This writes the same zip layout with a
+    fixed timestamp, fixed permissions and members in name order, deflated.
+
+    Args:
+        path: Output file.
+        arrays: Name to array; names become ``<name>.npy`` members. Object
+            arrays are refused (no pickles).
+    """
+    with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for name in sorted(arrays):
+            buf = io.BytesIO()
+            np.lib.format.write_array(buf, np.asarray(arrays[name]), allow_pickle=False)
+            info = zipfile.ZipInfo(name + ".npy", date_time=(1980, 1, 1, 0, 0, 0))
+            info.compress_type = zipfile.ZIP_DEFLATED
+            info.external_attr = 0o644 << 16
+            zf.writestr(info, buf.getvalue())
+
+
+def load_scene_record(path: str | Path) -> dict[str, np.ndarray]:
+    """Read a scene record written by ``save_npz_deterministic``.
+
+    Args:
+        path: The ``.npz`` file.
+
+    Returns:
+        Name to array, every array loaded.
+    """
+    with np.load(path, allow_pickle=False) as z:
+        return {k: z[k] for k in z.files}
+
+
+# ---------------------------------------------------------------------------
+# Files and the command line
+# ---------------------------------------------------------------------------
+
+def scene_paths(out_dir: Path, idx: int, label: int) -> tuple[Path, Path, Path]:
+    """Volume, mask and record paths of one scene under a dataset folder."""
+    return (out_dir / "data_all" / f"vid{idx}_{label}.npy",
+            out_dir / "label_msk" / f"vid{idx}_{label}_mask.npy",
+            out_dir / "scene_meta" / f"vid{idx}_{label}.npz")
+
+
+def pointing_path(out_dir: Path, idx: int, label: int) -> Path:
+    """Path of a scene's pointing file, ``pointing/vid{idx}_{label}.npy`` (spec_0003 D7).
+
+    The file is float64 ``(T, 2)``: ``p(t)``, the line of sight's
+    displacement over the ground since frame 0, px, ``(row, col)``; zero in
+    every frame of a ground-stabilized scene. It is what a method is given
+    beside the volume (spec_0003 D11), kept apart from the scene record,
+    which holds the ground truth.
+    """
+    return Path(out_dir) / "pointing" / f"vid{idx}_{label}.npy"
+
+
+def _write_npy(path: Path, arr: np.ndarray) -> None:
+    """Write an ``.npy`` through a temporary name so a partial file never carries the final name."""
+    tmp = path.with_name(path.name + ".tmp")
+    with open(tmp, "wb") as fh:
+        np.save(fh, arr, allow_pickle=False)
+    os.replace(tmp, path)
+
+
+def generate_scene_files(cfg: LayeredConfig, idx: int, out_dir: str | Path) -> dict:
+    """Build, render and write one scene; return its timing and counts.
+
+    Writes the volume, the mask, the pointing file and, last, the record,
+    so a scene whose record exists is complete.
+
+    Args:
+        cfg: The dataset config.
+        idx: Scene index.
+        out_dir: Dataset folder.
+
+    Returns:
+        A summary: ``idx``, ``label``, ``n_layers``, ``n_targets``,
+        ``n_set_draws``, path redraw totals, ``seconds``, and the worker's
+        peak resident memory so far, ``peak_rss_mib``.
+    """
+    t0 = time.perf_counter()
+    out_dir = Path(out_dir)
+    scene = build_scene(cfg, idx)
+    rendered = render_scene(scene)
+    vol_p, msk_p, rec_p = scene_paths(out_dir, idx, scene.label)
+    pnt_p = pointing_path(out_dir, idx, scene.label)
+    for p in (vol_p, msk_p, rec_p, pnt_p):
+        p.parent.mkdir(parents=True, exist_ok=True)
+    _write_npy(vol_p, rendered.volume)
+    _write_npy(msk_p, rendered.mask)
+    _write_npy(pnt_p, np.ascontiguousarray(scene.los, dtype=np.float64))
+    tmp = rec_p.with_name(rec_p.name + ".tmp")
+    save_npz_deterministic(tmp, scene_record(scene, rendered))
+    os.replace(tmp, rec_p)
+    return {
+        "idx": int(idx), "label": int(scene.label), "n_layers": len(scene.layers),
+        "mode": MODE_NAMES[int(scene.tracked)], "followed": int(scene.followed),
+        "n_targets": int(scene.target_ground.shape[0]), "n_set_draws": int(scene.n_set_draws),
+        "n_episodes": int(scene.episode_start.size),
+        "span_redraws": int(scene.target_draws[:, 1].sum()), "speed_redraws": int(scene.target_draws[:, 2].sum()),
+        "seconds": round(time.perf_counter() - t0, 3),
+        "peak_rss_mib": round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024.0, 1),
+    }
+
+
+def _scene_complete(cfg: LayeredConfig, out_dir: Path, idx: int) -> bool:
+    """True when all four files of a scene exist (the record is written last)."""
+    lab = scene_label(cfg, idx)
+    return all(p.exists() for p in scene_paths(out_dir, idx, lab)) and pointing_path(out_dir, idx, lab).exists()
+
+
+_WORKER_CFG: LayeredConfig | None = None
+
+
+def _worker_init(config_path: str) -> None:
+    """Load the config once per worker process."""
+    global _WORKER_CFG
+    _WORKER_CFG = load_config(config_path)
+
+
+def _worker_run(args: tuple) -> dict:
+    """Generate one scene in a worker process."""
+    idx, out_dir = args
+    assert _WORKER_CFG is not None
+    return generate_scene_files(_WORKER_CFG, idx, out_dir)
+
+
+def write_run_record(run_dir: Path, config_path: str, cfg: LayeredConfig, argv: list[str]) -> Path:
+    """Write what a generation ran into the run folder (conventions 4.3).
+
+    Records the commit, ``git status --porcelain``, the host, the conda
+    env's name with the sha256 of its ``pip freeze``, the CPU affinity, the
+    command, and the config as resolved.
+
+    Args:
+        run_dir: The run folder.
+        config_path: The YAML file given.
+        cfg: The resolved config.
+        argv: The command line.
+
+    Returns:
+        The path of ``run_record.json``.
+    """
+    def _out(cmd: list[str]) -> str:
+        try:
+            return subprocess.run(cmd, capture_output=True, text=True, check=True).stdout
+        except (OSError, subprocess.CalledProcessError) as exc:
+            return f"unavailable: {exc}"
+
+    freeze = _out([sys.executable, "-m", "pip", "freeze"])
+    rec = {
+        "started": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+        "commit": _out(["git", "rev-parse", "HEAD"]).strip(),
+        "git_status_porcelain": _out(["git", "status", "--porcelain"]),
+        "host": socket.gethostname(),
+        "conda_env": os.environ.get("CONDA_DEFAULT_ENV", ""),
+        "pip_freeze_sha256": hashlib.sha256(freeze.encode()).hexdigest(),
+        "cpu_affinity": sorted(os.sched_getaffinity(0)),
+        "argv": argv,
+        "config_path": config_path,
+        "config_sha256": hashlib.sha256(Path(config_path).read_bytes()).hexdigest(),
+        "config_resolved": config_to_dict(cfg),
+    }
+    run_dir.mkdir(parents=True, exist_ok=True)
+    path = run_dir / "run_record.json"
+    path.write_text(json.dumps(rec, indent=2, sort_keys=True))
+    (run_dir / "pip_freeze.txt").write_text(freeze)
+    return path
+
+
+def _parse_args(argv: list[str] | None) -> argparse.Namespace:
+    """Command-line arguments of ``main``."""
+    p = argparse.ArgumentParser(description="Generate layered scenes (spec_0002, spec_0003).")
+    p.add_argument("--config", required=True, help="YAML config, e.g. configs/data/layered_512_v2.yaml")
+    p.add_argument("--data-root", default=None,
+                   help="Folder holding the datasets; default $LSL_DATA_ROOT.")
+    p.add_argument("--name", default=None, help="Dataset folder name; default the config's `dataset`.")
+    p.add_argument("--start", type=int, default=0, help="First scene index (inclusive).")
+    p.add_argument("--stop", type=int, default=None, help="Last scene index (exclusive); default n_scenes.")
+    p.add_argument("--workers", type=int, default=1, help="Worker processes; at most the CPUs in the affinity mask.")
+    p.add_argument("--run-dir", default=None, help="Folder for run_record.json and scene_log.jsonl.")
+    p.add_argument("--resume", action="store_true", help="Skip scenes whose four files exist.")
+    return p.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> None:
+    """Generate a range of scenes of a layered dataset.
+
+    Writes each scene's four files under ``<data root>/<name>/``, logs one
+    line per scene with the wall so far and the projected end, and appends
+    each scene's summary to ``<run dir>/scene_log.jsonl``.
+
+    Args:
+        argv: Command-line arguments; None for ``sys.argv[1:]``.
+    """
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    args = _parse_args(argv)
+    cfg = load_config(args.config)
+    root = args.data_root or os.environ.get("LSL_DATA_ROOT")
+    if not root:
+        raise SystemExit("no data root: pass --data-root or set LSL_DATA_ROOT")
+    out_dir = Path(root) / (args.name or cfg.dataset)
+    stop = cfg.n_scenes if args.stop is None else args.stop
+    if not 0 <= args.start < stop <= cfg.n_scenes:
+        raise SystemExit(f"need 0 <= start < stop <= {cfg.n_scenes}; got {args.start}, {stop}")
+    n_cpu = len(os.sched_getaffinity(0))
+    if not 1 <= args.workers <= n_cpu:
+        raise SystemExit(f"--workers must be in [1, {n_cpu}] (the CPUs in this process's affinity mask)")
+    run_dir = Path(args.run_dir) if args.run_dir else None
+    if run_dir is not None:
+        write_run_record(run_dir, args.config, cfg, [sys.argv[0]] + list(argv or sys.argv[1:]))
+    todo = [i for i in range(args.start, stop) if not (args.resume and _scene_complete(cfg, out_dir, i))]
+    logger.info("generating %d scenes (%d..%d) into %s with %d workers",
+                len(todo), args.start, stop - 1, out_dir, args.workers)
+    t0 = time.perf_counter()
+    log_fh = open(run_dir / "scene_log.jsonl", "a") if run_dir is not None else None
+    try:
+        with Pool(args.workers, initializer=_worker_init, initargs=(args.config,)) as pool:
+            for n_done, summary in enumerate(pool.imap_unordered(_worker_run, [(i, out_dir) for i in todo]), 1):
+                wall = time.perf_counter() - t0
+                eta = wall / n_done * (len(todo) - n_done)
+                logger.info("scene %d done (%d/%d) %.1f s, layers %d, targets %d; wall %.0f s, eta %.0f s",
+                            summary["idx"], n_done, len(todo), summary["seconds"], summary["n_layers"],
+                            summary["n_targets"], wall, eta)
+                if log_fh is not None:
+                    log_fh.write(json.dumps(summary) + "\n")
+                    log_fh.flush()
+    finally:
+        if log_fh is not None:
+            log_fh.close()
+    logger.info("done: %d scenes in %.1f s", len(todo), time.perf_counter() - t0)
+
+
+if __name__ == "__main__":
+    main()

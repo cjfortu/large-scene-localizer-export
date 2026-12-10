@@ -1,0 +1,638 @@
+"""Chip cutter: one 128x128x64 chip per layered scene, on the grid Stage 2 is handed (spec_0003 D8).
+
+``localizer.pipeline.system_eval`` cuts a 512x512 scene into a 4 x 4 grid of
+128 px cells and hands Stage 2 every frame of a cell. This module cuts one
+such cell out of each scene of a layered set (``localizer.synth.layered``)
+and writes it as a chip set with the same four-file layout, so a Stage 2
+model can be trained and scored on exactly what the pipeline gives it.
+Without it a chip set would have to be cut by hand, and a cut that drifts
+off the grid, or that picks cells by a rule a model can read, would train a
+model on inputs the pipeline never produces.
+
+Which cell (spec_0003 D8). The draw comes from
+``default_rng(SeedSequence([chip_seed, idx]))`` and always takes the same two
+uniform numbers ``(u_coin, u_pick)``, in that order, whatever the branch, so
+the cell depends on ``chip_seed``, ``idx`` and the scene's content and on
+nothing else. A cell is occupied when the scene's mask holds a ground-truth
+voxel in it in any frame, the occupancy rule of ``system_eval.target_chip_occ``.
+
+- Absent scene (either mode): uniform among all cells, ``absent_uniform``.
+- Ground-stabilized present scene: uniform among the occupied cells,
+  ``occupied_uniform``.
+- Target-following present scene (rate-tracked pointing; the followed
+  target is the target the line of sight follows): the followed target's
+  cell is the one that holds most of its ground-truth voxels over all frames (ties
+  to the lowest flat index).
+  When ``u_coin < followed_cell_probability`` that cell, ``followed``;
+  otherwise uniform among the other occupied cells, ``other_occupied``, or
+  the followed target's cell when no other cell is occupied,
+  ``followed_only_occupied``. If the followed target has no ground-truth voxel
+  at all (the scene record's ``follow_fallback`` case, where it was chosen
+  from its ground truth in the ground-stabilized scene), the ground-stabilized
+  rule applies, ``occupied_uniform_followed_unseen``.
+
+A uniform pick among ``n`` cells listed in flat order is the cell at
+position ``floor(u_pick * n)``. The flat index of cell ``(row, col)`` is
+``row * cells_per_side + col``; its pixel origin is
+``(row * chip_px, col * chip_px)``.
+
+Outputs per chip, under the chip set folder (four files, named as the
+scene: ``vid{idx}_{label}``, the label being the scene's):
+
+- ``data_all/vid{idx}_{label}.npy``: uint16 ``(T, chip_px, chip_px)``, the
+  scene volume's crop at the cell, byte for byte.
+- ``label_msk/vid{idx}_{label}_mask.npy``: uint8, the same crop of the mask.
+- ``pointing/vid{idx}_{label}.npy``: float64 ``(T, 2)``, a byte copy of the
+  scene's pointing file.
+- ``scene_meta/vid{idx}_{label}.npz``, written last (layout in
+  ``chip_record``), so a chip whose record exists is complete.
+
+NumPy and PyYAML; no torch and nothing from ``localizer`` outside
+``localizer.synth``.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import os
+import shutil
+import sys
+import time
+from dataclasses import dataclass, fields
+from multiprocessing import Pool
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import yaml
+
+from localizer.synth.layered import (
+    MODE_NAMES, _write_npy, load_scene_record, pointing_path, save_npz_deterministic, scene_paths,
+    write_run_record,
+)
+from localizer.synth.layered_config import ConfigError, _check_number, config_to_dict
+
+
+logger = logging.getLogger(__name__)
+
+CELL_BRANCHES: tuple[str, ...] = (
+    "absent_uniform", "occupied_uniform", "followed", "other_occupied", "followed_only_occupied",
+    "occupied_uniform_followed_unseen",
+)
+"""Names of the cell rule's branches, as stored in a chip record's
+``cell_branch`` (meanings in the module docstring)."""
+
+N_CELL_DRAWS: int = 2
+"""Uniform numbers every cell draw takes, ``(u_coin, u_pick)``, whatever the
+branch, so the cell depends on ``chip_seed`` and ``idx`` only (and the
+scene's content)."""
+
+
+# ---------------------------------------------------------------------------
+# Config
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class ChipConfig:
+    """A chip set's config (spec_0003 D8, section 4).
+
+    Without it the grid and the cell rule would be constants in code, and a
+    consumer could not cut other chips with the same cutter (spec_0003 P4.1
+    step 3).
+
+    Attributes:
+        dataset: Chip set folder name under the data root.
+        source_dataset: The ``dataset`` of the scenes' own config; a scene
+            whose record names another is refused.
+        chip_seed: First entry of every chip's ``SeedSequence``, int >= 0.
+        cells_per_side: Cells along each side of the grid, int >= 1.
+        chip_px: Side of a cell in px, int >= 1. ``cells_per_side *
+            chip_px`` must equal the scene's side, checked at cut time.
+        followed_cell_probability: Probability, in ``[0, 1]``, that a
+            target-following present scene's chip is the followed target's cell.
+    """
+
+    dataset: str
+    source_dataset: str
+    chip_seed: int
+    cells_per_side: int
+    chip_px: int
+    followed_cell_probability: float
+
+    def __post_init__(self) -> None:
+        """Validate every value, naming the key and the value on failure."""
+        for key in ("dataset", "source_dataset"):
+            v = getattr(self, key)
+            if not isinstance(v, str) or not v or "/" in v:
+                raise ConfigError(f"{key} must be a non-empty folder name; got {v!r}")
+        _check_number("chip_seed", self.chip_seed, lo=0, integer=True)
+        _check_number("cells_per_side", self.cells_per_side, lo=1, integer=True)
+        _check_number("chip_px", self.chip_px, lo=1, integer=True)
+        _check_number("followed_cell_probability", self.followed_cell_probability, lo=0, hi=1)
+
+
+def chip_config_from_dict(d: Any) -> ChipConfig:
+    """Build and validate a ``ChipConfig`` from a mapping (a parsed YAML file).
+
+    Args:
+        d: The mapping.
+
+    Returns:
+        The validated config.
+
+    Raises:
+        ConfigError: on a non-mapping, a missing key, an unknown key, or an
+            invalid value, naming each.
+    """
+    if not isinstance(d, dict):
+        raise ConfigError(f"the chip config must be a mapping; got {type(d).__name__}")
+    names = [f.name for f in fields(ChipConfig)]
+    missing = [n for n in names if n not in d]
+    unknown = sorted(str(k) for k in d if k not in names)
+    if missing:
+        raise ConfigError(f"the chip config is missing key(s) {missing}")
+    if unknown:
+        raise ConfigError(f"the chip config has unknown key(s) {unknown}")
+    return ChipConfig(**{n: d[n] for n in names})
+
+
+def load_chip_config(path: str | Path) -> ChipConfig:
+    """Read and validate a chip config from a YAML file.
+
+    Args:
+        path: The YAML file.
+
+    Returns:
+        The validated config.
+
+    Raises:
+        ConfigError: naming the first missing, unknown, or invalid key.
+    """
+    with open(path) as fh:
+        return chip_config_from_dict(yaml.safe_load(fh))
+
+
+def check_grid(cfg: ChipConfig, height: int, width: int) -> None:
+    """Refuse a grid that does not tile the scene exactly.
+
+    A grid smaller than the scene would leave a strip no chip can come from
+    and put the cells off the pipeline's; a larger one would cut past the
+    scene's edge.
+
+    Args:
+        cfg: The chip config.
+        height: The scene's H, px.
+        width: The scene's W, px.
+
+    Raises:
+        ConfigError: naming the grid and the scene's size when
+            ``cells_per_side * chip_px`` differs from either side.
+    """
+    side = cfg.cells_per_side * cfg.chip_px
+    if side != height or side != width:
+        raise ConfigError(
+            f"cells_per_side {cfg.cells_per_side} * chip_px {cfg.chip_px} = {side} px must equal the "
+            f"scene's side; the scene is {height} x {width} px")
+
+
+# ---------------------------------------------------------------------------
+# The cell rule
+# ---------------------------------------------------------------------------
+
+def cell_occupancy(mask: np.ndarray, cells_per_side: int, chip_px: int) -> np.ndarray:
+    """Which cells hold a ground-truth voxel in any frame (``system_eval.target_chip_occ``'s rule).
+
+    Args:
+        mask: ``(T, H, W)`` ground-truth mask, nonzero where a target is visible;
+            ``H == W == cells_per_side * chip_px``.
+        cells_per_side: Cells along each side.
+        chip_px: Side of a cell, px.
+
+    Returns:
+        ``(cells_per_side, cells_per_side)`` bool, axes ``(cell row, cell col)``.
+    """
+    n, c = cells_per_side, chip_px
+    if mask.ndim != 3 or mask.shape[1:] != (n * c, n * c):
+        raise ValueError(f"mask must be (T, {n * c}, {n * c}); got {mask.shape}")
+    blk = (mask > 0).reshape(mask.shape[0], n, c, n, c)
+    return blk.any(axis=(0, 2, 4))
+
+
+def followed_target_cell(record: dict[str, np.ndarray], cells_per_side: int, chip_px: int) -> int:
+    """Flat index of the cell holding most of the followed target's ground-truth voxels.
+
+    Counts the followed target's own ground-truth entries (``truth_target ==
+    followed_target``) over all frames per cell; ties go to the lowest flat
+    index. A target that straddles cells is assigned where most of its
+    ground truth lies (spec_0003 D8).
+
+    Args:
+        record: A scene record (``localizer.synth.layered``), with
+            ``followed_target``, ``truth_y``, ``truth_x``, ``truth_target``.
+        cells_per_side: Cells along each side.
+        chip_px: Side of a cell, px.
+
+    Returns:
+        The flat cell index ``row * cells_per_side + col``, or -1 when the
+        scene follows no target or the followed target has no ground-truth voxel.
+    """
+    k = int(record["followed_target"])
+    if k < 0:
+        return -1
+    sel = np.asarray(record["truth_target"]) == k
+    if not sel.any():
+        return -1
+    flat = (np.asarray(record["truth_y"])[sel] // chip_px) * cells_per_side + np.asarray(record["truth_x"])[sel] // chip_px
+    return int(np.argmax(np.bincount(flat.astype(np.int64), minlength=cells_per_side * cells_per_side)))
+
+
+def cell_draws(chip_seed: int, idx: int) -> np.ndarray:
+    """The two uniform numbers a chip's cell is drawn from.
+
+    Args:
+        chip_seed: The chip set's seed.
+        idx: Chip (and scene) index, >= 0.
+
+    Returns:
+        ``(N_CELL_DRAWS,)`` float64 in ``[0, 1)``: ``(u_coin, u_pick)``.
+    """
+    if idx < 0:
+        raise ValueError(f"chip index must be >= 0; got {idx}")
+    rng = np.random.default_rng(np.random.SeedSequence([int(chip_seed), int(idx)]))
+    return rng.random(N_CELL_DRAWS)
+
+
+def _pick(cells: np.ndarray, u: float) -> int:
+    """The cell at position ``floor(u * n)`` of a non-empty flat-index list (a uniform pick)."""
+    return int(cells[min(int(u * cells.size), cells.size - 1)])
+
+
+def choose_cell(chip_seed: int, idx: int, label: int, mode: str, occupancy: np.ndarray,
+                followed_cell: int, followed_cell_probability: float) -> tuple[int, str]:
+    """Draw a chip's cell by the rule of spec_0003 D8 (branches in the module docstring).
+
+    A pure function of its inputs, so the rule can be tested without scenes.
+
+    Args:
+        chip_seed: The chip set's seed.
+        idx: Scene index.
+        label: 1 for a target-present scene, 0 for absent.
+        mode: The scene's mode, one of ``MODE_NAMES``.
+        occupancy: ``(cells_per_side, cells_per_side)`` bool, axes
+            ``(cell row, cell col)``, from ``cell_occupancy``.
+        followed_cell: Flat index of the followed target's cell, from
+            ``followed_target_cell``; -1 when there is none.
+        followed_cell_probability: Probability in ``[0, 1]`` of the
+            followed target's cell in a target-following present scene.
+
+    Returns:
+        ``(flat cell index, branch name)``, the branch one of
+        ``CELL_BRANCHES``.
+
+    Raises:
+        ValueError: on a label or mode outside its values, a present scene
+            with no occupied cell, an absent scene with one, or a followed
+            cell that is not occupied.
+    """
+    if label not in (0, 1):
+        raise ValueError(f"label must be 0 or 1; got {label!r}")
+    if mode not in MODE_NAMES:
+        raise ValueError(f"mode must be one of {MODE_NAMES}; got {mode!r}")
+    if not 0 <= followed_cell_probability <= 1:
+        raise ValueError(f"followed_cell_probability must be in [0, 1]; got {followed_cell_probability!r}")
+    occ = np.asarray(occupancy, dtype=bool)
+    if occ.ndim != 2 or occ.shape[0] != occ.shape[1]:
+        raise ValueError(f"occupancy must be a square (cells, cells) array; got shape {occ.shape}")
+    flat = occ.ravel()
+    occupied = np.flatnonzero(flat)
+    u_coin, u_pick = cell_draws(chip_seed, idx)
+    if label == 0:
+        if occupied.size:
+            raise ValueError(f"scene {idx} is absent but cells {occupied.tolist()} hold ground truth")
+        return _pick(np.arange(flat.size), u_pick), "absent_uniform"
+    if not occupied.size:
+        raise ValueError(f"scene {idx} is present but no cell holds a ground-truth voxel")
+    if mode == "ground_stabilized" or followed_cell < 0:
+        branch = "occupied_uniform" if mode == "ground_stabilized" else "occupied_uniform_followed_unseen"
+        return _pick(occupied, u_pick), branch
+    if not 0 <= followed_cell < flat.size or not flat[followed_cell]:
+        raise ValueError(f"scene {idx}: followed cell {followed_cell} is not an occupied cell {occupied.tolist()}")
+    if u_coin < followed_cell_probability:
+        return int(followed_cell), "followed"
+    others = occupied[occupied != followed_cell]
+    if not others.size:
+        return int(followed_cell), "followed_only_occupied"
+    return _pick(others, u_pick), "other_occupied"
+
+
+# ---------------------------------------------------------------------------
+# Cutting
+# ---------------------------------------------------------------------------
+
+def source_label(source_dir: str | Path, idx: int) -> int:
+    """The label of scene ``idx`` in a scene folder, read from which record exists.
+
+    Args:
+        source_dir: The scene set folder.
+        idx: Scene index.
+
+    Returns:
+        0 or 1.
+
+    Raises:
+        FileNotFoundError: when neither ``vid{idx}_0`` nor ``vid{idx}_1``
+            has a record, or both do.
+    """
+    source_dir = Path(source_dir)
+    found = [lab for lab in (0, 1) if scene_paths(source_dir, idx, lab)[2].exists()]
+    if len(found) != 1:
+        raise FileNotFoundError(
+            f"scene {idx}: expected exactly one record vid{idx}_0.npz or vid{idx}_1.npz under "
+            f"{source_dir / 'scene_meta'}; found labels {found}")
+    return found[0]
+
+
+def chip_record(cfg: ChipConfig, idx: int, label: int, record: dict[str, np.ndarray], cell: int, branch: str,
+                occupancy: np.ndarray, followed_cell: int, mask_crop: np.ndarray, source_folder: str) -> dict:
+    """Arrays of a chip record.
+
+    With ``N_c`` the targets that have a ground-truth voxel in the chip and ``T``
+    frames; positions are ``(row, col)`` px with pixel centres at integers,
+    in the chip's coordinates (the scene's less the cell's origin):
+
+    - scalars: ``idx``, ``label``, ``chip_seed``, ``cells_per_side``,
+      ``chip_px``, ``cell_row``, ``cell_col``, ``cell_flat``, ``origin_row``,
+      ``origin_col`` (px), ``cell_branch`` str (one of ``CELL_BRANCHES``),
+      ``source_dataset`` str (the scenes' dataset), ``source_folder`` str
+      (the folder read), ``source_stem`` str (``vid{idx}_{label}``), ``mode``
+      str, ``n_layers``, ``followed_target`` (the scene's, -1 for none),
+      ``followed_cell_flat`` (-1 for none), ``holds_followed`` bool (the
+      followed target has a ground-truth voxel in the chip), ``n_truth_voxels``
+      (nonzero mask voxels in the crop), ``n_occupied_cells`` (cells of the
+      scene with a ground-truth voxel);
+    - ``occupied_cells`` ``(cells_per_side, cells_per_side)`` bool;
+    - ``target_index`` ``(N_c,)`` int64, each target's index in the scene,
+      ascending; ``target_pos_chip`` ``(N_c, T, 2)`` float64;
+      ``target_truth_voxels`` ``(N_c,)`` int64, each target's own
+      ground-truth entries in the chip (a voxel two targets share counts for each);
+    - ``chip_config_json`` str.
+
+    Args:
+        cfg: The chip config.
+        idx: Scene index.
+        label: The scene's label.
+        record: The scene record.
+        cell: Flat cell index.
+        branch: The cell rule's branch.
+        occupancy: ``(cells, cells)`` bool from ``cell_occupancy``.
+        followed_cell: From ``followed_target_cell``.
+        mask_crop: ``(T, chip_px, chip_px)`` the chip's mask.
+        source_folder: Name of the scene folder read.
+
+    Returns:
+        Mapping from array name to array.
+    """
+    row, col = divmod(int(cell), cfg.cells_per_side)
+    r0, c0 = row * cfg.chip_px, col * cfg.chip_px
+    ty, tx = np.asarray(record["truth_y"]), np.asarray(record["truth_x"])
+    tk = np.asarray(record["truth_target"]).astype(np.int64)
+    inside = (ty >= r0) & (ty < r0 + cfg.chip_px) & (tx >= c0) & (tx < c0 + cfg.chip_px)
+    n_targets = np.asarray(record["target_pos_image"]).shape[0]
+    per_target = np.bincount(tk[inside], minlength=n_targets) if n_targets else np.zeros(0, np.int64)
+    tidx = np.flatnonzero(per_target).astype(np.int64)
+    pos = np.asarray(record["target_pos_image"], dtype=np.float64)
+    n_frames = mask_crop.shape[0]
+    pos_chip = (pos[tidx] - np.array([r0, c0], dtype=np.float64)) if tidx.size else np.empty((0, n_frames, 2))
+    k = int(record["followed_target"])
+    return {
+        "idx": np.asarray(int(idx), dtype=np.int64), "label": np.asarray(int(label), dtype=np.int64),
+        "chip_seed": np.asarray(cfg.chip_seed, dtype=np.int64),
+        "cells_per_side": np.asarray(cfg.cells_per_side, dtype=np.int64),
+        "chip_px": np.asarray(cfg.chip_px, dtype=np.int64),
+        "cell_row": np.asarray(row, dtype=np.int64), "cell_col": np.asarray(col, dtype=np.int64),
+        "cell_flat": np.asarray(int(cell), dtype=np.int64),
+        "origin_row": np.asarray(r0, dtype=np.int64), "origin_col": np.asarray(c0, dtype=np.int64),
+        "cell_branch": np.asarray(branch),
+        "source_dataset": np.asarray(cfg.source_dataset), "source_folder": np.asarray(source_folder),
+        "source_stem": np.asarray(f"vid{idx}_{label}"),
+        "mode": np.asarray(str(record["mode"])), "n_layers": np.asarray(int(record["n_layers"]), dtype=np.int64),
+        "followed_target": np.asarray(k, dtype=np.int64),
+        "followed_cell_flat": np.asarray(int(followed_cell), dtype=np.int64),
+        "holds_followed": np.asarray(bool(k >= 0 and k < per_target.size and per_target[k] > 0)),
+        "n_truth_voxels": np.asarray(int(np.count_nonzero(mask_crop)), dtype=np.int64),
+        "n_occupied_cells": np.asarray(int(np.count_nonzero(occupancy)), dtype=np.int64),
+        "occupied_cells": np.asarray(occupancy, dtype=bool),
+        "target_index": tidx, "target_pos_chip": pos_chip.astype(np.float64),
+        "target_truth_voxels": per_target[tidx].astype(np.int64),
+        "chip_config_json": np.asarray(json.dumps(config_to_dict(cfg), sort_keys=True)),
+    }
+
+
+def _copy_file(src: Path, dst: Path) -> None:
+    """Copy a file's bytes through a temporary name so a partial file never carries the final name."""
+    tmp = dst.with_name(dst.name + ".tmp")
+    shutil.copyfile(src, tmp)
+    os.replace(tmp, dst)
+
+
+def cut_chip(cfg: ChipConfig, idx: int, source_dir: str | Path, out_dir: str | Path) -> dict:
+    """Cut and write the chip of scene ``idx``; return its summary.
+
+    Reads the scene's volume, mask, record and pointing file, draws the
+    cell, and writes the chip's volume, mask and pointing file and, last,
+    its record (``chip_record``), each through a temporary name.
+
+    Args:
+        cfg: The chip config.
+        idx: Scene index.
+        source_dir: The scene set folder.
+        out_dir: The chip set folder.
+
+    Returns:
+        ``idx``, ``label``, ``mode``, ``n_layers``, ``cell_flat``,
+        ``cell_branch``, ``n_truth_voxels``, ``n_visible_targets``,
+        ``holds_followed``, ``seconds``.
+
+    Raises:
+        ConfigError: when the grid does not tile the scene, or the scene's
+            record names a dataset other than ``source_dataset``.
+        FileNotFoundError: when the scene is not in ``source_dir``.
+    """
+    t0 = time.perf_counter()
+    source_dir, out_dir = Path(source_dir), Path(out_dir)
+    label = source_label(source_dir, idx)
+    vol_s, msk_s, rec_s = scene_paths(source_dir, idx, label)
+    pnt_s = pointing_path(source_dir, idx, label)
+    record = load_scene_record(rec_s)
+    scene_dataset = json.loads(str(record["config_json"]))["dataset"]
+    if scene_dataset != cfg.source_dataset:
+        raise ConfigError(
+            f"scene {idx} under {source_dir} belongs to dataset {scene_dataset!r}; "
+            f"source_dataset is {cfg.source_dataset!r}")
+    volume = np.load(vol_s, mmap_mode="r")
+    mask = np.load(msk_s)
+    if volume.shape != mask.shape or volume.ndim != 3:
+        raise ValueError(f"scene {idx}: volume {volume.shape} and mask {mask.shape} must be the same (T, H, W)")
+    check_grid(cfg, volume.shape[1], volume.shape[2])
+    occ = cell_occupancy(mask, cfg.cells_per_side, cfg.chip_px)
+    fcell = followed_target_cell(record, cfg.cells_per_side, cfg.chip_px)
+    cell, branch = choose_cell(cfg.chip_seed, idx, label, str(record["mode"]), occ, fcell,
+                               cfg.followed_cell_probability)
+    row, col = divmod(cell, cfg.cells_per_side)
+    rows = slice(row * cfg.chip_px, (row + 1) * cfg.chip_px)
+    cols = slice(col * cfg.chip_px, (col + 1) * cfg.chip_px)
+    vol_crop = np.ascontiguousarray(volume[:, rows, cols])
+    msk_crop = np.ascontiguousarray(mask[:, rows, cols])
+    rec = chip_record(cfg, idx, label, record, cell, branch, occ, fcell, msk_crop, source_dir.name)
+    vol_c, msk_c, rec_c = scene_paths(out_dir, idx, label)
+    pnt_c = pointing_path(out_dir, idx, label)
+    for p in (vol_c, msk_c, rec_c, pnt_c):
+        p.parent.mkdir(parents=True, exist_ok=True)
+    _write_npy(vol_c, vol_crop)
+    _write_npy(msk_c, msk_crop)
+    _copy_file(pnt_s, pnt_c)
+    tmp = rec_c.with_name(rec_c.name + ".tmp")
+    save_npz_deterministic(tmp, rec)
+    os.replace(tmp, rec_c)
+    return {
+        "idx": int(idx), "label": int(label), "mode": str(record["mode"]), "n_layers": int(record["n_layers"]),
+        "cell_flat": int(cell), "cell_branch": branch, "n_truth_voxels": int(rec["n_truth_voxels"]),
+        "n_visible_targets": int(rec["target_index"].size), "holds_followed": bool(rec["holds_followed"]),
+        "seconds": round(time.perf_counter() - t0, 3),
+    }
+
+
+def chip_equals_crop(chip_dir: str | Path, source_dir: str | Path, idx: int) -> bool:
+    """Check that a written chip is its scene's crop at the recorded cell.
+
+    True when the chip's volume and mask equal the scene's at
+    ``[:, origin_row : origin_row + chip_px, origin_col : origin_col +
+    chip_px]`` in dtype, shape and every value, its pointing file's bytes
+    equal the scene's, and the recorded origin is the recorded cell's.
+
+    Args:
+        chip_dir: The chip set folder.
+        source_dir: The scene set folder the chip was cut from.
+        idx: Chip (and scene) index.
+
+    Returns:
+        Whether every check holds.
+    """
+    chip_dir, source_dir = Path(chip_dir), Path(source_dir)
+    label = source_label(source_dir, idx)
+    vol_c, msk_c, rec_c = scene_paths(chip_dir, idx, label)
+    rec = load_scene_record(rec_c)
+    cp, n = int(rec["chip_px"]), int(rec["cells_per_side"])
+    r0, c0 = int(rec["origin_row"]), int(rec["origin_col"])
+    if (r0, c0) != (int(rec["cell_row"]) * cp, int(rec["cell_col"]) * cp) or \
+            int(rec["cell_flat"]) != int(rec["cell_row"]) * n + int(rec["cell_col"]):
+        return False
+    vol_s, msk_s, _ = scene_paths(source_dir, idx, label)
+    for chip_p, scene_p in ((vol_c, vol_s), (msk_c, msk_s)):
+        chip = np.load(chip_p)
+        crop = np.load(scene_p, mmap_mode="r")[:, r0:r0 + cp, c0:c0 + cp]
+        if chip.dtype != crop.dtype or chip.shape != crop.shape or not np.array_equal(chip, crop):
+            return False
+    return pointing_path(chip_dir, idx, label).read_bytes() == pointing_path(source_dir, idx, label).read_bytes()
+
+
+def _chip_complete(source_dir: Path, out_dir: Path, idx: int) -> bool:
+    """True when all four files of chip ``idx`` exist (the record is written last)."""
+    lab = source_label(source_dir, idx)
+    return all(p.exists() for p in scene_paths(out_dir, idx, lab)) and pointing_path(out_dir, idx, lab).exists()
+
+
+# ---------------------------------------------------------------------------
+# Command line
+# ---------------------------------------------------------------------------
+
+_WORKER_CFG: ChipConfig | None = None
+
+
+def _worker_init(config_path: str) -> None:
+    """Load the config once per worker process."""
+    global _WORKER_CFG
+    _WORKER_CFG = load_chip_config(config_path)
+
+
+def _worker_run(args: tuple) -> dict:
+    """Cut one chip in a worker process."""
+    idx, source_dir, out_dir = args
+    assert _WORKER_CFG is not None
+    return cut_chip(_WORKER_CFG, idx, source_dir, out_dir)
+
+
+def _parse_args(argv: list[str] | None) -> argparse.Namespace:
+    """Command-line arguments of ``main``."""
+    p = argparse.ArgumentParser(description="Cut one chip per layered scene (spec_0003 D8).")
+    p.add_argument("--config", required=True, help="YAML chip config, e.g. configs/data/layered_128_v2.yaml")
+    p.add_argument("--source-dir", default=None,
+                   help="Scene set folder; default $LSL_DATA_ROOT/<config source_dataset>.")
+    p.add_argument("--out-dir", default=None, help="Chip set folder; default $LSL_DATA_ROOT/<config dataset>.")
+    p.add_argument("--start", type=int, default=0, help="First scene index (inclusive).")
+    p.add_argument("--stop", type=int, default=None,
+                   help="Last scene index (exclusive); default the number of scene records in the source.")
+    p.add_argument("--workers", type=int, default=1, help="Worker processes; at most the CPUs in the affinity mask.")
+    p.add_argument("--run-dir", default=None, help="Folder for run_record.json and chip_log.jsonl.")
+    p.add_argument("--resume", action="store_true", help="Skip chips whose four files exist.")
+    return p.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> None:
+    """Cut the chips of a range of scenes.
+
+    Writes each chip's four files under the chip set folder, logs one line
+    per chip with the wall so far and the projected end, and appends each
+    chip's summary to ``<run dir>/chip_log.jsonl``.
+
+    Args:
+        argv: Command-line arguments; None for ``sys.argv[1:]``.
+    """
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    args = _parse_args(argv)
+    cfg = load_chip_config(args.config)
+    root = os.environ.get("LSL_DATA_ROOT")
+    if (args.source_dir is None or args.out_dir is None) and not root:
+        raise SystemExit("no data root: pass --source-dir and --out-dir or set LSL_DATA_ROOT")
+    source_dir = Path(args.source_dir) if args.source_dir else Path(root) / cfg.source_dataset
+    out_dir = Path(args.out_dir) if args.out_dir else Path(root) / cfg.dataset
+    if not (source_dir / "scene_meta").is_dir():
+        raise SystemExit(f"no scene_meta folder under the source {source_dir}")
+    stop = len(list((source_dir / "scene_meta").glob("vid*.npz"))) if args.stop is None else args.stop
+    if not 0 <= args.start < stop:
+        raise SystemExit(f"need 0 <= start < stop; got start {args.start}, stop {stop}")
+    n_cpu = len(os.sched_getaffinity(0))
+    if not 1 <= args.workers <= n_cpu:
+        raise SystemExit(f"--workers must be in [1, {n_cpu}] (the CPUs in this process's affinity mask); "
+                         f"got {args.workers}")
+    run_dir = Path(args.run_dir) if args.run_dir else None
+    if run_dir is not None:
+        # The run record's writer is the generator's; it serializes any dataclass config.
+        write_run_record(run_dir, args.config, cfg, [sys.argv[0]] + list(argv or sys.argv[1:]))
+    todo = [i for i in range(args.start, stop) if not (args.resume and _chip_complete(source_dir, out_dir, i))]
+    logger.info("cutting %d chips (%d..%d) from %s into %s with %d workers",
+                len(todo), args.start, stop - 1, source_dir, out_dir, args.workers)
+    t0 = time.perf_counter()
+    log_fh = open(run_dir / "chip_log.jsonl", "a") if run_dir is not None else None
+    try:
+        with Pool(args.workers, initializer=_worker_init, initargs=(args.config,)) as pool:
+            jobs = [(i, source_dir, out_dir) for i in todo]
+            for n_done, summary in enumerate(pool.imap_unordered(_worker_run, jobs), 1):
+                wall = time.perf_counter() - t0
+                eta = wall / n_done * (len(todo) - n_done)
+                logger.info("chip %d done (%d/%d) %.2f s, cell %d by %s, ground-truth voxels %d; wall %.0f s, eta %.0f s",
+                            summary["idx"], n_done, len(todo), summary["seconds"], summary["cell_flat"],
+                            summary["cell_branch"], summary["n_truth_voxels"], wall, eta)
+                if log_fh is not None:
+                    log_fh.write(json.dumps(summary) + "\n")
+                    log_fh.flush()
+    finally:
+        if log_fh is not None:
+            log_fh.close()
+    logger.info("done: %d chips in %.1f s", len(todo), time.perf_counter() - t0)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,502 @@
+"""Periodic band-limited fields, exact sub-pixel displacement, and the optics.
+
+The layered-scene generator (``localizer.synth.layered``) builds every
+extended thing in a scene, terrain and cloud, from the functions here, and
+every target, a point seen through the PSF and the pixel, from
+``point_patches``. They exist because a renderer that displaces a field by an
+interpolation whose blur depends on the fractional part of the shift leaves a
+mark a network can learn and a real sensor does not make (spec_0002 D11):
+the swarm renderer's ``ceil`` made its background exactly removable, and
+bilinear sampling sharpens and softens a texture with the shift's fractional
+part.
+
+How a field is represented. A field is a real function on the plane,
+periodic over a square of side ``L`` px, written as a finite Fourier series
+
+    F(y, x) = sum_k c_k exp(2 pi i (k_y y + k_x x) / L),
+
+stored as the coefficients ``c_k`` in NumPy's ``rfft2`` layout on an
+``N x N`` grid (``N = L * samples_per_px``): array shape ``(N, N // 2 + 1)``,
+axis 0 the row frequency ``k_y`` in FFT order, axis 1 the column frequency
+``k_x >= 0``. Because the series is the field (not a sampling of it), a
+displacement by any real ``(d_y, d_x)`` is the exact phase ramp
+``c_k exp(-2 pi i (k_y d_y + k_x d_x) / L)``, with no interpolation and no
+blur that depends on the shift. Every Nyquist bin is kept at zero so that
+the ramp leaves the series real.
+
+How a frame is formed. The extended fields are composited on a grid
+``render_oversample`` times finer than the pixel grid (``render_window``),
+then the Gaussian PSF and the integration over a square pixel are applied
+as a multiplication by their transfer function, and the result is sampled at
+pixel centres (``psf_pixel_filter_and_sample``). Point sources are rendered
+analytically: a delta function through a Gaussian PSF integrated over a
+square pixel is a product of two differences of error functions
+(``pixel_psf_1d``), so a point at any sub-pixel position is exact.
+
+Coordinates: positions are ``(row, col)`` in px with pixel centres at integer
+coordinates; pixel ``r`` covers ``[r - 0.5, r + 0.5)``. Frequencies are in
+cycles/px.
+
+NumPy and SciPy only; no torch and nothing else from ``localizer``.
+"""
+
+from __future__ import annotations
+
+import math
+
+import numpy as np
+from scipy import fft as sfft
+from scipy.special import erf
+from threadpoolctl import threadpool_limits
+
+
+FWHM_PER_SIGMA: float = 2.0 * math.sqrt(2.0 * math.log(2.0))
+"""Full width at half maximum of a Gaussian in units of its sigma (2.3548)."""
+
+
+def psf_sigma_px(fwhm_px: float) -> float:
+    """Gaussian sigma of a PSF from its full width at half maximum.
+
+    Args:
+        fwhm_px: PSF FWHM, px. Must be positive.
+
+    Returns:
+        The Gaussian standard deviation, px.
+
+    Raises:
+        ValueError: if ``fwhm_px`` is not positive.
+    """
+    if not fwhm_px > 0:
+        raise ValueError(f"PSF FWHM must be positive (px); got {fwhm_px!r}")
+    return fwhm_px / FWHM_PER_SIGMA
+
+
+# ---------------------------------------------------------------------------
+# Frequency grids and spectra
+# ---------------------------------------------------------------------------
+
+def rfft_freqs(n: int, samples_per_px: float) -> tuple[np.ndarray, np.ndarray]:
+    """Row and column frequencies of an ``rfft2`` array on an ``n x n`` grid.
+
+    Args:
+        n: Grid side, samples.
+        samples_per_px: Grid spacing is ``1 / samples_per_px`` px.
+
+    Returns:
+        ``(fy, fx)``: ``fy`` shape ``(n,)`` in FFT order and ``fx`` shape
+        ``(n // 2 + 1,)``, both in cycles/px.
+    """
+    d = 1.0 / samples_per_px
+    return sfft.fftfreq(n, d=d), sfft.rfftfreq(n, d=d)
+
+
+def _zero_nyquist(c: np.ndarray, n: int) -> None:
+    """Set the Nyquist row and column of an ``rfft2`` array to zero, in place.
+
+    A phase ramp turns a real Nyquist coefficient complex, which ``irfft2``
+    would silently drop; keeping these bins at zero keeps every displaced
+    field exactly the series it is defined as.
+
+    Args:
+        c: Coefficients, shape ``(n, n // 2 + 1)``.
+        n: Grid side, samples; must be even.
+    """
+    c[n // 2, :] = 0.0
+    c[:, n // 2] = 0.0
+
+
+def spectral_variance(c: np.ndarray) -> float:
+    """Variance over one period of the real field whose series is ``c``.
+
+    Parseval's relation on the half spectrum: interior columns stand for
+    themselves and their conjugate mirror, so they count twice; the zero
+    column counts once. Nyquist bins are zero by construction.
+
+    Args:
+        c: Series coefficients, ``rfft2`` layout, shape ``(n, n // 2 + 1)``.
+
+    Returns:
+        The variance of the field, in the field's units squared (DC
+        excluded).
+    """
+    p = np.abs(c) ** 2
+    total = p[:, 0].sum() + 2.0 * p[:, 1:].sum()
+    return float(total - p[0, 0])
+
+
+def power_law_coefficients(rng: np.random.Generator, period_px: int, samples_per_px: int,
+                           slope: float, outer_scale_px: float,
+                           band_limit_cyc_per_px: float | None = None) -> np.ndarray:
+    """Draw a zero-mean, unit-variance periodic random field with a power-law spectrum.
+
+    The power spectrum is ``(k^2 + k0^2)^(-slope/2)`` with ``k0 = 1 /
+    outer_scale_px``: a natural-image-like texture whose correlations flatten
+    beyond the outer scale. Drawn as real white noise on the grid, filtered in
+    Fourier space, so the coefficients are Hermitian by construction.
+
+    Args:
+        rng: The scene's stream for this field.
+        period_px: Period L of the field, px.
+        samples_per_px: Definition grid, samples per px; the field holds no
+            frequency above ``samples_per_px / 2`` cycles/px.
+        slope: b of the spectrum, >= 0.
+        outer_scale_px: 1/k0, px, > 0.
+        band_limit_cyc_per_px: When given, every frequency of radius above
+            this is zero, cycles/px.
+
+    Returns:
+        Series coefficients, complex128, shape ``(N, N // 2 + 1)`` with ``N =
+        period_px * samples_per_px``; the field has mean 0 and variance 1
+        over one period.
+
+    Raises:
+        ValueError: if the grid side is odd or the parameters are out of
+            range.
+    """
+    n = int(period_px * samples_per_px)
+    if n % 2 != 0 or n <= 0:
+        raise ValueError(f"field grid side must be even and positive; got {n}")
+    if slope < 0 or not outer_scale_px > 0:
+        raise ValueError(f"slope must be >= 0 and outer_scale_px > 0; got {slope!r}, {outer_scale_px!r}")
+    noise = rng.standard_normal((n, n))
+    c = sfft.rfft2(noise)
+    fy, fx = rfft_freqs(n, samples_per_px)
+    k2 = fy[:, None] ** 2 + fx[None, :] ** 2
+    k0 = 1.0 / outer_scale_px
+    c *= (k2 + k0 * k0) ** (-slope / 4.0)
+    c[0, 0] = 0.0
+    if band_limit_cyc_per_px is not None:
+        c[k2 > band_limit_cyc_per_px ** 2] = 0.0
+    _zero_nyquist(c, n)
+    c /= float(n) * float(n)              # rfft2 sums; a series coefficient is the mean
+    var = spectral_variance(c)
+    if not var > 0:
+        raise ValueError("the drawn field has zero variance; band limit too low for the grid")
+    c /= math.sqrt(var)
+    return c
+
+
+def field_on_grid(c: np.ndarray) -> np.ndarray:
+    """Values of a field at its own grid points, one full period.
+
+    Args:
+        c: Series coefficients, shape ``(n, n // 2 + 1)``.
+
+    Returns:
+        float64 ``(n, n)``; entry ``[i, j]`` is the field at
+        ``(i, j) / samples_per_px`` px.
+    """
+    n = c.shape[0]
+    return sfft.irfft2(c * (float(n) * float(n)), s=(n, n))
+
+
+def coefficients_from_grid(values: np.ndarray) -> np.ndarray:
+    """Series coefficients of the trigonometric polynomial through grid values.
+
+    Used for a field defined in real space on its definition grid (the
+    terrain's region map): the field is then the band-limited series that
+    passes through those samples.
+
+    Args:
+        values: Real ``(n, n)`` samples over one period, n even.
+
+    Returns:
+        Series coefficients, complex128, shape ``(n, n // 2 + 1)``, Nyquist
+        bins zeroed.
+    """
+    n = values.shape[0]
+    if values.shape != (n, n) or n % 2:
+        raise ValueError(f"values must be square with an even side; got shape {values.shape}")
+    c = sfft.rfft2(values) / (float(n) * float(n))
+    _zero_nyquist(c, n)
+    return c
+
+
+def resize_coefficients(c: np.ndarray, n_to: int) -> np.ndarray:
+    """The same series on another grid: truncate high frequencies or zero-pad.
+
+    Going to a coarser grid drops every frequency at or above the new
+    Nyquist; going to a finer one adds zeros. The series is unchanged in the
+    frequencies both grids hold.
+
+    Args:
+        c: Series coefficients on an ``n x n`` grid, shape
+            ``(n, n // 2 + 1)``, Nyquist bins zero.
+        n_to: Side of the new grid, even.
+
+    Returns:
+        Coefficients, shape ``(n_to, n_to // 2 + 1)``, Nyquist bins zero.
+    """
+    n = c.shape[0]
+    if n_to % 2 or n_to <= 0:
+        raise ValueError(f"grid side must be even and positive; got {n_to}")
+    out = np.zeros((n_to, n_to // 2 + 1), dtype=np.complex128)
+    h = min(n, n_to) // 2                       # frequencies 0 .. h - 1 kept on each side
+    out[:h, :h] = c[:h, :h]
+    out[n_to - h + 1:, :h] = c[n - h + 1:, :h]  # negative row frequencies -1 .. -(h - 1)
+    _zero_nyquist(out, n_to)
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Rendering an extended field on a window of the composite grid
+# ---------------------------------------------------------------------------
+
+def render_window(c: np.ndarray, period_px: int, samples_per_px: int,
+                  shift_px: tuple[float, float], origin_px: tuple[float, float],
+                  window: int) -> np.ndarray:
+    """Sample a displaced field on a square window of a fine grid.
+
+    Returns ``G[j, i] = F(origin_y + j / s - shift_y, origin_x + i / s -
+    shift_x)`` for ``j, i`` in ``[0, window)``, ``s = samples_per_px``: the
+    field moved by ``shift_px`` and read at image positions. The shift is a
+    phase ramp on the series, so no interpolation enters and nothing depends
+    on the fractional part of the shift.
+
+    Args:
+        c: Series coefficients on the grid ``N = period_px * samples_per_px``,
+            shape ``(N, N // 2 + 1)``, Nyquist bins zero.
+        period_px: Period L, px.
+        samples_per_px: Fine grid, samples per px.
+        shift_px: ``(d_row, d_col)`` displacement of the field, px.
+        origin_px: ``(row, col)`` image position of window sample ``[0, 0]``,
+            px.
+        window: Window side, samples; at most ``N``.
+
+    Returns:
+        float64 ``(window, window)``, axis order ``(row, col)``.
+    """
+    n = c.shape[0]
+    if window > n:
+        raise ValueError(f"window ({window}) exceeds the field grid ({n}); the field would repeat")
+    fy, fx = rfft_freqs(n, samples_per_px)
+    ry = np.exp(2j * np.pi * fy * (origin_px[0] - shift_px[0]))
+    rx = np.exp(2j * np.pi * fx * (origin_px[1] - shift_px[1]))
+    spec = c * (float(n) * float(n))
+    spec = spec * ry[:, None]
+    spec *= rx[None, :]
+    return sfft.irfft2(spec, s=(n, n))[:window, :window]
+
+
+def psf_pixel_transfer(fy: np.ndarray, fx: np.ndarray, sigma_px: float) -> np.ndarray:
+    """Transfer function of a Gaussian PSF followed by a square pixel.
+
+    The Gaussian of standard deviation sigma has transfer
+    ``exp(-2 pi^2 sigma^2 (fy^2 + fx^2))``; integration over a 1 px square
+    pixel is a box filter with transfer ``sinc(fy) sinc(fx)``
+    (``sinc(f) = sin(pi f) / (pi f)``).
+
+    Args:
+        fy: Row frequencies, cycles/px, shape ``(ny,)``.
+        fx: Column frequencies, cycles/px, shape ``(nx,)``.
+        sigma_px: PSF sigma, px.
+
+    Returns:
+        float64 ``(ny, nx)``.
+    """
+    gy = np.exp(-2.0 * np.pi ** 2 * sigma_px ** 2 * fy ** 2) * np.sinc(fy)
+    gx = np.exp(-2.0 * np.pi ** 2 * sigma_px ** 2 * fx ** 2) * np.sinc(fx)
+    return gy[:, None] * gx[None, :]
+
+
+def psf_pixel_filter_and_sample(fine: np.ndarray, samples_per_px: int, sigma_px: float,
+                                margin_px: int, height: int, width: int) -> np.ndarray:
+    """Blur a composite window by the PSF and the pixel, then sample pixel centres.
+
+    The filter is applied as a product in Fourier space over the window, so
+    it is circular; the window's margin must exceed the filter's reach (a
+    few PSF sigmas plus half a pixel) so that the wrap-around stays in the
+    margin and never reaches the frame.
+
+    Args:
+        fine: Composite window, float64 ``(nw, nw)`` on a grid of
+            ``samples_per_px`` samples per px; sample ``[0, 0]`` at image
+            position ``(-margin_px, -margin_px)``.
+        samples_per_px: Fine grid, samples per px (integer).
+        sigma_px: PSF sigma, px.
+        margin_px: Margin of the window beyond the frame on each side, px.
+        height: Frame rows H.
+        width: Frame columns W.
+
+    Returns:
+        float64 ``(H, W)``: the frame at pixel centres, in the composite's
+        units.
+    """
+    nw = fine.shape[0]
+    fy, fx = rfft_freqs(nw, samples_per_px)
+    spec = sfft.rfft2(fine)
+    spec *= psf_pixel_transfer(fy, fx, sigma_px)
+    out = sfft.irfft2(spec, s=fine.shape)
+    s = samples_per_px
+    r0 = margin_px * s
+    return out[r0:r0 + height * s:s, r0:r0 + width * s:s]
+
+
+# ---------------------------------------------------------------------------
+# Point evaluation of a band-limited field
+# ---------------------------------------------------------------------------
+
+def evaluate_at_points(c: np.ndarray, period_px: int, rows: np.ndarray, cols: np.ndarray,
+                       band_limit_cyc_per_px: float, chunk: int = 4096) -> np.ndarray:
+    """Evaluate a band-limited field exactly at arbitrary positions.
+
+    The direct sum of the series over the frequencies inside the band limit,
+    ``Re sum_ky e^{2 pi i ky y / L} sum_kx w_kx c[ky, kx] e^{2 pi i kx x /
+    L}`` with ``w = 1`` on the zero column and 2 elsewhere (the conjugate
+    half). It gives a cloud's optical depth under a point target with no
+    interpolation, so a target's dimming agrees with the field the extended
+    composite uses. The matrix product runs with BLAS held to one thread so
+    the result does not depend on how many threads the machine offers.
+
+    Args:
+        c: Series coefficients of any grid side, shape ``(n, n // 2 + 1)``,
+            zero outside the band limit.
+        period_px: Period L, px.
+        rows: Row positions, px, any shape.
+        cols: Column positions, px, same shape as ``rows``.
+        band_limit_cyc_per_px: Frequencies above this radius are known to be
+            zero, cycles/px; only frequencies inside it are summed.
+        chunk: Points per matrix product (memory bound).
+
+    Returns:
+        float64 array of the shape of ``rows``.
+    """
+    n = c.shape[0]
+    kmax = int(math.floor(band_limit_cyc_per_px * period_px))
+    kmax = min(kmax, n // 2 - 1)
+    ky = np.concatenate([np.arange(0, kmax + 1), np.arange(-kmax, 0)])
+    idx_y = np.mod(ky, n)
+    block = c[idx_y, :kmax + 1].copy()
+    block[:, 1:] *= 2.0
+    kx = np.arange(0, kmax + 1)
+    shape = np.shape(rows)
+    ry = np.asarray(rows, dtype=np.float64).ravel()
+    rx = np.asarray(cols, dtype=np.float64).ravel()
+    out = np.empty(ry.size, dtype=np.float64)
+    w = 2.0 * np.pi / period_px
+    with threadpool_limits(limits=1, user_api="blas"):
+        for a in range(0, ry.size, chunk):
+            b = min(a + chunk, ry.size)
+            ey = np.exp(1j * w * np.outer(ry[a:b], ky))
+            ex = np.exp(1j * w * np.outer(rx[a:b], kx))
+            out[a:b] = np.real(np.sum((ey @ block) * ex, axis=1))
+    return out.reshape(shape)
+
+
+# ---------------------------------------------------------------------------
+# Point sources through the PSF and the pixel
+# ---------------------------------------------------------------------------
+
+def pixel_psf_1d(offset_px: np.ndarray, sigma_px: float) -> np.ndarray:
+    """Share of a point's light that a Gaussian PSF puts in a pixel, along one axis.
+
+    For a point at ``p`` and a pixel centred at ``n``, with ``offset = n -
+    p``, the share is ``0.5 [erf((offset + 0.5) / (sqrt(2) sigma)) -
+    erf((offset - 0.5) / (sqrt(2) sigma))]``. The 2D share is the product of
+    the row and column shares.
+
+    Args:
+        offset_px: Pixel centre minus point position, px, any shape.
+        sigma_px: PSF sigma, px.
+
+    Returns:
+        float64, the shape of ``offset_px``, values in ``[0, 1]``.
+    """
+    a = math.sqrt(2.0) * sigma_px
+    o = np.asarray(offset_px, dtype=np.float64)
+    return 0.5 * (erf((o + 0.5) / a) - erf((o - 0.5) / a))
+
+
+def centred_peak_share(sigma_px: float) -> float:
+    """Share of a point's light in the pixel it is centred on.
+
+    A point of total flux ``F`` centred on a pixel gives that pixel
+    ``F * centred_peak_share``; a brightness given as "peak centred on a
+    pixel" is converted to flux by dividing by it.
+
+    Args:
+        sigma_px: PSF sigma, px.
+
+    Returns:
+        The share, in ``(0, 1]``.
+    """
+    return float(pixel_psf_1d(np.array(0.0), sigma_px)) ** 2
+
+
+def point_patches(rows: np.ndarray, cols: np.ndarray, flux: np.ndarray, sigma_px: float,
+                  radius_px: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Pixel values of point sources on square patches around each point.
+
+    Args:
+        rows: Point rows, px, shape ``(P,)``.
+        cols: Point columns, px, shape ``(P,)``.
+        flux: Total flux of each point, any brightness unit, shape ``(P,)``.
+        sigma_px: PSF sigma, px.
+        radius_px: Patch half-side, px; the patch is ``2 * radius + 1``
+            pixels centred on the pixel nearest each point.
+
+    Returns:
+        ``(r_idx, c_idx, values)``: ``r_idx`` int64 ``(P, S)`` and ``c_idx``
+        int64 ``(P, S)`` the patch's row and column pixel indices (may lie
+        outside the frame), ``values`` float64 ``(P, S, S)``, with ``S = 2 *
+        radius + 1``, axis order ``(point, row, col)``.
+    """
+    rows = np.asarray(rows, dtype=np.float64)
+    cols = np.asarray(cols, dtype=np.float64)
+    off = np.arange(-radius_px, radius_px + 1)
+    r_idx = np.rint(rows).astype(np.int64)[:, None] + off[None, :]
+    c_idx = np.rint(cols).astype(np.int64)[:, None] + off[None, :]
+    wy = pixel_psf_1d(r_idx - rows[:, None], sigma_px)
+    wx = pixel_psf_1d(c_idx - cols[:, None], sigma_px)
+    values = np.asarray(flux, dtype=np.float64)[:, None, None] * wy[:, :, None] * wx[:, None, :]
+    return r_idx, c_idx, values
+
+
+def add_patches(frame: np.ndarray, r_idx: np.ndarray, c_idx: np.ndarray,
+                values: np.ndarray) -> None:
+    """Add patches to a frame in place, dropping pixels outside it.
+
+    Args:
+        frame: float64 ``(H, W)``, modified in place.
+        r_idx: int64 ``(P, S)`` patch row indices.
+        c_idx: int64 ``(P, S)`` patch column indices.
+        values: float64 ``(P, S, S)`` patch values.
+    """
+    h, w = frame.shape
+    rr = np.broadcast_to(r_idx[:, :, None], values.shape)
+    cc = np.broadcast_to(c_idx[:, None, :], values.shape)
+    ok = (rr >= 0) & (rr < h) & (cc >= 0) & (cc < w)
+    np.add.at(frame, (rr[ok], cc[ok]), values[ok])
+
+
+def add_points(frame: np.ndarray, rows: np.ndarray, cols: np.ndarray, flux: np.ndarray,
+               sigma_px: float, radius_px: int) -> None:
+    """Add point sources seen through the PSF and the pixel to a frame, in place.
+
+    Args:
+        frame: float64 ``(H, W)``, modified in place.
+        rows: Point rows, px, shape ``(P,)``.
+        cols: Point columns, px, shape ``(P,)``.
+        flux: Total flux of each point, shape ``(P,)``.
+        sigma_px: PSF sigma, px.
+        radius_px: Patch half-side, px.
+    """
+    if np.size(rows) == 0:
+        return
+    r_idx, c_idx, values = point_patches(rows, cols, flux, sigma_px, radius_px)
+    add_patches(frame, r_idx, c_idx, values)
+
+
+def patch_radius_px(sigma_px: float) -> int:
+    """Half-side of a point patch that holds all but a negligible share of its light.
+
+    Six sigmas plus one pixel: the light beyond six sigmas on an axis is
+    under 1e-9 of the total, far below the quantization of a count.
+
+    Args:
+        sigma_px: PSF sigma, px.
+
+    Returns:
+        The half-side, px.
+    """
+    return int(math.ceil(6.0 * sigma_px)) + 1

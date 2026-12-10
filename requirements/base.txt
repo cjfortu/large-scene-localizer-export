@@ -1,6 +1,7 @@
 # Tier 0: import-safe, CPU-only environment (Linux / Windows / macOS).
-# No compiled extensions; the gate's Mamba blocks use the pure-PyTorch
-# reference (localizer.gate.mamba_ref). torch is pinned to 2.12.0, the same
+# No compiled extensions; the Mamba blocks of Stage 1 (the region-proposal
+# model) use the pure-PyTorch reference (localizer.gate.mamba_ref). torch is
+# pinned to 2.12.0, the same
 # version as Tier 1, so both tiers run one torch release.
 #
 # Frozen 2026-11-06 from a fresh Tier 0 env (Python 3.11.18, Linux x86-64)

@@ -1,0 +1,49 @@
+# layered_v2_train_128x128x64 and layered_v2_train_residual_128x128x64 --
+# the training chips of spec_0006 (WS4 P4.3), indexed by chip. Cutter:
+# scripts/data/cut_training_chips.py, which calls localizer.synth.layered_chips
+# for the occupancy, the followed target's cell and the record, and
+# localizer.gate.residual_dataset for the residual slice.
+#
+# From a present scene every occupied cell and one empty cell drawn among its
+# empty cells if it has one; from an absent scene one cell drawn among all
+# cells (D3). Scenes in index order, block A then block B; within a scene its
+# kept cells in row-major order; the chip index j counts up through them from
+# 0 with no gap (D4). A chip's stem is vid{j}_{label}, the label 1 exactly
+# when the chip's mask holds a ground-truth voxel (D1).
+#
+# The comment on each value says where it comes from. Keys marked
+# "implementation" are spec_0006 section 8's open items.
+
+dataset: layered_v2_train_128x128x64                    # spec_0006 D1
+residual_dataset: layered_v2_train_residual_128x128x64  # spec_0006 D1
+# The scene sets a chip may be cut from, by the dataset name each scene's
+# record carries: block A's scenes are layered_v2_512x512x64's, block B's are
+# made under configs/data/layered_512_v2_ext.yaml (spec_0006 D2, D5).
+source_datasets: [layered_v2_512x512x64, layered_v2_ext_512x512x64]
+# Every scene's cell draws come from SeedSequence([train_chip_seed, idx])
+# (D3). implementation: 20261201, the date spec_0006 was drafted; distinct
+# from dataset_seed 20261125 and chip_seed 20261126 of the v2 sets.
+train_chip_seed: 20261201
+cells_per_side: 4      # spec_0003 D8: the 4 x 4 grid of system_eval, which spec_0006 D3 keeps
+chip_px: 128           # spec_0003 D8: 128 px cells; 4 * 128 = 512, the scene's side
+residual_arms: [A1, A3]   # spec_0006 D1: the two residuals the v2 residual sets hold (brief_0014 13.3 item 3)
+# Scenes that give no chip (spec_0006 D2, the roadmap's split rule):
+# 0 to 599 are the validation scenes and 2400 to 2999 the test
+# set. Half-open ranges [start, stop). A scene index inside one is refused
+# by name before any file of it is read.
+excluded_index_ranges:
+  - [0, 600]       # validation
+  - [2400, 3000]   # test set
+# Block A and Block B, in chip order (D2, D4). Block A is scenes 600 to
+# 2399 of layered_v2_512x512x64, on disk. Block B is the new scenes 3000 to
+# 5999, made in index ranges of block_b_size scenes so that one range's
+# 512x512 scratch fits the node-local data disk (D5, D8). implementation: 250 scenes,
+# about 29 GB of scenes and residuals at 50.4 MB and 67.1 MB a scene
+# (handoffs 0010 and 0012) and about 7.4 GB of staged chips (about 4 chips a
+# scene at about 7.4 MB a chip over both sets, spec_0006 D8), so about 37 GB
+# and 1.2 times it 45 GB, against the 178 GB free there before the phase.
+# Twelve index ranges, B01 to B12; one is promoted and its scratch deleted
+# before the next starts, so a stop loses at most one.
+block_a: [600, 2400]
+block_b: [3000, 6000]
+block_b_size: 250

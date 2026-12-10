@@ -1,21 +1,21 @@
 # Stage 1 v0.10 -- Absent-Side Stabilization Ablation (512 sq).
-# Spec: documents/history/specs/stage1_v0_10_stabilization_ablation_spec.md (§4, §6).
+# Spec: Specs/history/stage1_v0_10_stabilization_ablation_spec.md (§4, §6).
 #
-# Three parallel arms, one per GB10 training node, single-variable chain:
-#   A  = Phase 2 settle50 recipe + §5 instrumentation (no stabilizer).
+# Three parallel runs, one per GB10 training node, single-variable chain:
+#   A  = Phase 2 settle50 recipe + §5 instrumentation (neither change of B1 or B2).
 #   B1 = A + weight EMA (use_ema true, decay 0.9999, start ep30).
 #   B2 = B1 + more aggressive settled-regime LR (scheduler_factor 0.25).
-# Everything else is identical across arms and to the Phase 2 base
+# Everything else is identical across runs and to the Phase 2 base
 # (configs/gate/gatediag_512_base.yaml): v0_7 strided-stem hybrid,
 # stem2/bs1, fp32, low_res [2,4,4], the 512 sq GRF multi-target set,
 # pos_weight 180 (tppf 91 -> 16384/91), subset 3000, 50 epochs. Distinct
-# run_name per arm so the parallel runs do not collide.
+# run_name per run so the parallel runs do not collide.
 #
 # pos_weight: tppf 91 -> pw 180 is the empirical settle50 operating point
 # (grid winner; v0.9 §6.3 density derivation was 3-8x wrong). num_epochs 50
 # and tppf 91 are the settle50 overrides (the base's 18 / 512 are
 # placeholders). proposal_patch 64 = the 512 sq rung of the 1/8-of-field
-# schedule. cluster_chip_size 128 = the 512 sq coverage-recall chip.
+# schedule. cluster_chip_size 128 = the 512 sq chip of the recall metric.
 model_factory: "v0_7"
 arm: 2
 stem_stride: 2
@@ -49,13 +49,14 @@ proposal_patch_w: 64
 # Full-res chip size for val_cluster_recall (512 sq uses chip 128, 4x4 grid).
 cluster_chip_size: 128
 
-# Gate-aware checkpoint selection (settled epoch >= 30 with highest
-# cluster_recall holding abs_pos_frac <= 0.25; last_epoch also saved).
+# Checkpoint selection aware of the Stage 1 region-proposal model's objective (settled
+# epoch >= 30 with highest cluster_recall holding abs_pos_frac <= 0.25; last_epoch also
+# saved).
 gate_settle_min_epoch: 30
 gate_abs_frac_bar: 0.25
 
-# v0.10 stabilizers (stage1_v0_10 spec §4.2); see header for the per-arm
-# A/B1/B2 values. min_lr is a lower bound left at 0.0 (B2 lowers settled
-# LR via scheduler_factor, not min_lr).
+# v0.10 weight-EMA and learning-rate settings of B1 and B2 (stage1_v0_10 spec
+# §4.2); see header for the per-run A/B1/B2 values. min_lr is a lower bound
+# left at 0.0 (B2 lowers settled LR via scheduler_factor, not min_lr).
 use_ema: false
 min_lr: 0.0

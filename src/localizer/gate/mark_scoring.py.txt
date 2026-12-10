@@ -1,0 +1,299 @@
+"""Candidate detections of a score volume against known positions: what a front end's detector would report.
+
+A candidate detection (the record's "mark") is a local maximum of a score
+within ``peak_radius_px`` in its frame (``one_frame_contrast.find_peaks``);
+at or over a threshold it is a detection. Scored against the positions of
+targets, hot pixels and single-frame cosmic-ray hits given in the score's own
+coordinates:
+
+- a candidate within ``match_radius_px`` of any target's position in its
+  frame is on a target; every other candidate is off a target, a false
+  positive, and is counted under the first of hot pixel, cosmic-ray hit (of
+  that frame) within the same radius, or neither;
+- a target-frame (one ground-truth target in one frame) takes as its value
+  the highest candidate within ``match_radius_px`` of the target, so the
+  target-frame is a true positive at threshold ``T`` when that value is at or
+  above ``T``;
+- false positives and target-frames within ``edge_px`` of the frame's edge
+  are not counted, and a target-frame is not counted where the score is
+  undefined at its nearest pixel (the front end left no residual there).
+
+False positives are kept as histograms in bins of ``bin_width`` from
+``floor``, by kind, so the threshold at which a subset of scenes has ``k``
+false positives a frame can be set over any subset taken together after the
+run (``threshold_at_rate``). It exists so that every method variant of
+brief_0013 is scored by one definition, at fixed false-positive rates rather
+than at a fixed score, which makes the comparison immune to a variant's noise
+level.
+
+Arrays follow ``(T, H, W)``; positions are ``(row, col)`` px with pixel
+centres at integers. This module is a scorer: it takes ground truth as input and is
+not part of any front end.
+"""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Callable
+from dataclasses import dataclass, field
+
+import numpy as np
+
+from localizer.gate import one_frame_contrast as ofc
+
+MARK_KINDS = ("hot_pixel", "hit", "neither")
+"""Kinds of a false positive, in the order a false-positive candidate is assigned to them."""
+
+
+def disc_mask(shape: tuple[int, int, int], t: np.ndarray, y: np.ndarray, x: np.ndarray,
+              radius_px: float) -> np.ndarray:
+    """Pixels whose centre lies within ``radius_px`` of any query point in its frame.
+
+    Args:
+        shape: ``(T, H, W)``.
+        t: ``(Q,)`` integer frame of each point, in ``[0, T)``.
+        y: ``(Q,)`` row, px, sub-pixel; non-finite entries are skipped.
+        x: ``(Q,)`` column, px, sub-pixel.
+        radius_px: Disc radius, px, >= 0.
+
+    Returns:
+        bool ``(T, H, W)``.
+    """
+    n_t, h, w = shape
+    out = np.zeros(shape, dtype=bool)
+    tq = np.asarray(t, dtype=np.int64).ravel()
+    yq = np.asarray(y, dtype=np.float64).ravel()
+    xq = np.asarray(x, dtype=np.float64).ravel()
+    keep = np.isfinite(yq) & np.isfinite(xq)
+    tq, yq, xq = tq[keep], yq[keep], xq[keep]
+    if tq.size == 0:
+        return out
+    n_off = int(math.floor(2.0 * radius_px)) + 2
+    off = np.arange(n_off)
+    iy = np.ceil(yq - radius_px).astype(np.int64)[:, None] + off[None, :]        # (Q, n)
+    ix = np.ceil(xq - radius_px).astype(np.int64)[:, None] + off[None, :]
+    d2 = (iy - yq[:, None])[:, :, None] ** 2 + (ix - xq[:, None])[:, None, :] ** 2
+    ok = (d2 <= radius_px * radius_px) & ((iy >= 0) & (iy < h))[:, :, None] \
+        & ((ix >= 0) & (ix < w))[:, None, :]
+    q, a, b = np.nonzero(ok)
+    out[tq[q], iy[q, a], ix[q, b]] = True
+    return out
+
+
+@dataclass
+class SceneMarks:
+    """The candidate detections of one score volume of one scene.
+
+    Attributes:
+        frames: Frames with a defined score anywhere (the frames the method
+            variant scores).
+        hist: Per kind of ``MARK_KINDS``: ``(bins, counts)``, int64 arrays,
+            the counted false positives with ``floor + bin_width * bin <= value``.
+        tf_value: float64 ``(Q,)``, highest candidate within the match radius of
+            each queried target-frame; NaN where there is none at or above
+            the floor.
+        tf_counted: bool ``(Q,)``, the target-frame is counted (inside the
+            edge rule, its frame scored, the score defined at its pixel).
+        cell_max: float64 ``(H // cell, W // cell)``, highest counted
+            false positive in each cell over all frames; -inf where none.
+        floor: Lowest candidate value kept, sigma.
+        bin_width: Histogram bin width, sigma.
+        hist_set_apart: Per kind of ``MARK_KINDS``: ``(bins, counts)`` of the
+            counted false positives that ``score_marks``'s ``set_apart``
+            called beside a track (``Specs/spec_0004_track_integration.md``
+            section 7 item 1); a subset of ``hist``. Empty without ``set_apart``.
+    """
+
+    frames: int
+    hist: dict
+    tf_value: np.ndarray
+    tf_counted: np.ndarray
+    cell_max: np.ndarray
+    floor: float
+    bin_width: float
+    hist_set_apart: dict = field(default_factory=lambda: {k: (np.zeros(0, np.int64), np.zeros(0, np.int64))
+                                                          for k in MARK_KINDS})
+
+
+def score_marks(score: np.ndarray, *, floor: float, peak_radius_px: int, match_radius_px: float,
+                edge_px: float, cell_px: int, bin_width: float, target_pos: np.ndarray,
+                query_target: np.ndarray, query_t: np.ndarray, hot_pos: np.ndarray,
+                hit_t: np.ndarray, hit_pos: np.ndarray,
+                set_apart: Callable[[np.ndarray, np.ndarray, np.ndarray], np.ndarray] | None = None) -> SceneMarks:
+    """Find and classify the candidate detections of one score volume.
+
+    Args:
+        score: ``(T, H, W)`` score, NaN where undefined.
+        floor: Lowest candidate value kept, in the score's units.
+        peak_radius_px: Half-size of the local-maximum window, px.
+        match_radius_px: A candidate this close to a position is on it, px.
+        edge_px: False positives and target-frames closer than this to the
+            frame's edge are not counted, px.
+        cell_px: Cell side for ``cell_max``, px.
+        bin_width: Histogram bin width, score units, > 0.
+        target_pos: ``(N, T, 2)`` every target's position per frame in the
+            score's coordinates, px (all targets, visible or not).
+        query_target: ``(Q,)`` target index of each target-frame to score.
+        query_t: ``(Q,)`` its frame.
+        hot_pos: ``(T, K, 2)`` hot pixel positions per frame in the score's
+            coordinates, px.
+        hit_t: ``(M,)`` frame of each single-frame cosmic-ray hit.
+        hit_pos: ``(M, 2)`` its position in the score's coordinates, px.
+        set_apart: Optional; maps the frames, rows and columns ``(K,)`` of
+            the counted false positives to a bool ``(K,)``, True for one
+            to be set apart (beside a track, spec_0004 section 7 item 1). Such
+            candidates stay in ``hist`` (strict matching) and are also counted
+            in ``hist_set_apart``, so the histogram under track-aware matching is the
+            difference. Default None sets none apart.
+
+    Returns:
+        The scene's candidate detections.
+    """
+    s = np.asarray(score)
+    if s.ndim != 3:
+        raise ValueError(f"score must be (T, H, W); got shape {s.shape}")
+    if not bin_width > 0:
+        raise ValueError(f"bin_width must be > 0; got {bin_width!r}")
+    n_t, h, w = s.shape
+    defined = np.isfinite(s)
+    frames = int(defined.any(axis=(1, 2)).sum())
+    pk = ofc.find_peaks(s, floor, peak_radius_px)
+    tp = np.asarray(target_pos, dtype=np.float64).reshape(-1, n_t, 2)
+    n_tg = tp.shape[0]
+    tt_all = np.broadcast_to(np.arange(n_t)[None, :], (n_tg, n_t))
+    near_target = disc_mask(s.shape, tt_all.ravel(), tp[:, :, 0].ravel(), tp[:, :, 1].ravel(),
+                            match_radius_px)
+    hp = np.asarray(hot_pos, dtype=np.float64).reshape(n_t, -1, 2)
+    tt_hot = np.broadcast_to(np.arange(n_t)[:, None], hp.shape[:2])
+    near_hot = disc_mask(s.shape, tt_hot.ravel(), hp[:, :, 0].ravel(), hp[:, :, 1].ravel(),
+                         match_radius_px)
+    hpos = np.asarray(hit_pos, dtype=np.float64).reshape(-1, 2)
+    near_hit = disc_mask(s.shape, np.asarray(hit_t).ravel(), hpos[:, 0], hpos[:, 1], match_radius_px)
+
+    t, y, x, val = pk["t"], pk["y"], pk["x"], pk["value"]
+    inside = (y >= edge_px) & (y <= h - 1 - edge_px) & (x >= edge_px) & (x <= w - 1 - edge_px)
+    off = ~near_target[t, y, x] & inside
+    kind_hot = off & near_hot[t, y, x]
+    kind_hit = off & ~kind_hot & near_hit[t, y, x]
+    kind_neither = off & ~kind_hot & ~kind_hit
+    apart = np.zeros(t.shape, dtype=bool)
+    if set_apart is not None and off.any():
+        flag = np.asarray(set_apart(t[off], y[off], x[off]), dtype=bool)
+        if flag.shape != (int(off.sum()),):
+            raise ValueError(f"set_apart returned shape {flag.shape}; expected ({int(off.sum())},)")
+        apart[off] = flag
+    hist, hist_apart = {}, {}
+    for name, sel in zip(MARK_KINDS, (kind_hot, kind_hit, kind_neither)):
+        for store, mask in ((hist, sel), (hist_apart, sel & apart)):
+            b = np.floor((val[mask] - floor) / bin_width).astype(np.int64)
+            bins, counts = np.unique(b, return_counts=True)
+            store[name] = (bins.astype(np.int64), counts.astype(np.int64))
+    ny, nx = h // cell_px, w // cell_px
+    cell_max = np.full((ny, nx), -np.inf)
+    if off.any():
+        cy = np.minimum(y[off] // cell_px, ny - 1)
+        cx = np.minimum(x[off] // cell_px, nx - 1)
+        np.maximum.at(cell_max, (cy, cx), val[off])
+
+    qi = np.asarray(query_target, dtype=np.int64).ravel()
+    qt = np.asarray(query_t, dtype=np.int64).ravel()
+    if qi.size:
+        qy, qx = tp[qi, qt, 0], tp[qi, qt, 1]
+        peak_img = np.full(s.shape, np.nan, dtype=np.float32)
+        peak_img[t, y, x] = val
+        tf_value = ofc.max_near(peak_img, qt, qy, qx, match_radius_px)
+        ry, rx = np.rint(qy).astype(np.int64), np.rint(qx).astype(np.int64)
+        in_frame = (ry >= 0) & (ry < h) & (rx >= 0) & (rx < w)
+        at = np.zeros(qi.size, dtype=bool)
+        at[in_frame] = defined[qt[in_frame], ry[in_frame], rx[in_frame]]
+        counted = (qy >= edge_px) & (qy <= h - 1 - edge_px) & (qx >= edge_px) & (qx <= w - 1 - edge_px) & at
+    else:
+        tf_value = np.zeros(0)
+        counted = np.zeros(0, dtype=bool)
+    return SceneMarks(frames=frames, hist=hist, tf_value=tf_value, tf_counted=counted,
+                      cell_max=cell_max, floor=float(floor), bin_width=float(bin_width),
+                      hist_set_apart=hist_apart)
+
+
+def pool_histograms(hists: list[tuple[np.ndarray, np.ndarray]]) -> tuple[np.ndarray, np.ndarray]:
+    """Sum sparse histograms ``(bins, counts)`` into one, bins ascending."""
+    if not hists:
+        return np.zeros(0, dtype=np.int64), np.zeros(0, dtype=np.int64)
+    b = np.concatenate([np.asarray(h[0], dtype=np.int64) for h in hists])
+    c = np.concatenate([np.asarray(h[1], dtype=np.int64) for h in hists])
+    if b.size == 0:
+        return b, c
+    ub, inv = np.unique(b, return_inverse=True)
+    return ub, np.bincount(inv, weights=c).astype(np.int64)
+
+
+def subtract_histograms(a: tuple[np.ndarray, np.ndarray], b: tuple[np.ndarray, np.ndarray]) -> tuple[np.ndarray, np.ndarray]:
+    """``a`` less ``b``, bin by bin, for ``b`` a subset of ``a`` (the histogram under track-aware matching from the strict one).
+
+    Raises:
+        ValueError: if a bin of ``b`` holds more candidates than ``a`` does.
+    """
+    bins, counts = pool_histograms([a, (np.asarray(b[0], np.int64), -np.asarray(b[1], np.int64))])
+    if (counts < 0).any():
+        raise ValueError("the histogram subtracted holds candidate detections the other does not")
+    keep = counts > 0
+    return bins[keep], counts[keep]
+
+
+def threshold_at_rate(bins: np.ndarray, counts: np.ndarray, frames: int, rate_per_frame: float,
+                      floor: float, bin_width: float) -> dict:
+    """The lowest bin edge at which a subset taken together has at most ``rate_per_frame`` false positives a frame.
+
+    "The score at or above which the subset has k false positives a frame":
+    with false positives binned, the threshold is the lowest edge
+    ``floor + bin_width * j`` whose count of false positives at or above it,
+    over the subset's frames, does not exceed ``k``. When even the floor's
+    count is within ``k`` the threshold is the floor and is censored there
+    (the method variant makes fewer false positives than the rate above the
+    floor).
+
+    Args:
+        bins: Pooled bins, ascending.
+        counts: Their counts.
+        frames: Frames the subset scores.
+        rate_per_frame: ``k``, false positives a frame, > 0.
+        floor: The candidates' floor, score units.
+        bin_width: Bin width, score units.
+
+    Returns:
+        ``threshold`` (score units), ``marks_per_frame`` at it, and
+        ``censored_at_floor`` (bool).
+    """
+    if frames <= 0:
+        return {"threshold": None, "marks_per_frame": None, "censored_at_floor": None}
+    b = np.asarray(bins, dtype=np.int64)
+    c = np.asarray(counts, dtype=np.int64)
+    allowed = rate_per_frame * frames
+    if b.size == 0 or c.sum() <= allowed:
+        return {"threshold": float(floor), "marks_per_frame": float(c.sum()) / frames,
+                "censored_at_floor": True}
+    above = np.cumsum(c[::-1])[::-1]                   # false positives at or above each bin's lower edge
+    ok = np.nonzero(above <= allowed)[0]
+    if ok.size:
+        j = ok[0]
+        edge_bin, n_above = int(b[j]), int(above[j])
+    else:
+        edge_bin, n_above = int(b[-1]) + 1, 0
+    # The lowest edge with at most `allowed` above it may lie in an empty
+    # stretch between the last bin over the limit and the next occupied one.
+    first_over = np.nonzero(above > allowed)[0]
+    if first_over.size:
+        edge_bin = min(edge_bin, int(b[first_over[-1]]) + 1)
+    return {"threshold": float(floor + bin_width * edge_bin), "marks_per_frame": n_above / frames,
+            "censored_at_floor": False}
+
+
+def marks_at_or_above(bins: np.ndarray, counts: np.ndarray, value: float, floor: float,
+                      bin_width: float) -> int:
+    """Candidates at or above ``value``, which must be a bin edge at or above the floor."""
+    j = (value - floor) / bin_width
+    jr = round(j)
+    if abs(j - jr) > 1e-6 or jr < 0:
+        raise ValueError(f"value {value} is not a bin edge of floor {floor} and width {bin_width}")
+    b = np.asarray(bins, dtype=np.int64)
+    return int(np.asarray(counts, dtype=np.int64)[b >= jr].sum())

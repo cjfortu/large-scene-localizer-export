@@ -1,0 +1,29 @@
+# Non-learned background-removal front ends: the table of method variants and the score
+# (brief_0013 sections 4 and 6). Code: src/localizer/gate/front_end_arms.py.
+#
+# Per spec_0002 D14 and brief_0013 section 3 every value is a sensor fact, a consequence
+# of one, or a general argument. No value was read from the dataset's configs, its
+# spec's values, or a scene record.
+
+# PSF full width at half maximum, px. Sensor fact. Sets the matched filter of the score.
+psf_fwhm_px: 2.0
+
+# White Gaussian read noise, counts (1 sigma). Sensor fact. The residual is divided by
+# it, so white noise of 1 sigma scores with unit standard deviation.
+read_noise_counts: 16.0
+
+# Half-size of the matched filter's square support, px. The PSF's sigma at FWHM 2.0 is
+# 0.85 px; a 7x7 support (half-size 3, 3.5 sigma) holds all but 1e-4 of a centred
+# point's light after pixel integration, so the filter loses no signal it could use.
+matched_filter_half_size_px: 3
+
+# The method variants of brief_0013 section 4. The three baselines R0, R1 and R2 are the
+# committed non-learned methods with their own configs and are not in this table. The
+# gaps (a, b) of a predictor are the brief's variable: the frames -b, -a, +a, +b of the
+# same scene.
+arms:
+  A1: {clean: true, line_up: true, removal: median, gaps: null}
+  A2: {clean: false, line_up: false, removal: predictor, gaps: [1, 2]}
+  A3: {clean: true, line_up: true, removal: predictor, gaps: [1, 2]}
+  A4: {clean: true, line_up: true, removal: predictor, gaps: [2, 4]}
+  A5: {clean: true, line_up: true, removal: predictor, gaps: [4, 8]}

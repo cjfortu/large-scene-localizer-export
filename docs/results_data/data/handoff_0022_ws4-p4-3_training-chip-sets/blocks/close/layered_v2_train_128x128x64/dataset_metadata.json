@@ -1,0 +1,508 @@
+{
+ "dataset": "layered_v2_train_128x128x64",
+ "kind": "chips",
+ "spec": "Specs/spec_0006_layered_training_chips.md (WS4 P4.3)",
+ "indexed_by": "chip: j from 0 with no gap; stem vid{j}_{label}, label 1 exactly when the chip's mask holds a truth voxel (spec_0006 D1)",
+ "layout": {
+  "data_all": "uint16 (T, 128, 128) crop of the scene volume",
+  "label_msk": "uint8 (T, 128, 128) crop of the scene mask",
+  "pointing": "float64 (T, 2) byte copy of the scene's pointing file",
+  "scene_meta": "spec_0003 D8's chip record; idx and label are the chip's own (j and its label); adds j, scene_idx, scene_label, chip_stem, block, train_chip_seed, cell_branch"
+ },
+ "per_block_files": "chip_index_<block>.csv (the block's rows of chip_index.csv) and SHA256SUMS_<block> (the block's files and its chip_index_<block>.csv, paths relative to this folder), written when the block was promoted and not rewritten since (spec_0006 Note 1 item 1)",
+ "cell_rule": "present scene: every occupied cell and one empty cell drawn uniformly among its empties if it has one; absent scene: one cell drawn uniformly among all cells; one uniform draw a scene from SeedSequence([train_chip_seed, idx]) (spec_0006 D3)",
+ "order": "scenes in index order, block A [600, 2400] then block B [3000, 6000] (half-open); within a scene its kept cells in row-major order (spec_0006 D4)",
+ "excluded_scenes": [
+  [
+   0,
+   600
+  ],
+  [
+   2400,
+   3000
+  ]
+ ],
+ "train_chip_seed": 20261201,
+ "config_sha256": "0bb34d757014602a601d51dbd649b3d3672a12ae59a158bf23cc238473dabd65",
+ "chip_index_csv_sha256": "e07363758ebd62f3825115b9f4da460b955a15789438f1b0b25a81c20235d3dc",
+ "files": 124031,
+ "sha256sums_sha256": "6ba93f47c2f5165c09529153fb719bd3756fbace2bf2bf55d012cc760af8fdb8",
+ "blocks": [
+  {
+   "block": "A",
+   "j_start": 0,
+   "n_chips": 11625,
+   "commit": "09285db7fb19f95a9e90465bdb46c01ec2028696",
+   "scene_start": 600,
+   "scene_stop": 2400,
+   "index_sha256": "523bdc8e77cd64706dfa57acfec698cca8f913a9315ae76de2f676a3d7a05eda",
+   "done": "2026-12-01T16:26:22-0500",
+   "lists_sha256": {
+    "layered_v2_train_128x128x64": "6a52b36388bdf55adafab3ee3779018292a232f2f2a227f3f57bcbeff5ce7228",
+    "layered_v2_train_residual_128x128x64": "e51f2e88900b6305f78912f4b0987e508c2ab395f11bdc17f5adc473b17c9929"
+   },
+   "class_balance": {
+    "truth": 17801578,
+    "total": 12189696000,
+    "not_truth": 12171894422,
+    "not_truth_over_truth": 683.7536774548863,
+    "how": "not-truth over truth voxels of the block's masks (voxels > 0), every chip, absent and empty chips included; summed by the block check as it read each mask; the ratio spec_0005 D6 sets pos_weight to"
+   }
+  },
+  {
+   "block": "B01",
+   "j_start": 11625,
+   "n_chips": 1599,
+   "commit": "09285db7fb19f95a9e90465bdb46c01ec2028696",
+   "scene_start": 3000,
+   "scene_stop": 3250,
+   "index_sha256": "c2f5dcd67b2e51dc492fad8350fdab97d445aaa13acbe1a5d92a423d5d9bba5a",
+   "done": "2026-12-01T17:04:55-0500",
+   "lists_sha256": {
+    "layered_v2_train_128x128x64": "23f6440dda0aa912f908690d7f87a670dda95f73263d8bdd96c7a0b73e5a1b8d",
+    "layered_v2_train_residual_128x128x64": "e0367f1a76e9ae42fecea2be77b7261f802d5b7a7813dfc766f6996643df35c9"
+   },
+   "class_balance": {
+    "truth": 2413705,
+    "total": 1676673024,
+    "not_truth": 1674259319,
+    "not_truth_over_truth": 693.6470359882421,
+    "how": "not-truth over truth voxels of the block's masks (voxels > 0), every chip, absent and empty chips included; summed by the block check as it read each mask; the ratio spec_0005 D6 sets pos_weight to"
+   }
+  },
+  {
+   "block": "B02",
+   "j_start": 13224,
+   "n_chips": 1591,
+   "commit": "09285db7fb19f95a9e90465bdb46c01ec2028696",
+   "scene_start": 3250,
+   "scene_stop": 3500,
+   "index_sha256": "0f02efb458257da0fcff50a921962338526c5adc48dbbdcee961dbb3e8179549",
+   "done": "2026-12-01T17:37:35-0500",
+   "lists_sha256": {
+    "layered_v2_train_128x128x64": "ee5eff4356c007962928a85a683c22a0cc617b16c5494626b41154a701386885",
+    "layered_v2_train_residual_128x128x64": "c83803200f397e3443b68ec8af8e9c4e4248e08ac7ca3b122aa9db4bae6194eb"
+   },
+   "class_balance": {
+    "truth": 2409129,
+    "total": 1668284416,
+    "not_truth": 1665875287,
+    "not_truth_over_truth": 691.4844688682092,
+    "how": "not-truth over truth voxels of the block's masks (voxels > 0), every chip, absent and empty chips included; summed by the block check as it read each mask; the ratio spec_0005 D6 sets pos_weight to"
+   }
+  },
+  {
+   "block": "B03",
+   "j_start": 14815,
+   "n_chips": 1667,
+   "commit": "09285db7fb19f95a9e90465bdb46c01ec2028696",
+   "scene_start": 3500,
+   "scene_stop": 3750,
+   "index_sha256": "a8cf96cd3a26952aef303309114686021fc6ce710e94ab6e38ad895801d99c6d",
+   "done": "2026-12-01T18:10:10-0500",
+   "lists_sha256": {
+    "layered_v2_train_128x128x64": "5b9f571c6c66de1868eb8aa80da54555a9d7ea6a14f354bcbe9a115973733149",
+    "layered_v2_train_residual_128x128x64": "2b00542832d42fc0403c8743c8e51cb4ec4791c7842d355ee2b6f981c8ec344e"
+   },
+   "class_balance": {
+    "truth": 2435739,
+    "total": 1747976192,
+    "not_truth": 1745540453,
+    "not_truth_over_truth": 716.6369028044467,
+    "how": "not-truth over truth voxels of the block's masks (voxels > 0), every chip, absent and empty chips included; summed by the block check as it read each mask; the ratio spec_0005 D6 sets pos_weight to"
+   }
+  },
+  {
+   "block": "B04",
+   "j_start": 16482,
+   "n_chips": 1580,
+   "commit": "09285db7fb19f95a9e90465bdb46c01ec2028696",
+   "scene_start": 3750,
+   "scene_stop": 4000,
+   "index_sha256": "f6d1d7932037199ec8f6fb96ffa1dce823d74372e0feff6801678b3f6a12e464",
+   "done": "2026-12-01T18:40:56-0500",
+   "lists_sha256": {
+    "layered_v2_train_128x128x64": "4c036a160f3a6095c609b0ee28abbe6de4b99f6c62bbde72a0c2921a49a9856f",
+    "layered_v2_train_residual_128x128x64": "6f836ca880fda7ecb13f391622dafe9ae6d650fcba10967ed00e1173ca1949a7"
+   },
+   "class_balance": {
+    "truth": 2413505,
+    "total": 1656750080,
+    "not_truth": 1654336575,
+    "not_truth_over_truth": 685.4498229752994,
+    "how": "not-truth over truth voxels of the block's masks (voxels > 0), every chip, absent and empty chips included; summed by the block check as it read each mask; the ratio spec_0005 D6 sets pos_weight to"
+   }
+  },
+  {
+   "block": "B05",
+   "j_start": 18062,
+   "n_chips": 1682,
+   "commit": "09285db7fb19f95a9e90465bdb46c01ec2028696",
+   "scene_start": 4000,
+   "scene_stop": 4250,
+   "index_sha256": "c06efa603dd5d229b9a4fe26128361afc5de15d6f3903208a2375365a6b4e76c",
+   "done": "2026-12-01T19:13:24-0500",
+   "lists_sha256": {
+    "layered_v2_train_128x128x64": "7d71e32be7dffd30c2f636c4c79047f34f14c8883dc7cbd8af59864c9aa8d80f",
+    "layered_v2_train_residual_128x128x64": "ce1e338717f49ddcca10ccdad5f52958044ae2232081ac0fa4a07e16a56311e9"
+   },
+   "class_balance": {
+    "truth": 2647983,
+    "total": 1763704832,
+    "not_truth": 1761056849,
+    "not_truth_over_truth": 665.0559497549644,
+    "how": "not-truth over truth voxels of the block's masks (voxels > 0), every chip, absent and empty chips included; summed by the block check as it read each mask; the ratio spec_0005 D6 sets pos_weight to"
+   }
+  },
+  {
+   "block": "B06",
+   "j_start": 19744,
+   "n_chips": 1636,
+   "commit": "09285db7fb19f95a9e90465bdb46c01ec2028696",
+   "scene_start": 4250,
+   "scene_stop": 4500,
+   "index_sha256": "fd6ffa093c1d3a923d7e54c48840dcb4f82ede6723a503fbda1deea6f3d3d12d",
+   "done": "2026-12-01T19:45:07-0500",
+   "lists_sha256": {
+    "layered_v2_train_128x128x64": "3d4abcf3091ea2c86bf8b08dc2de940f554a92dbb19fa4d309a875589775a466",
+    "layered_v2_train_residual_128x128x64": "a4c2e0f3d101634c0bf47d479f4689df9b648a15eb8fadd90c126006ef44c439"
+   },
+   "class_balance": {
+    "truth": 2513048,
+    "total": 1715470336,
+    "not_truth": 1712957288,
+    "not_truth_over_truth": 681.6253760373856,
+    "how": "not-truth over truth voxels of the block's masks (voxels > 0), every chip, absent and empty chips included; summed by the block check as it read each mask; the ratio spec_0005 D6 sets pos_weight to"
+   }
+  },
+  {
+   "block": "B07",
+   "j_start": 21380,
+   "n_chips": 1593,
+   "commit": "09285db7fb19f95a9e90465bdb46c01ec2028696",
+   "scene_start": 4500,
+   "scene_stop": 4750,
+   "index_sha256": "6ae861f237c31668f28fc3773f195748f20e99816e3a8b5ee5c89a5bb615f465",
+   "done": "2026-12-01T20:16:05-0500",
+   "lists_sha256": {
+    "layered_v2_train_128x128x64": "38c65d0104b26b581588b3cd69cad65a9413ed1bb324e9d92773afcc1e35ba5a",
+    "layered_v2_train_residual_128x128x64": "2c413b574561eae389e08c757394125e9211c6eb4158824e9aa0c652f4e97773"
+   },
+   "class_balance": {
+    "truth": 2330947,
+    "total": 1670381568,
+    "not_truth": 1668050621,
+    "not_truth_over_truth": 715.6107028602538,
+    "how": "not-truth over truth voxels of the block's masks (voxels > 0), every chip, absent and empty chips included; summed by the block check as it read each mask; the ratio spec_0005 D6 sets pos_weight to"
+   }
+  },
+  {
+   "block": "B08",
+   "j_start": 22973,
+   "n_chips": 1627,
+   "commit": "09285db7fb19f95a9e90465bdb46c01ec2028696",
+   "scene_start": 4750,
+   "scene_stop": 5000,
+   "index_sha256": "626ab7b80c073d8f923537a8b1882c3d499e75a7c29d77275a70570e13e05863",
+   "done": "2026-12-01T20:48:12-0500",
+   "lists_sha256": {
+    "layered_v2_train_128x128x64": "2560f3ceb42f7f49d1c85930cf850ac6a03d628cd20f56f8c7dfee202ce951af",
+    "layered_v2_train_residual_128x128x64": "22196462e585aacac50a5d8a581b02076ad2fcb5b6ae3d711b1e2f9156abcba7"
+   },
+   "class_balance": {
+    "truth": 2400771,
+    "total": 1706033152,
+    "not_truth": 1703632381,
+    "not_truth_over_truth": 709.6188603577767,
+    "how": "not-truth over truth voxels of the block's masks (voxels > 0), every chip, absent and empty chips included; summed by the block check as it read each mask; the ratio spec_0005 D6 sets pos_weight to"
+   }
+  },
+  {
+   "block": "B09",
+   "j_start": 24600,
+   "n_chips": 1604,
+   "commit": "09285db7fb19f95a9e90465bdb46c01ec2028696",
+   "scene_start": 5000,
+   "scene_stop": 5250,
+   "index_sha256": "59e4f2eb98ea2d89198df011022a263a6147be21054f62499ec66105a1a74c72",
+   "done": "2026-12-01T21:19:22-0500",
+   "lists_sha256": {
+    "layered_v2_train_128x128x64": "0f3897db546c8c1496342f17a158a3568f9cc7099085da41ad3550c1c8f0ef41",
+    "layered_v2_train_residual_128x128x64": "6f205cb55fa785cb5fa85d946686d00dc0d39e25927b6668672d937c14ee7c7f"
+   },
+   "class_balance": {
+    "truth": 2459538,
+    "total": 1681915904,
+    "not_truth": 1679456366,
+    "not_truth_over_truth": 682.8340794084093,
+    "how": "not-truth over truth voxels of the block's masks (voxels > 0), every chip, absent and empty chips included; summed by the block check as it read each mask; the ratio spec_0005 D6 sets pos_weight to"
+   }
+  },
+  {
+   "block": "B10",
+   "j_start": 26204,
+   "n_chips": 1571,
+   "commit": "09285db7fb19f95a9e90465bdb46c01ec2028696",
+   "scene_start": 5250,
+   "scene_stop": 5500,
+   "index_sha256": "36ae46703853c817a223e4e116bae57caf4982617acbb29c17b0425acaff27e5",
+   "done": "2026-12-01T21:50:09-0500",
+   "lists_sha256": {
+    "layered_v2_train_128x128x64": "048cc315fb750fc3a0df2611a14bcc663206032493dc7b762f06041824698b78",
+    "layered_v2_train_residual_128x128x64": "3f46b7f9f8cbe69c2cc74dbcd29973d0c50ef881c1a578b6c348fed1642ccf8f"
+   },
+   "class_balance": {
+    "truth": 2418963,
+    "total": 1647312896,
+    "not_truth": 1644893933,
+    "not_truth_over_truth": 679.9996250459391,
+    "how": "not-truth over truth voxels of the block's masks (voxels > 0), every chip, absent and empty chips included; summed by the block check as it read each mask; the ratio spec_0005 D6 sets pos_weight to"
+   }
+  },
+  {
+   "block": "B11",
+   "j_start": 27775,
+   "n_chips": 1630,
+   "commit": "09285db7fb19f95a9e90465bdb46c01ec2028696",
+   "scene_start": 5500,
+   "scene_stop": 5750,
+   "index_sha256": "9e250785daa3c9f6c8e412f68f32350a40842a977780c560e3c169f9259422c2",
+   "done": "2026-12-01T22:22:51-0500",
+   "lists_sha256": {
+    "layered_v2_train_128x128x64": "b397b0061273660d9e678dcd7ccaba7ad8766ba3969540422eb2a2f07b07c77e",
+    "layered_v2_train_residual_128x128x64": "cd714f5801bdfb1e6e9a7f69c5090c8eedd8ad94ccfd9b6e03d32ced1acde9cb"
+   },
+   "class_balance": {
+    "truth": 2494297,
+    "total": 1709178880,
+    "not_truth": 1706684583,
+    "not_truth_over_truth": 684.234709419127,
+    "how": "not-truth over truth voxels of the block's masks (voxels > 0), every chip, absent and empty chips included; summed by the block check as it read each mask; the ratio spec_0005 D6 sets pos_weight to"
+   }
+  },
+  {
+   "block": "B12",
+   "j_start": 29405,
+   "n_chips": 1596,
+   "commit": "09285db7fb19f95a9e90465bdb46c01ec2028696",
+   "scene_start": 5750,
+   "scene_stop": 6000,
+   "index_sha256": "7dc15ad70b3740243a04665b8693a9c9c6bc58e77770035e7b9bc4bc85afbda3",
+   "done": "2026-12-01T22:54:14-0500",
+   "lists_sha256": {
+    "layered_v2_train_128x128x64": "323cff3c8511dca53c539cf168ca2a0a224cd5a515e61ee509605ba24787b7f7",
+    "layered_v2_train_residual_128x128x64": "8a132b47a01e35a50127dc9fee989b9dc679bb43d275d61aa7f6dc119c67acd1"
+   },
+   "class_balance": {
+    "truth": 2376486,
+    "total": 1673527296,
+    "not_truth": 1671150810,
+    "not_truth_over_truth": 703.2024636374883,
+    "how": "not-truth over truth voxels of the block's masks (voxels > 0), every chip, absent and empty chips included; summed by the block check as it read each mask; the ratio spec_0005 D6 sets pos_weight to"
+   }
+  }
+ ],
+ "commits": [
+  "09285db7fb19f95a9e90465bdb46c01ec2028696"
+ ],
+ "counts": {
+  "chips": 31001,
+  "present": 26201,
+  "empty": 4800,
+  "N_A": 11625,
+  "N_B": 19376,
+  "scenes_by_block": {
+   "A": 1800,
+   "B01": 250,
+   "B02": 250,
+   "B03": 250,
+   "B04": 250,
+   "B05": 250,
+   "B06": 250,
+   "B07": 250,
+   "B08": 250,
+   "B09": 250,
+   "B10": 250,
+   "B11": 250,
+   "B12": 250
+  },
+  "by_block": {
+   "A": {
+    "chips": 11625,
+    "present": 9825,
+    "empty": 1800
+   },
+   "B": {
+    "chips": 19376,
+    "present": 16376,
+    "empty": 3000
+   }
+  },
+  "by_sub_block": {
+   "A": {
+    "chips": 11625,
+    "present": 9825,
+    "empty": 1800
+   },
+   "B01": {
+    "chips": 1599,
+    "present": 1349,
+    "empty": 250
+   },
+   "B02": {
+    "chips": 1591,
+    "present": 1341,
+    "empty": 250
+   },
+   "B03": {
+    "chips": 1667,
+    "present": 1417,
+    "empty": 250
+   },
+   "B04": {
+    "chips": 1580,
+    "present": 1330,
+    "empty": 250
+   },
+   "B05": {
+    "chips": 1682,
+    "present": 1432,
+    "empty": 250
+   },
+   "B06": {
+    "chips": 1636,
+    "present": 1386,
+    "empty": 250
+   },
+   "B07": {
+    "chips": 1593,
+    "present": 1343,
+    "empty": 250
+   },
+   "B08": {
+    "chips": 1627,
+    "present": 1377,
+    "empty": 250
+   },
+   "B09": {
+    "chips": 1604,
+    "present": 1354,
+    "empty": 250
+   },
+   "B10": {
+    "chips": 1571,
+    "present": 1321,
+    "empty": 250
+   },
+   "B11": {
+    "chips": 1630,
+    "present": 1380,
+    "empty": 250
+   },
+   "B12": {
+    "chips": 1596,
+    "present": 1346,
+    "empty": 250
+   }
+  },
+  "by_branch": {
+   "absent_uniform": {
+    "chips": 1200,
+    "present": 0,
+    "empty": 1200
+   },
+   "empty_of_present": {
+    "chips": 3600,
+    "present": 0,
+    "empty": 3600
+   },
+   "occupied": {
+    "chips": 26201,
+    "present": 26201,
+    "empty": 0
+   }
+  },
+  "by_mode": {
+   "ground_stabilized": {
+    "chips": 20508,
+    "present": 17322,
+    "empty": 3186
+   },
+   "tracked": {
+    "chips": 10493,
+    "present": 8879,
+    "empty": 1614
+   }
+  },
+  "by_layers": {
+   "0_layers": {
+    "chips": 6093,
+    "present": 5154,
+    "empty": 939
+   },
+   "1_layers": {
+    "chips": 12527,
+    "present": 10610,
+    "empty": 1917
+   },
+   "2_layers": {
+    "chips": 12381,
+    "present": 10437,
+    "empty": 1944
+   }
+  },
+  "by_mode_and_layers": {
+   "ground_stabilized_0_layers": {
+    "chips": 3763,
+    "present": 3166,
+    "empty": 597
+   },
+   "ground_stabilized_1_layers": {
+    "chips": 8451,
+    "present": 7163,
+    "empty": 1288
+   },
+   "ground_stabilized_2_layers": {
+    "chips": 8294,
+    "present": 6993,
+    "empty": 1301
+   },
+   "tracked_0_layers": {
+    "chips": 2330,
+    "present": 1988,
+    "empty": 342
+   },
+   "tracked_1_layers": {
+    "chips": 4076,
+    "present": 3447,
+    "empty": 629
+   },
+   "tracked_2_layers": {
+    "chips": 4087,
+    "present": 3444,
+    "empty": 643
+   }
+  },
+  "tracked_present_chips": 8879,
+  "tracked_present_holding_followed": 1237,
+  "share_tracked_present_holding_followed": 0.1393,
+  "present_truth_voxels": {
+   "quantiles": {
+    "0.0": 1.0,
+    "0.1": 97.0,
+    "0.25": 338.0,
+    "0.5": 889.0,
+    "0.75": 2713.0,
+    "0.9": 5072.0,
+    "1.0": 10694.0
+   },
+   "mean": 1798.24,
+   "sum": 47115689
+  }
+ },
+ "created": "2026-12-02T07:04:18-0500",
+ "ext_config_sha256": "08c59b78750ff059fc28097959afc9e3cc11b2fc722906164bc9c17d96db5c4d",
+ "front_end_method_commit": "9716821",
+ "front_end_modules_commit": "45a8aff",
+ "block_a_residuals_commit": "0557fee094797104e8d85e7c1963feb94c1b73e5"
+}

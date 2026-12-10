@@ -1,0 +1,214 @@
+# layered_v2_ext_512x512x64 -- layered_512_v2.yaml carried to 6000 scenes
+# (spec_0006 D5), so scenes 3000 to 5999 can be made as new scenes of the
+# same set. A scene depends on its index and dataset_seed and on nothing
+# else (spec_0002 D10), so scenes 0 to 2999 under this config are the
+# scenes of layered_v2_512x512x64; WS4 P4.3 shows that on six of them
+# against the committed hash list rather than assuming it.
+#
+# Two values differ from layered_512_v2.yaml: the dataset name (a scratch
+# folder for index ranges of new scenes; no 512x512 set of them is kept, D5) and
+# n_scenes (6000, so the generator accepts indices 3000 to 5999 and refuses
+# 6000 and up). Every other value, the seed included, is that file's,
+# copied below with its comments.
+#
+# (layered_512_v2.yaml) layered_v2_512x512x64 -- the scenes of layered_512x512x64 (spec_0002 as
+# (layered_512_v2.yaml) amended), of which about a third have the line of sight following one
+# (layered_512_v2.yaml) target (spec_0003): the terrain slides under a target held where it starts.
+# (layered_512_v2.yaml) The rest are ground-stabilized: a nearly still terrain (a slow drift, a
+# (layered_512_v2.yaml) small jitter and episodes of larger jitter), zero to two cloud layers
+# (layered_512_v2.yaml) crossing it, point targets on curved and reversing paths whose brightness
+# (layered_512_v2.yaml) is set against the terrain's variation, and hot pixels.
+# (layered_512_v2.yaml) Generator: localizer.synth.layered (scripts/data/generate_layered.py).
+# (layered_512_v2.yaml)
+# (layered_512_v2.yaml) Every value of the main column of spec_0002 section 4 is written here as
+# (layered_512_v2.yaml) that spec gives it, and spec_0003 section 4 adds the tracking rows; the
+# (layered_512_v2.yaml) comment on each says where it comes from. Keys marked "implementation" are
+# (layered_512_v2.yaml) the specs' open items (spec_0002 section 9, spec_0003 section 11): values
+# (layered_512_v2.yaml) chosen by the generator's author, with the reason beside them. Against the
+# (layered_512_v2.yaml) retired layered_512.yaml only three values differ: the dataset name, the
+# (layered_512_v2.yaml) seed, and the field period; and the tracking section is new.
+# (layered_512_v2.yaml)
+# (layered_512_v2.yaml) Units: brightness in multiples of the read-noise sigma ("sigma"), sizes in
+# (layered_512_v2.yaml) pixels (px), speeds in px/frame, times in frames.
+
+
+dataset: layered_v2_ext_512x512x64   # spec_0006 D5: scratch folder name; scenes 3000 to 5999 are made under it
+# Every scene's random streams come from SeedSequence([dataset_seed, idx])
+# (spec_0002 D10). implementation: a new seed for a new set (spec_0003
+# section 4), the date spec_0003 was approved; not the retired set's 20261122.
+dataset_seed: 20261125
+n_scenes: 6000                  # spec_0006 D5 (R7 of spec_0002 gave 3000; spec_0006 R2 lifts the cap for training data)
+absent_modulo: 4                # absent when idx % 4 == 3 (spec D1; the 512x512 set's rule)
+n_frames: 64                    # spec R7
+image_size: [512, 512]          # (H, W) px, spec R7
+
+render:
+  # implementation (spec_0003 D6). Fields (terrain, cloud) are periodic over a
+  # square of this side, px. It must exceed what any scene sees of a field:
+  # 512 px plus twice the margin plus the largest displacement over 64 frames
+  # plus the jitter's range. In a target-following scene a cloud layer moves against a
+  # followed target: up to 2.0 px/frame of its own plus up to 2.0 px/frame of
+  # the target's (the instantaneous cap), 63 steps each, 252 px on one axis
+  # (spec_0003 D6); episode jitter of 1.0 px stays within 6 px each way. So
+  # 512 + 16 + 252 + 12 = 792 < 864. 864 = 2^5 * 27 keeps the FFT sizes
+  # (1728 on the render grid, 3456 on the definition grid) to factors 2 and 3.
+  # The target's mean speed is at most 1.5 px/frame, so its path's extent is
+  # at most 94.5 px and the real worst case is 512 + 16 + 126 + 94.5 + 12 =
+  # 760.5. The generator refuses a scene whose footprint does not fit (no
+  # field repeats inside what a scene can see, spec_0002 D11).
+  field_period_px: 864
+  # implementation. Fields are defined on a grid this many times finer than
+  # the pixel grid (frequencies up to 2 cycles/px), so rendering at 2x and at
+  # 4x the pixel grid sample the same field (spec section 6, no renderer mark).
+  field_oversample: 4
+  # implementation. The grid the frame is composited on before the PSF and the
+  # pixel integration bring it down to the pixel grid. 2x: what the PSF and the
+  # pixel leave above 1 cycle/px is under 1e-6 of the input (tested against 4x).
+  render_oversample: 2
+  # implementation. Rows and columns rendered beyond the frame on each side,
+  # px, so the circular convolution of the PSF never wraps into the frame:
+  # 8 px is over 7 PSF sigmas at the widest PSF of either config (2.5 px FWHM).
+  margin_px: 8
+
+sensor:
+  read_noise_counts: 16          # sigma = 16 counts (spec D3)
+  terrain_mean_sigma: 200        # pedestal: terrain mean 200 sigma (spec section 4)
+  bit_depth: 16                  # uint16 volumes (spec D3)
+  # Gaussian PSF FWHM, px, one value drawn per scene from this list. Main set:
+  # 2.0 px (spec section 4: the concept document's 3x3 to 5x5 footprint).
+  psf_fwhm_choices_px: [2.0]
+
+# What is left of the terrain's motion (spec R1, D5, section 4; the third
+# preview, approved by the owner 2026-11-23). The sensor carries truth about
+# its own state, so frames arrive corrected for most of the motion over the
+# ground; the drift, the steady jitter and the episodes are what remains.
+# Terrain and cloud share the jitter.
+motion:
+  # Constant drift of the terrain, U per scene, uniform direction, px/frame.
+  # 0.05 px/frame is 3.2 px over the 64 frames.
+  drift_speed_px_per_frame: [0.0, 0.05]
+  # Jitter std per axis outside episodes, U per scene, px; an independent
+  # normal draw per frame and axis.
+  steady_jitter_sigma_px: [0.02, 0.08]
+  # Episodes per scene: 0, 1 or 2, equally likely.
+  episode_counts: [0, 1, 2]
+  # Episode length, frames, inclusive, each length equally likely; the start
+  # is any that keeps the episode inside the scene.
+  episode_length_frames: [4, 12]
+  # Jitter std per axis inside an episode, U per episode, px. Where two
+  # episodes overlap the larger holds.
+  episode_jitter_sigma_px: [0.3, 1.0]
+
+terrain:
+  contrast_sigma: [5.0, 20.0]    # std of the terrain field, U per scene (spec section 4)
+  spectral_slope: [2.0, 3.5]     # b of (k^2 + k0^2)^(-b/2), U per scene (spec section 4)
+  outer_scale_px: [64.0, 512.0]  # 1/k0, U per scene (spec section 4)
+  region_share: [0.2, 0.6]       # share of terrain variance in sharp-edged regions (spec section 4)
+  # implementation. The region map is a smooth random field cut into bands of
+  # equal width, each band a region with its own brightness. These give the
+  # smooth field's spectrum (slope, outer scale px) and the number of bands per
+  # field standard deviation: regions of tens of px, edges sharp at the
+  # definition grid (0.25 px).
+  region_field_slope: 3.0
+  region_outer_scale_px: [24.0, 96.0]
+  region_bands_per_std: 2.0
+
+cloud:
+  # P(0, 1, 2 layers) per scene, independent of the label (spec D6, section 4).
+  layer_count_probs: [0.2, 0.4, 0.4]
+  speed_px_per_frame: [0.0, 2.0]   # U per layer, uniform direction (spec section 4)
+  # Smallest velocity difference between any two cloud layers of a scene,
+  # px/frame, so two layers never move as one (spec D6: the existing 512x512
+  # set's smallest relative speed). None is required against the terrain's
+  # drift: a layer may be as slow as the terrain (spec Amendment 2).
+  min_velocity_difference: 0.25
+  coverage: [0.15, 0.5]            # share of the field under cloud, U per layer (spec section 4)
+  tau_p90: [3.0, 6.0]              # optical depth at the 90th percentile of the covered area, U per layer (spec section 4)
+  spectral_slope: [3.0, 4.0]       # U per layer (spec section 4; smoother than terrain)
+  outer_scale_px: [96.0, 384.0]    # U per layer (spec section 4)
+  brightness_offset_sigma: [20.0, 80.0]  # cloud brightness against the terrain mean, U per layer (spec section 4)
+  brightness_above_prob: 0.75      # above the terrain mean with this probability, else below (spec section 4)
+  texture_rel_std: [0.03, 0.12]    # std of the cloud's brightness over its mean, U per layer (spec section 4)
+  # implementation. Cloud fields hold no frequency above this, cycles/px, so
+  # a cloud's optical depth can be evaluated exactly at any point (a target's
+  # transmittance). At slopes of 3 to 4 the content above 0.25 cycles/px is a
+  # few percent of a layer's variance at most.
+  band_limit_cyc_per_px: 0.25
+  # implementation. Redraws of a layer velocity before the scene is refused
+  # when the velocity-difference rule cannot be met.
+  max_velocity_draws: 1000
+
+targets:
+  # The 512 v2 config's grf_cluster sampler values and chip size (spec D7,
+  # section 4), copied from configs/data/multi_target_swarm_512_v2.yaml.
+  chip_size: 128
+  grf_fraction_range: [0.1, 0.6666666666666666]
+  grf_fraction_beta: [2.0, 5.0]
+  grf_corr_length: [0.75, 0.75]
+  grf_count_range: [1, 10]
+  grf_count_noise_sigma: 1.0
+  grf_jitter: 0.000001
+  # The swarm sampler keeps a start this many px clear of the chip's far edge
+  # (its square_edge); the 512 v2 config's value.
+  grf_square_edge: 2
+  # Peak of a target centred on a pixel in clear sky: U per target times the
+  # scene's terrain variation (the terrain's std after the PSF and the pixel),
+  # and at least the floor (spec R8, D7, section 4; second preview, approved
+  # 2026-11-23). 0.9 to 2.1 is what main scene 0 of the first sample had.
+  peak_multiple_of_terrain_std: [0.9, 2.1]
+  peak_floor_sigma: 4.0
+  mean_speed_px_per_frame: [0.25, 1.5]  # over the ground, U per target (spec section 4)
+  max_speed_px_per_frame: 2.0      # instantaneous speed lies in [0, 2.0] (spec section 4)
+  # Path kinds and weights (spec section 4).
+  path_weights:
+    straight: 0.20                 # straight line with changing speed
+    arc: 0.25
+    weave: 0.15
+    zigzag: 0.15
+    reversal: 0.15
+    loop: 0.10
+  min_track_span_px: 8.0           # in every layer's frame and the sensor's (spec D7)
+  # implementation. Shapes of the six path kinds (spec section 9).
+  path_shapes:
+    straight_speed_amplitude: [0.3, 0.9]   # speed = mean * (1 + a cos(...)); a is cut to what the speed cap allows
+    straight_speed_period_frames: [24.0, 96.0]
+    arc_turn_deg: [45.0, 180.0]            # total heading change over the track
+    weave_amplitude_deg: [20.0, 60.0]      # heading swings +/- this about the course
+    weave_period_frames: [16.0, 40.0]
+    zigzag_legs: [2, 5]                    # legs per track, inclusive
+    zigzag_turn_deg: [40.0, 140.0]         # angle between consecutive legs
+    reversal_time_fraction: [0.3, 0.7]     # where in the track the target reverses
+    reversal_width_frames: [2.0, 8.0]      # speed passes through zero over about this many frames
+    loop_lead_fraction: [0.1, 0.4]         # share of the track before the loop starts (lead + loop <= 1)
+    loop_length_fraction: [0.3, 0.6]       # share of the track spent on the full turn
+  # implementation. Redraw budgets: a path is drawn again while it breaks the
+  # track-span rule or the speed cap, and a target set while no target has a
+  # ground-truth voxel. Past the budget the scene is refused (fail loud).
+  max_path_draws: 200
+  max_set_draws: 20
+
+# Sensor artifacts, each exactly one pixel, present in absent scenes as in
+# present ones (spec R5, D8, section 4; second preview, approved 2026-11-23).
+sensor_artifacts:
+  # Hot pixels: 10 to 40 per scene (inclusive), each at its own pixel, a
+  # constant offset U[15, 60] sigma; fixed in the frame, not jittered, not
+  # dimmed by cloud.
+  hot_pixel_count: [10, 40]
+  hot_pixel_peak_sigma: [15.0, 60.0]
+  # Single-frame hits: Poisson per frame with mean U[0, 1.5] per scene, one
+  # pixel in one frame, U[15, 60] sigma.
+  hit_rate_per_frame: [0.0, 1.5]
+  hit_peak_sigma: [15.0, 60.0]
+
+# Pointing (spec_0003 R9, D2): a scene is target-following (rate-tracked pointing), its
+# line of sight
+# following one target, with this probability, drawn per scene from the
+# scene's sixth stream, independently of the label and the cloud-layer count;
+# otherwise ground-stabilized. The followed target is uniform among the
+# targets whose peak signal reaches the ground-truth threshold in some frame (D3); absent
+# scenes are target-following at the same rate, following a target drawn and left out
+# (D5).
+tracking:
+  tracked_probability: 0.3333333333333333   # about a third (R9)
+
+truth_threshold_sigma: 1.0       # one target's own contribution, before noise (spec D9)

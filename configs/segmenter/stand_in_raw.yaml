@@ -1,0 +1,65 @@
+# Stage 3 (VolumetricUNet) training smoke on a stand-in scene set, input configuration
+# `raw`: the chip as the sensor delivered it, in read-noise sigma about the chip's own
+# median; no front end.
+# The recipe is chips_raw_t10.yaml's (training chips read through an index file, the
+# permutation stream, the exponential learning-rate decay), cut down to a smoke that proves
+# the path runs on the CPU: two intervals of 8 chips at batch 2 (4 optimizer steps each).
+# It says nothing about detection.
+# Run by scripts/data/walk_stand_in.py, which copies this file into its output folder,
+# writes pos_weight into the copy (scripts/segmenter/pos_weight.py) and trains from the
+# copy with --data-root and --runs-root under that folder.
+# Trainer: localizer.segmenter.chip_train; launcher: scripts/segmenter/train_chips.py.
+
+arm: raw
+
+# Validation chips (one a scene, configs/data/stand_in_chips.yaml) and their residuals,
+# under the end-to-end run's data folder. The residual set is read by every input
+# configuration but raw.
+chip_dataset: stand_in_chips_128
+residual_dataset: stand_in_residual_chips_128
+
+# Training chips (configs/data/stand_in_train_chips.yaml), under the end-to-end run's data
+# folder, read through the index file the training-chip cutter's "smoke" command writes.
+train_chip_dataset: stand_in_train_chips_128
+train_residual_dataset: stand_in_train_residual_chips_128
+train_index_file: chip_index_smoke.csv
+
+# Read noise of the sensor, counts (1 sigma): the input's unit. The stand-in's
+# generator config sets 16, as the v2 sets.
+read_noise_counts: 16.0
+
+# Validation split by scene index, inclusive (configs/data/stand_in_train_chips.yaml).
+dev_indices: [0, 3]
+
+# Interval e trains on positions [(e - 1) * 8, e * 8) of the seeded permutation stream:
+# 8 chips at batch 2 are 4 steps an interval.
+train_order: permutation_stream
+epoch_chips: 8
+seed: 0
+nfeats: 32           # the shipped model's width
+
+# Optimizer and the learning-rate decay of chips_raw_t10.yaml; over two intervals the rate is
+# 1e-3 then 1e-5.
+lr: 1.0e-3
+weight_decay: 1.0e-2
+schedule: exponential_anneal
+lr_end: 1.0e-5
+
+# Batch 2 and no loader worker: a CPU smoke holds two chips of 64 x 128 x 128 at a time.
+batch_size: 2
+num_workers: 0
+
+num_epochs: 2
+checkpoint_every: 1   # weights after each of the two intervals, for the scorer
+deterministic: true   # the shipped recipe's setting
+progress_seconds: 60.0
+prob_threshold: 0.5
+
+# Output: the end-to-end run passes --output-root; this name is used only without it.
+run_name: stand_in/smoke_raw
+
+# BEGIN pos_weight (written by scripts/segmenter/pos_weight.py; do not edit by hand)
+# A placeholder: the end-to-end run measures the class balance of the stand-in's
+# training chips and writes it into its copy of this file before training.
+pos_weight: 1.0
+# END pos_weight

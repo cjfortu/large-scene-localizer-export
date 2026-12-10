@@ -1,4 +1,4 @@
-"""Stage 1 v0 pure-conv 3D segmenter training loop.
+"""Training loop of the Stage 1 region-proposal model, v0 to v0.10.
 
 Mirrors ``localizer.segmenter.train`` directly for the
 optimizer / scheduler / loss / checkpointing / sample-saving
@@ -14,6 +14,14 @@ plumbing. Diverges in two places per design §5.2, §7.4, §8.1, §8.2:
    defined in ``localizer.gate.metrics``.
 
 The per-epoch log format is the five-line pattern of design §7.4.
+
+The model is built by one of four factories of ``localizer.gate.model``, chosen
+by the config: ``build_segmenter_v0_8`` when ``model_factory`` is ``"v0_8"``,
+``build_segmenter_v0_7`` when it is ``"v0_7"``, ``build_segmenter_v0_6`` when
+``arm`` is set, and otherwise ``build_segmenter_v0_5``, which returns the v0
+``PureConvSegmenter3D`` for ``temporal_variant="baseline"``. The settings that
+v0.6 to v0.10 and the 512 precision ladder added are fields of
+``Stage1SegTrainConfig``, each group with a comment on what it does.
 """
 
 from __future__ import annotations
@@ -57,7 +65,7 @@ _SSM_PARAM_LEAF_NAMES = {"A_log", "D"}
 def _find_output_head_conv(model: nn.Module) -> nn.Conv3d | None:
     """Return the model's final single-channel ``Conv3d`` output head.
 
-    For the v0.7 Arm 2 hybrid this is ``model.head`` (a
+    For the v0.7 Variant 2 hybrid this is ``model.head`` (a
     ``Conv3d(c4, 1, 1)``). Falls back to scanning every ``Conv3d`` with
     ``out_channels == 1`` and returning the last one in module-traversal
     order. Returns ``None`` if no 1-channel conv head is found (the
@@ -101,7 +109,7 @@ def _estimate_positive_cell_frequency(
 
     A cell (``cell_size`` x ``cell_size`` spatial block, collapsed over
     all frames) is positive iff any target voxel falls in it -- the exact
-    8x8 rescore truth rule. Iterates up to ``max_batches`` train batches
+    8x8 rescore ground-truth rule. Iterates up to ``max_batches`` train batches
     (a stable Bernoulli estimate; the full pass is unnecessary and would
     re-load every 512² volume) and returns positive_cells / total_cells.
 
@@ -240,9 +248,9 @@ def _criterion_value(criterion: str, val_loss: float, val_metrics: dict) -> floa
     * ``best_dice_product`` derives ``dice_present * dice_absent`` —
       the v0.8 §5.2 fix. Predict-nothing scores 0 (0*1.0); predict-
       everywhere scores ~0 (small dp * near-0 da); productive epochs
-      win. Always computed against the hard-binary mask via
-      ``mask_hard`` in the metric path; for soft-target arms the loss
-      target differs but the dice metric is the same as for hard arms.
+      win. Always computed against the hard (binary) mask via
+      ``mask_hard`` in the metric path; for soft-target runs the loss
+      target differs but the dice metric is the same as for hard-target runs.
 
     NaN-guards: returns 0.0 for the product if either dp or da is NaN
     (an early-epoch artifact where the present-bin or absent-bin
@@ -294,14 +302,14 @@ def _plot_val_only(epochs, vals, met_abrv, met_desc, output_root):
 
 @dataclass
 class Stage1SegTrainConfig:
-    """Training hyperparameters for the Stage 1 v0 / v0.5 segmenter.
+    """Training hyperparameters of the Stage 1 region-proposal model, v0 to v0.10.
 
     Mirrors ``VolsegTrainConfig`` (``localizer.segmenter.train``)
     with three v0/v0.5 extensions:
 
     * ``bottleneck_variant`` — selects the v0 bottleneck variant
       (A/B/C/D); honored only when ``temporal_variant="baseline"``.
-    * ``temporal_variant`` — selects the v0.5 temporal-axis arm
+    * ``temporal_variant`` — selects the v0.5 temporal-axis variant
       (``"baseline"``, ``"wide_t_kernel"``, ``"delayed_t_pool"``,
       ``"dilated_t"``). Default ``"baseline"`` preserves v0 behavior:
       the factory returns ``PureConvSegmenter3D`` directly.
@@ -314,6 +322,11 @@ class Stage1SegTrainConfig:
     Default ``num_epochs`` (100) and ``subset_size`` (30000) are v0
     values; v0.5 configs override these per design §5 (150 epochs,
     5000 scenes).
+
+    The fields after ``num_workers`` were added by v0.6, v0.7, v0.8, v0.9,
+    Phase 2 and its checkpoint-selection fix, v0.10, and the 512 precision
+    ladder, in that order; the comment
+    above each group says what its fields do.
     """
 
     bottleneck_variant: str = "A"
@@ -357,9 +370,9 @@ class Stage1SegTrainConfig:
     # ``"v0_6"`` (default; preserves v0.6 dispatch) or ``"v0_7"``.
     # ``fusion`` and ``stem_stride`` are honored only when
     # ``model_factory == "v0_7"``; ``dt_init_std`` is forwarded to the
-    # v0.7 factory for both arms but Arm 2 ignores it.
+    # v0.7 factory for both variants but Variant 2 ignores it.
     # ``gradient_clip_norm`` enables grad clipping at the given norm
-    # (None == disabled, preserves v0.6 bit-exact for Arm 2 path).
+    # (None == disabled, preserves v0.6 bit-exact for Variant 2 path).
     # ``warmup_epochs`` enables a LinearLR(start_factor=0.01,
     # end_factor=1.0, total_iters=warmup_epochs) warmup that runs for
     # the first ``warmup_epochs`` epochs before the
@@ -435,17 +448,19 @@ class Stage1SegTrainConfig:
     # for any config that does not set it.
     proposal_patch_h: int = 128
     proposal_patch_w: int = 128
-    # Phase 2 Section A: full-res chip size (input voxels) for GRF-cluster
-    # coverage recall (val_cluster_recall): 32 @128², 128 @512²/1024².
+    # Phase 2 Section A: full-res chip size (input voxels) for GRF-cluster-level
+    # recall (val_cluster_recall): 32 @128², 128 @512²/1024².
     # None disables the metric (default: prior behavior unchanged).
     cluster_chip_size: int | None = None
-    # Gate-aware checkpoint selection (fixes the best_recall@K criterion
+    # Selection of the checkpoint for use as the Stage 1 region-proposal model
+    # (fixes the best_recall@K criterion
     # rewarding transient early spikes — e.g. the 512² settling runs saved
     # an ep2 cold-start+1 spike). When gate_settle_min_epoch > 0, a
     # ``best_gate_model.pth`` is saved as the epoch (>= gate_settle_min_epoch)
     # with the highest cluster_recall *among epochs that hold the absent
-    # side*, i.e. abs_pos_frac <= gate_abs_frac_bar — the actual gate
-    # objective (cover targets without flooding empty scenes), read on the
+    # side*, i.e. abs_pos_frac <= gate_abs_frac_bar — the actual proposal-model
+    # objective (cover targets without a high false-positive rate on empty
+    # scenes), read on the
     # settled regime not a pre-convergence spike. A ``last_epoch_model.pth``
     # is also always saved as a deploy-the-converged-state fallback. 0
     # disables (default: prior behavior bit-identical except the additive
@@ -453,7 +468,7 @@ class Stage1SegTrainConfig:
     gate_settle_min_epoch: int = 0
     gate_abs_frac_bar: float = 0.25
 
-    # v0.10 stabilizers (stage1_v0_10_stabilization_ablation_spec.md §4.2).
+    # v0.10 weight EMA and learning-rate floor (stage1_v0_10_stabilization_ablation_spec.md §4.2).
     # OPT-IN, defaults OFF: with these defaults config A is behaviorally
     # identical to Phase 2 plus the §5 additive logging. None of the
     # branches guarded by these flags execute when the flag is off.
@@ -465,20 +480,20 @@ class Stage1SegTrainConfig:
     # * ``ema_decay``: EMA decay delta (§4.2: 0.9999 ~= 3.7-epoch average
     #   at ~2700 updates/epoch). Updated once per optimizer step.
     # * ``ema_start_epoch``: first epoch at which EMA accumulation begins
-    #   (reuse of the gate settle floor ~30 per §4.2). >= num_epochs means
+    #   (reuse of the proposal-model settle floor ~30 per §4.2). >= num_epochs means
     #   EMA never starts.
     # * ``min_lr``: ReduceLROnPlateau LR floor hook (§4.2 late-training LR
     #   reduction). Default 0.0 == the torch ReduceLROnPlateau default ==
     #   current behavior bit-identically. The concrete B LR-decay shape is
-    #   set later from A's flood-vs-LR readout; this is only the inert hook.
+    #   set later from A's false-positive-rate-vs-LR readout; this is only the inert hook.
     use_ema: bool = False
     ema_decay: float = 0.9999
     ema_start_epoch: int = 30
     min_lr: float = 0.0
 
-    # 512 gate-precision ladder (stage1_gate_precision_ladder_512_spec.md).
+    # 512 proposal-model precision ladder (stage1_gate_precision_ladder_512_spec.md).
     # * ``padding_mode``: Conv3d padding mode threaded through the v0.7
-    #   Arm 2 encoder convs (§4.2 border fix — L1/L2/L3). Default
+    #   Variant 2 encoder convs (§4.2 border fix — L1/L2/L3). Default
     #   "zeros" preserves all prior runs bit-identically; the ladder
     #   passes "replicate". Honored only by the v0_7 factory.
     # * ``loss_target == "cell_focal"`` (§4.3 — L3): the low-res logits
@@ -486,7 +501,7 @@ class Stage1SegTrainConfig:
     #   ``cell_focal_cell_size`` x cell_size x T block and a FocalLoss
     #   (``cell_focal_gamma`` / ``cell_focal_alpha``) is applied against
     #   cell labels (a cell is positive iff any target voxel falls in its
-    #   block — the exact 8x8 rescore truth rule). The existing
+    #   block — the exact 8x8 rescore ground-truth rule). The existing
     #   pos-weighted BCE on the low-res mask is retained as an auxiliary
     #   localization term with weight ``cell_focal_aux_weight``. The
     #   head's final Conv3d bias is initialized to ``logit(p)`` where p is
@@ -603,7 +618,7 @@ def _check_v08_relative_plateau(
 
     Uses ``early_stop_plateau_relative_threshold`` rather than the
     absolute ``early_stop_plateau_threshold`` because dice_product
-    dynamic range differs by arm (hybrid ~0.7 expected; pure-Mamba
+    dynamic range differs by variant (hybrid ~0.7 expected; pure-Mamba
     ~0.001-0.05 expected) — an absolute threshold would over-fire on
     pure-Mamba and under-fire on the hybrid.
     """
@@ -659,7 +674,7 @@ def _check_v08_overfit(
 
     Fires when (a) the latest val_loss / train_loss ratio exceeds the
     configured threshold, AND (b) the saved best checkpoint has not
-    updated in the last 10 epochs (catches the v0.7 arm B pathology:
+    updated in the last 10 epochs (catches the v0.7 condition B pathology:
     productive moment at ep 6 → 90+ epochs of overfitting into junk).
 
     Skipped before ``early_stop_min_epoch`` because the train loss can
@@ -722,7 +737,7 @@ class _WarmupThenPlateau:
 class _WeightEMA:
     """Exponential moving average of model weights per v0.10 §4.2.
 
-    OPT-IN stabilizer. Only constructed when ``cfg.use_ema`` is True, so
+    OPT-IN weight EMA. Only constructed when ``cfg.use_ema`` is True, so
     with the flag off this code path never executes. Tracks a shadow copy
     of every trainable parameter; ``update`` is called once per optimizer
     step (the ~2700-updates/epoch cadence the §4.2 decay timescale assumes).
@@ -855,7 +870,7 @@ def _train_one_epoch(
     * ``gradient_clip_norm``: when not None, applies
       ``torch.nn.utils.clip_grad_norm_`` between ``loss.backward()`` and
       ``optimizer.step()``. Returns the pre-clip total grad norm and
-      records the per-epoch maximum for the cross-arm CSV per §6.3.
+      records the per-epoch maximum for the cross-variant CSV per §6.3.
     * ``record_grad_norm_first10``: when True, calls
       ``_record_grad_norm_first10`` for batches 0-9 of epoch 1 (the
       first 10 train batches of the run). The sidecar file is
@@ -941,19 +956,19 @@ def _validate(
 
     ``native_metrics`` is the merged dict of native-resolution
     ``SplitSegmentationAccumulator`` + ``DetectionEpochAccumulator``
-    summaries. For full-resolution arms (Arms 1/3 v0.6 or v0/v0.5) this
+    summaries. For full-resolution variants (Variants 1/3 v0.6 or v0/v0.5) this
     is the entire metric set used for both checkpoint selection AND
-    cross-arm comparison.
+    cross-variant comparison.
 
-    For low-resolution arms (``full_res_metrics=True``; v0.6 Arms 2/4
+    For low-resolution variants (``full_res_metrics=True``; v0.6 Variants 2/4
     per §6.2), ``full_metrics`` carries a second set computed by
     NN-upsampling the predicted logits to full resolution and dicing
     against the original full-res mask provided as ``sample["mask_full"]``.
     The training-loop checkpoint criterion uses ``native_metrics``; the
-    cross-arm comparison and §8 success criteria use ``full_metrics``.
+    cross-variant comparison and §8 success criteria use ``full_metrics``.
 
-    For full-resolution arms ``full_metrics`` is bit-identical to
-    ``native_metrics`` (so the cross-arm CSV has a uniform schema). The
+    For full-resolution variants ``full_metrics`` is bit-identical to
+    ``native_metrics`` (so the cross-variant CSV has a uniform schema). The
     caller's downstream code can pretend the two were always present.
 
     Calls ``scheduler.step(val_loss)`` and logs both native and
@@ -962,7 +977,7 @@ def _validate(
     v0.8 §6.4 dual-mask routing: the loss is computed against
     ``sample["mask"]`` (soft if ``loss_target=="soft_gaussian"``, hard
     otherwise) but the dice/detection metrics are computed against
-    ``sample["mask_hard"]`` (always hard-binary). For hard-target arms
+    ``sample["mask_hard"]`` (always hard (binary) labels). For hard-target runs
     these are byte-identical so the metric paths are bit-identical to
     v0.6/v0.7. When ``sample["mask_hard"]`` is absent (full-res mode),
     fall back to ``sample["mask"]`` to preserve v0/v0.5 behavior.
@@ -974,9 +989,9 @@ def _validate(
     val_loss = 0.0
     seg_acc = SplitSegmentationAccumulator()
     # cluster_chip_size goes on whichever accumulator feeds full_m (the
-    # cross-arm/full-res metric set): full_det_acc when full_res_metrics,
-    # else the native det_acc. The full-res chip grid is degenerate on the
-    # low-res native mask, so native gets None for low-res arms.
+    # cross-variant/full-res metric set): full_det_acc when full_res_metrics,
+    # else the native det_acc. The full-res sampler grid is degenerate on the
+    # low-res native mask, so native gets None for low-res variants.
     det_acc = DetectionEpochAccumulator(
         ks=tuple(detection_ks),
         patch_h=proposal_patch_h, patch_w=proposal_patch_w,
@@ -1004,7 +1019,7 @@ def _validate(
         for sample in val_loader:
             videos = sample["volume"].to(device)
             masks = sample["mask"].to(device)              # loss target
-            # v0.8 §6.4: hard-binary mask for metrics. Falls back to
+            # v0.8 §6.4: hard (binary) mask for metrics. Falls back to
             # ``masks`` when "mask_hard" not in sample (full-res / pre-
             # v0.8 datasets) so v0/v0.5/v0.6/v0.7 are bit-identical.
             if "mask_hard" in sample:
@@ -1048,7 +1063,7 @@ def _validate(
                     absent_loss_sum += scene_loss
                     absent_loss_n += 1
                     # Per-scene abs_pos_frac is put on the SAME basis as the
-                    # existing validated dataset abs_pos_frac (the gate code's
+                    # existing validated dataset abs_pos_frac (the Stage 1 code's
                     # mean_pos_vox_absent / gate_grid_voxels): the low-res
                     # supervision-grid voxel count (datshape // low_res_pool),
                     # passed in as gate_grid_voxels — NOT a slice of the output
@@ -1104,7 +1119,7 @@ def _validate(
         full_det_m = full_det_acc.summarize()
         full_merged = {**full_seg_m, **full_det_m}
     else:
-        # Full-res arms: full == native (for uniform cross-arm CSV).
+        # Full-res variants: full == native (for uniform cross-variant CSV).
         full_merged = native_merged
 
     logger.info("[epoch %d] val:   loss=%.4f", epoch, epoch_loss)
@@ -1169,7 +1184,7 @@ def run_training(cfg: Stage1SegTrainConfig) -> dict:
     Dice-present / IoU-present learning curves.
 
     Returns a dict with per-epoch lists for everything in the §7.4
-    log lines so the launch session's ``training_history.json``
+    log lines so the run's ``training_history.json``
     fully captures the v0 metric trajectory.
     """
     require_path(cfg.data_root, "data_root")
@@ -1258,9 +1273,9 @@ def run_training(cfg: Stage1SegTrainConfig) -> dict:
         ).to(device)
 
     # pos_weight is derived from the MASK shape, not the volume shape:
-    # for low-res arms the loss is computed on the (32, 32, 32) mask,
+    # for low-res variants the loss is computed on the (32, 32, 32) mask,
     # so the per-frame positive count is in the mask's spatial grid.
-    # For full-res arms this is bit-identical to v0/v0.5 (mask spatial
+    # For full-res variants this is bit-identical to v0/v0.5 (mask spatial
     # = volume spatial). See stage1_v0_6_design.md §5.3 "Trainer code
     # change".
     sample_for_shape = next(iter(train_loader))
@@ -1275,7 +1290,7 @@ def run_training(cfg: Stage1SegTrainConfig) -> dict:
     )
     full_res_metrics = (cfg.output_resolution == "low_res")
     if cfg.loss_target == "cell_focal":
-        # 512 gate-precision ladder L3 (§4.3): cell-level focal loss on the
+        # 512 proposal-model precision ladder L3 (§4.3): cell-level focal loss on the
         # 8x8 grid + retained per-voxel pos-weighted BCE aux + head
         # bias-init to the empirical positive-cell prior.
         cell_p = _estimate_positive_cell_frequency(
@@ -1394,7 +1409,7 @@ def run_training(cfg: Stage1SegTrainConfig) -> dict:
     val_mean_proposals_present: list[float] = []
     val_mean_proposals_absent: list[float] = []
     val_mean_fp_per_scene: list[float] = []
-    # Phase 2 (§5 item 6) — proposal-centric gate-precision on present
+    # Phase 2 (§5 item 6) — proposal-centric Stage 1 precision on present
     # scenes (multi-target-safe; see DetectionEpochAccumulator). Logged
     # from ep 1, additive — does not perturb any existing series.
     val_precision_present: list[float] = []
@@ -1406,8 +1421,8 @@ def run_training(cfg: Stage1SegTrainConfig) -> dict:
     # the actual K, so analysis scripts can key on the correct K.
     val_recall_at_secondary: list[float] = []
     full_val_recall_at_secondary: list[float] = []
-    # v0.6 full-resolution columns (identical to native for full-res arms;
-    # NN-upsampled-derived for low-res arms per §6.2).
+    # v0.6 full-resolution columns (identical to native for full-res variants;
+    # NN-upsampled-derived for low-res variants per §6.2).
     full_dice_present: list[float] = []
     full_dice_absent: list[float] = []
     full_unsplit_dice: list[float] = []
@@ -1415,15 +1430,15 @@ def run_training(cfg: Stage1SegTrainConfig) -> dict:
     full_val_precision_at_3: list[float] = []
     full_val_mean_proposals_absent: list[float] = []
     full_val_mean_fp_per_scene: list[float] = []
-    # Phase 2 (§5 items 6-7): full-resolution gate-precision. At full
+    # Phase 2 (§5 items 6-7): full-resolution Stage 1 precision. At full
     # res the configured patch (table value) is exactly 1/8 of field, so
     # these are the faithful 1024²-localization-precision estimates the
-    # gate verdict reads (native val_precision_present uses the same patch
+    # Stage 1 verdict reads (native val_precision_present uses the same patch
     # value on the low-res grid, a coarser fraction).
     full_val_precision_present: list[float] = []
     full_val_redundancy_present: list[float] = []
-    # Phase 2 Section A: full-res GRF-cluster coverage recall (the
-    # coverage verdict metric; sourced from full_m).
+    # Phase 2 Section A: full-res GRF-cluster-level recall (the
+    # metric of the cluster-level recall verdict; sourced from full_m).
     val_cluster_recall: list[float] = []
     grad_norm_max_per_epoch: list[float] = []
     walltimes_per_epoch: list[float] = []
@@ -1452,7 +1467,8 @@ def run_training(cfg: Stage1SegTrainConfig) -> dict:
     # affected; this is purely additive.
     best_recall_at_3_value: float = -1.0
     best_recall_at_3_epoch: int | None = None
-    # Gate-aware checkpoint state (see Stage1SegTrainConfig.gate_settle_min_epoch).
+    # State of the checkpoint selected for use as the proposal model (best_gate_model.pth;
+    # see Stage1SegTrainConfig.gate_settle_min_epoch).
     best_gate_value: float = -1.0
     best_gate_epoch: int | None = None
     # Low-res supervision-grid voxel count for abs_pos_frac =
@@ -1533,7 +1549,7 @@ def run_training(cfg: Stage1SegTrainConfig) -> dict:
         mean_pos_vox_absent.append(val_m["mean_pos_vox_absent"])
         unsplit_dice_value = 0.5 * val_m["dice_present"] + 0.5 * val_m["dice_absent"]
         unsplit_dice.append(unsplit_dice_value)
-        # v0.8 §5.2 — dp * da (computed against the hard-binary mask via
+        # v0.8 §5.2 — dp * da (computed against the hard (binary) mask via
         # the §6.4 mask_hard metric routing). NaN-guards mirror
         # _criterion_value to keep the series numerically clean for
         # downstream plateau/catastrophic checks.
@@ -1609,7 +1625,7 @@ def run_training(cfg: Stage1SegTrainConfig) -> dict:
         # with >= tie-break so sustained-plateau trajectories save the
         # latest weights at the plateau. Independent of the primary;
         # the §8 success criteria don't depend on either checkpoint
-        # choice (they're operational metrics). On v2 1024² arms (H1,
+        # choice (they're operational metrics). On v2 1024² runs (H1,
         # H2, M2) recall@3 is the cluster-centroid hit per §6.3 — the
         # caveat applies to the saved secondary checkpoint too but
         # the trajectory is still cleaner than dp*da when absent-side
@@ -1626,9 +1642,9 @@ def run_training(cfg: Stage1SegTrainConfig) -> dict:
                 "[epoch %d] saved secondary checkpoint (full_%s=%.4f)",
                 epoch, secondary_recall_key, candidate_r3,
             )
-        # Gate-aware checkpoint + last-epoch fallback (fixes the
-        # transient-spike selection; see config docstring). Additive:
-        # gate_settle_min_epoch=0 disables the gate checkpoint entirely.
+        # Checkpoint selected for use as the proposal model (best_gate_model.pth) +
+        # last-epoch fallback (fixes the transient-spike selection; see config docstring).
+        # Additive: gate_settle_min_epoch=0 disables best_gate_model.pth entirely.
         torch.save(
             model.state_dict(),
             Path(output_root) / "models" / "last_epoch_model.pth",
@@ -1644,7 +1660,8 @@ def run_training(cfg: Stage1SegTrainConfig) -> dict:
                     Path(output_root) / "models" / "best_gate_model.pth",
                 )
                 logger.info(
-                    "[epoch %d] saved gate checkpoint (cluster_recall=%.4f, "
+                    "[epoch %d] saved proposal-model checkpoint best_gate_model.pth "
+                    "(cluster_recall=%.4f, "
                     "abs_pos_frac=%.4f <= %.2f)",
                     epoch, _cr, _abs_frac, cfg.gate_abs_frac_bar,
                 )
@@ -1988,7 +2005,7 @@ def _build_history_payload(
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     """Parse command-line arguments (see ``main``)."""
     p = argparse.ArgumentParser(
-        description="Train the Stage 1 v0 / v0.5 pure-conv segmenter.",
+        description="Train the Stage 1 region-proposal model (v0 to v0.10) from a YAML config.",
     )
     p.add_argument("--config", required=True, help="YAML config path.")
     p.add_argument("--bottleneck_variant", default=None,
@@ -2005,11 +2022,11 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                         "'best_val_loss' preserves v0 behavior; v0.5 "
                         "configs should set 'best_unsplit_dice'.")
     p.add_argument("--arm", type=int, default=None,
-                   help="v0.6: arm number (1-4). When set, dispatches "
+                   help="v0.6: model variant number (1-4). When set, dispatches "
                         "to build_segmenter_v0_6 instead of v0.5.")
     p.add_argument("--output_resolution", default=None,
                    help="v0.6 dataloader output resolution: 'full' "
-                        "(default, v0/v0.5) or 'low_res' (Arms 2/4).")
+                        "(default, v0/v0.5) or 'low_res' (Variants 2/4).")
     p.add_argument("--weight_decay_ssm", type=float, default=None,
                    help="v0.6: weight_decay for SSM parameters. "
                         "Default 0.0 per design §5.4.")
@@ -2018,9 +2035,9 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                         "to build_segmenter_v0_7 with the v0.7-specific "
                         "constructor args (fusion, stem_stride, dt_init_std).")
     p.add_argument("--fusion", default=None,
-                   help="v0.7 Arm 4: 'sum' or 'concat_proj'.")
+                   help="v0.7 Variant 4: 'sum' or 'concat_proj'.")
     p.add_argument("--stem_stride", type=int, default=None,
-                   help="v0.7 Arm 2: 1 or 2 (stride-2 stem fallback).")
+                   help="v0.7 Variant 2: 1 or 2 (stride-2 stem fallback).")
     p.add_argument("--dt_init_std", type=float, default=None,
                    help="v0.7: Mamba dt init std override; null preserves "
                         "library default.")
@@ -2067,19 +2084,21 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                         "voxels) for val_cluster_recall (32 @128², 128 "
                         "@512²/1024²).")
     p.add_argument("--gate_settle_min_epoch", type=int, default=None,
-                   help="Gate-aware checkpoint: min epoch for the settled "
-                        "regime; best_gate_model.pth = max cluster_recall "
+                   help="Checkpoint selected for use as the Stage 1 region-proposal "
+                        "model (best_gate_model.pth): "
+                        "min epoch for the settled regime; "
+                        "best_gate_model.pth = max cluster_recall "
                         "among epochs >= this with abs_pos_frac <= bar. "
                         "0 disables.")
     p.add_argument("--gate_abs_frac_bar", type=float, default=None,
-                   help="abs_pos_frac ceiling for gate-checkpoint eligibility "
-                        "(default 0.25).")
+                   help="abs_pos_frac ceiling for eligibility as the proposal-model "
+                        "checkpoint best_gate_model.pth (default 0.25).")
     add_root_args(p, ('data', 'runs'))
     return p.parse_args(argv)
 
 
 def main(argv: list[str] | None = None) -> None:
-    """Train the gate from a YAML config with optional overrides.
+    """Train the Stage 1 region-proposal model from a YAML config with optional overrides.
 
     Args:
         argv: Argument list (default: ``sys.argv[1:]``).

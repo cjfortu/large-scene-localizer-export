@@ -1,0 +1,179 @@
+"""The residual chip cutter and its check on a scene set where some scenes have no residuals (brief_0019 Note 1 item 3).
+
+The residual writer writes no file of a scene the front end refused. The
+cutter (``scripts/data/cut_residual_chips.py``) leaves out a chip whose scene
+has no residual record, logs and counts it; ``--check`` verifies such a chip
+has no residual file in ``--out`` and lists it; when every chip is left out
+both fail.
+
+Small scenes from the layered generator (64 x 64 x 16, 2 x 2 cells of 32 px;
+``tests/synth/layered_helpers.py``) with random residuals written by
+``localizer.gate.residual_dataset``'s writer, and a one-chip-a-scene set cut
+by spec_0003 D8's rule (``layered_chips.cut_chip``), as
+``tests/synth/test_training_chips.py`` makes them (its helpers are reused).
+The copy of the residual set with a record removed has the same folder name
+as the full one, so the records the cutter writes, which name that folder,
+are comparable byte for byte. Every comparison is exact: a crop is an index
+operation.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import shutil
+from pathlib import Path
+
+import pytest
+
+from localizer.gate import residual_dataset as rd
+from localizer.synth import layered as L
+from localizer.synth import layered_chips as C
+from localizer.synth.layered_config import config_from_dict
+
+from tests.synth.layered_helpers import small_dict
+from tests.synth.test_training_chips import COMMIT, CRC, _write_residuals
+
+INDICES = range(6)
+"""Scenes and chips 0 to 5."""
+
+LEFT_OUT = 2
+"""The scene whose residual record is removed."""
+
+
+def _files(root: Path) -> dict[str, bytes]:
+    """Every file under ``root`` by relative path, with its bytes."""
+    return {str(p.relative_to(root)): p.read_bytes() for p in sorted(root.rglob("*")) if p.is_file()}
+
+
+@pytest.fixture(scope="module")
+def sets(tmp_path_factory) -> tuple[Path, Path, Path]:
+    """``(residual scenes, chips, residual scenes without scene 2's record)``; the last keeps 2's method-variant files.
+
+    The two residual folders share one name (``layered_test_residual``)
+    under different parents.
+    """
+    root = tmp_path_factory.mktemp("crc_missing")
+    scene_dir, res = root / "layered_test", root / "full" / "layered_test_residual"
+    cfg = config_from_dict(small_dict(tracking__tracked_probability=1.0 / 3.0, render__field_period_px=192))
+    ccfg = C.ChipConfig(dataset="chips_test", source_dataset="layered_test", chip_seed=3, cells_per_side=2,
+                        chip_px=32, followed_cell_probability=0.5)
+    for i in INDICES:
+        L.generate_scene_files(cfg, i, scene_dir)
+        _write_residuals(scene_dir, res, i)
+        C.cut_chip(ccfg, i, scene_dir, root / "chips")
+    part = root / "part" / "layered_test_residual"
+    shutil.copytree(res, part)
+    (part / rd.RECORD_DIR / f"{CRC.chip_stem(root / 'chips', LEFT_OUT)}.npz").unlink()
+    return res, root / "chips", part
+
+
+def _cut(scenes: Path, chips: Path, out: Path, log: Path) -> None:
+    """The cutter's command line on chips 0 to 5, one worker."""
+    CRC.main(["--scenes", str(scenes), "--chips", str(chips), "--out", str(out), "--indices", "0-5", "--commit",
+              COMMIT, "--workers", "1", "--log", str(log)])
+
+
+def _check(scenes: Path, chips: Path, out: Path, report: Path) -> dict:
+    """The cutter's ``--check`` on chips 0 to 5; returns the report.
+
+    When the check fails it exits 1 after writing the report, so a caller
+    that expects the exit reads ``report`` itself.
+    """
+    CRC.main(["--check", "--scenes", str(scenes), "--chips", str(chips), "--out", str(out), "--indices", "0-5",
+              "--workers", "1", "--report", str(report)])
+    return json.loads(report.read_text())
+
+
+def test_cut_leaves_out_a_chip_without_a_residual_record(sets, tmp_path, caplog):
+    """Chip 2 left out: no file written, one warning, one log line, the count in the closing line; others unchanged."""
+    res, chips, part = sets
+    full_out, part_out = tmp_path / "full", tmp_path / "part"
+    _cut(res, chips, full_out, tmp_path / "full.jsonl")
+    with caplog.at_level(logging.INFO, logger="cut_residual_chips"):
+        _cut(part, chips, part_out, tmp_path / "part.jsonl")
+    stem = CRC.chip_stem(chips, LEFT_OUT)
+    full, got = _files(full_out), _files(part_out)
+    assert {k: v for k, v in full.items() if stem not in k} == got
+    assert sorted(k for k in full if stem in k) == [f"data_a1/{stem}.npy", f"data_a3/{stem}.npy",
+                                                    f"front_end/{stem}.npz"]
+    rows = [json.loads(x) for x in (tmp_path / "part.jsonl").read_text().splitlines()]
+    assert len(rows) == len(INDICES)
+    assert [r for r in rows if "left_out" in r] == [{"idx": LEFT_OUT, "stem": stem, "left_out": CRC.LEFT_OUT_REASON}]
+    msgs = [r.getMessage() for r in caplog.records]
+    assert sum(m.startswith(f"chip {LEFT_OUT} ({stem}): no residual record") for m in msgs) == 1
+    assert f"5 chips cut, 1 left out for want of a residual record: {LEFT_OUT}" in msgs
+
+
+def test_check_reports_the_left_out_chip_and_passes(sets, tmp_path):
+    """The check compares the five cut chips, lists chip 2 as left out with no file in --out, and passes."""
+    res, chips, part = sets
+    out = tmp_path / "out"
+    _cut(part, chips, out, tmp_path / "log.jsonl")
+    rep = _check(part, chips, out, tmp_path / "check.json")
+    stem = CRC.chip_stem(chips, LEFT_OUT)
+    assert rep["all_equal"] and rep["chips_checked"] == len(INDICES) - 1 and rep["n_chips_left_out"] == 1
+    assert rep["chips_left_out"] == [{"idx": LEFT_OUT, "stem": stem, "left_out": CRC.LEFT_OUT_REASON,
+                                      "residual_files_in_out": []}]
+    assert not rep["every_chip_left_out"] and rep["failing_stems"] == []
+    assert all(v["chips"] == len(INDICES) - 1 for v in rep["per_arm"].values())
+
+
+def test_check_fails_when_a_left_out_chip_has_residual_files(sets, tmp_path):
+    """A residual file of the left-out chip in --out (a stale cut) fails the check, naming the chip and the file."""
+    res, chips, part = sets
+    out = tmp_path / "out"
+    _cut(part, chips, out, tmp_path / "log.jsonl")
+    full_out = tmp_path / "full"
+    _cut(res, chips, full_out, tmp_path / "full.jsonl")
+    stem = CRC.chip_stem(chips, LEFT_OUT)
+    shutil.copyfile(full_out / "data_a3" / f"{stem}.npy", out / "data_a3" / f"{stem}.npy")
+    with pytest.raises(SystemExit) as e:
+        _check(part, chips, out, tmp_path / "check.json")
+    assert e.value.code == 1
+    rep = json.loads((tmp_path / "check.json").read_text())
+    assert not rep["all_equal"] and rep["failing_stems"] == [stem]
+    assert rep["chips_left_out"][0]["residual_files_in_out"] == [f"data_a3/{stem}.npy"]
+
+
+def test_resume_cuts_a_left_out_chip_once_its_record_appears(sets, tmp_path, caplog):
+    """A left-out line in the log is not "done": once the record is written, a rerun cuts chip 2 as the full cut did."""
+    res, chips, part = sets
+    work = tmp_path / "res" / part.name
+    shutil.copytree(part, work)
+    out, log = tmp_path / "out", tmp_path / "log.jsonl"
+    _cut(work, chips, out, log)
+    stem = CRC.chip_stem(chips, LEFT_OUT)
+    shutil.copyfile(res / rd.RECORD_DIR / f"{stem}.npz", work / rd.RECORD_DIR / f"{stem}.npz")
+    with caplog.at_level(logging.INFO, logger="cut_residual_chips"):
+        _cut(work, chips, out, log)
+    assert "6 chips, 5 already cut, 1 to cut on 1 workers" in [r.getMessage() for r in caplog.records]
+    full_out = tmp_path / "full"
+    _cut(res, chips, full_out, tmp_path / "full.jsonl")
+    assert _files(out) == _files(full_out)
+
+
+def test_record_present_but_arm_missing_still_raises(sets, tmp_path):
+    """A chip whose scene record exists but whose A1 file is gone is a fault: cut_one raises, as before."""
+    res, chips, _ = sets
+    work = tmp_path / "res"
+    shutil.copytree(res, work)
+    stem = CRC.chip_stem(chips, 3)
+    (work / rd.arm_dir("A1") / f"{stem}.npy").unlink()
+    with pytest.raises(FileNotFoundError, match=stem):
+        CRC.cut_one(work, chips, tmp_path / "out", 3, COMMIT)
+
+
+def test_every_chip_without_a_record_fails_cut_and_check(sets, tmp_path):
+    """No chip of 0 to 5 has a scene record: the cut exits naming a wrong folder, the check exits 1."""
+    _, chips, _ = sets
+    empty = tmp_path / "empty"
+    (empty / rd.RECORD_DIR).mkdir(parents=True)
+    with pytest.raises(SystemExit, match="none of the 6 chips has a residual record"):
+        _cut(empty, chips, tmp_path / "out", tmp_path / "log.jsonl")
+    assert not (tmp_path / "out").exists()
+    with pytest.raises(SystemExit) as e:
+        _check(empty, chips, tmp_path / "out", tmp_path / "check.json")
+    assert e.value.code == 1
+    rep = json.loads((tmp_path / "check.json").read_text())
+    assert rep["every_chip_left_out"] and rep["n_chips_left_out"] == len(INDICES) and not rep["all_equal"]

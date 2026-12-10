@@ -1,0 +1,631 @@
+"""Tests of the layered chip cutter (spec_0003 D8; section 7, "Chips" and the chip part of "The pointing file").
+
+Covers the crop (volume, mask and pointing file equal the scene's at the
+recorded cell), ground truth in present chips, the cell rule (its dependence on
+``chip_seed`` and ``idx`` only, the followed target's rate, one occupied
+cell, absent scenes over every cell, the followed target with no ground truth),
+the chip record, the config's refusals, the command line, the scorer, and
+the shipped config against ``localizer.pipeline.system_eval``.
+
+Scenes are 64 x 64 x 16 (``tests/synth/layered_helpers.py``), cut on a
+2 x 2 grid of 32 px cells: eight ground-stabilized scenes (indices 0 to 7,
+two of them absent) and eight target-following scenes (the same indices, two absent).
+The cell rule's statistics run on synthetic occupancy, which needs no scene.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import importlib.util
+import json
+import math
+import os
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from localizer.synth import layered as L
+from localizer.synth import layered_chips as C
+from localizer.synth.layered_config import ConfigError, load_config
+
+from tests.synth.layered_helpers import (MAIN_YAML, REPO, TRACKED_SMALL_PERIOD_PX, small_config, small_dict,
+                                         tracked_small_config, write_yaml)
+
+SHIPPED_CHIP_YAML = REPO / "configs" / "data" / "layered_128_v2.yaml"
+N_SCENES = 8
+"""Scenes per mode in the fixture: indices 0 to 7, of which 3 and 7 are absent (``absent_modulo`` 4)."""
+
+N_BINOMIAL_SIGMA = 4.0
+"""Bound, in binomial standard deviations, on a rate drawn from the cell rule.
+The draws are seeded, so each such test is deterministic; 4 sigma is wide
+enough that a correct rule passes for essentially any seed (two-sided
+normal tail 6e-5) and narrow enough to catch a rule off by a few percent at
+the sample sizes used."""
+
+
+def _small_chip_dict(**overrides) -> dict:
+    """A chip config for the 64 x 64 test scenes: a 2 x 2 grid of 32 px cells."""
+    d = {"dataset": "layered_test_chips", "source_dataset": "layered_test", "chip_seed": 20261126,
+         "cells_per_side": 2, "chip_px": 32, "followed_cell_probability": 0.5}
+    d.update(overrides)
+    return d
+
+
+def _small_chip_config(**overrides) -> C.ChipConfig:
+    """``_small_chip_dict`` validated."""
+    return C.chip_config_from_dict(_small_chip_dict(**overrides))
+
+
+def _files_sha(folder: Path) -> dict[str, str]:
+    """sha256 of every file under a folder, keyed by relative path."""
+    return {str(p.relative_to(folder)): hashlib.sha256(p.read_bytes()).hexdigest()
+            for p in sorted(folder.rglob("*")) if p.is_file()}
+
+
+@pytest.fixture(scope="module")
+def sets(tmp_path_factory) -> dict:
+    """Generate the ground-stabilized and target-following scene folders and cut their chips.
+
+    The target-following set is cut through ``main`` (with a run folder), the
+    ground-stabilized one through ``cut_chip``.
+
+    Returns:
+        ``{"ground": (source_dir, chip_dir), "tracked": (source_dir,
+        chip_dir), "run_dir": Path, "chip_yaml": Path}``.
+    """
+    base = tmp_path_factory.mktemp("chips")
+    chip_yaml = write_yaml(base / "chips.yaml", _small_chip_dict())
+    out = {"chip_yaml": chip_yaml, "run_dir": base / "run"}
+    for name, cfg in (("ground", small_config()), ("tracked", tracked_small_config())):
+        src, dst = base / f"{name}_scenes", base / f"{name}_chips"
+        for i in range(N_SCENES):
+            L.generate_scene_files(cfg, i, src)
+        out[name] = (src, dst)
+    chip_cfg = C.load_chip_config(chip_yaml)
+    src, dst = out["ground"]
+    for i in range(N_SCENES):
+        C.cut_chip(chip_cfg, i, src, dst)
+    src, dst = out["tracked"]
+    C.main(["--config", str(chip_yaml), "--source-dir", str(src), "--out-dir", str(dst),
+            "--run-dir", str(out["run_dir"]), "--workers", "1"])
+    return out
+
+
+def _all_chips(sets: dict):
+    """Yield ``(mode name, source_dir, chip_dir, idx, label, scene record, chip record)`` for every chip."""
+    for name in ("ground", "tracked"):
+        src, dst = sets[name]
+        for i in range(N_SCENES):
+            lab = C.source_label(src, i)
+            yield (name, src, dst, i, lab, L.load_scene_record(L.scene_paths(src, i, lab)[2]),
+                   L.load_scene_record(L.scene_paths(dst, i, lab)[2]))
+
+
+def test_fixture_holds_every_kind_of_scene(sets):
+    """The fixture holds a target-following present, a target-following absent, a ground-stabilized present and an
+    absent scene."""
+    kinds = {(str(s["mode"]), int(s["label"])) for _, _, _, _, _, s, _ in _all_chips(sets)}
+    assert kinds == {("ground_stabilized", 0), ("ground_stabilized", 1), ("tracked", 0), ("tracked", 1)}
+
+
+# ---------------------------------------------------------------------------
+# The crop
+# ---------------------------------------------------------------------------
+
+def test_chip_volume_and_mask_equal_the_crop_at_the_recorded_cell(sets):
+    """Every chip is the scene's crop at its recorded cell, exactly (a crop copies bytes; tolerance 0)."""
+    for _, src, dst, i, lab, _, rec in _all_chips(sets):
+        r0, c0, cp = int(rec["origin_row"]), int(rec["origin_col"]), int(rec["chip_px"])
+        assert (r0, c0) == (int(rec["cell_row"]) * cp, int(rec["cell_col"]) * cp)
+        assert int(rec["cell_flat"]) == int(rec["cell_row"]) * 2 + int(rec["cell_col"])
+        for chip_p, scene_p, dtype in zip(L.scene_paths(dst, i, lab)[:2], L.scene_paths(src, i, lab)[:2],
+                                          (np.uint16, np.uint8)):
+            chip, scene = np.load(chip_p), np.load(scene_p)
+            assert chip.dtype == dtype and chip.shape == (16, 32, 32)
+            np.testing.assert_array_equal(chip, scene[:, r0:r0 + cp, c0:c0 + cp])
+        assert C.chip_equals_crop(dst, src, i)
+
+
+def test_chip_equals_crop_detects_a_changed_voxel(sets, tmp_path):
+    """The checker returns False for a chip with one voxel changed, or a pointing file with one value changed."""
+    src, dst = sets["ground"]
+    lab = C.source_label(src, 0)
+    copy = tmp_path / "copy"
+    for sub in ("data_all", "label_msk", "pointing", "scene_meta"):
+        (copy / sub).mkdir(parents=True)
+        for p in (dst / sub).glob(f"vid0_{lab}*"):
+            (copy / sub / p.name).write_bytes(p.read_bytes())
+    assert C.chip_equals_crop(copy, src, 0)
+    vol_p = L.scene_paths(copy, 0, lab)[0]
+    vol = np.load(vol_p)
+    vol[3, 5, 7] ^= 1
+    np.save(vol_p, vol)
+    assert not C.chip_equals_crop(copy, src, 0)
+    np.save(vol_p, np.load(L.scene_paths(dst, 0, lab)[0]))
+    pnt_p = L.pointing_path(copy, 0, lab)
+    pnt = np.load(pnt_p)
+    pnt[2, 0] += 1.0
+    np.save(pnt_p, pnt)
+    assert not C.chip_equals_crop(copy, src, 0)
+
+
+def test_present_chip_holds_truth_and_absent_chip_none(sets):
+    """A present chip has a ground-truth voxel; an absent one has none; the record's count is the mask's."""
+    for _, _, dst, i, lab, _, rec in _all_chips(sets):
+        mask = np.load(L.scene_paths(dst, i, lab)[1])
+        assert int(rec["n_truth_voxels"]) == int(np.count_nonzero(mask))
+        if lab == 1:
+            assert int(rec["n_truth_voxels"]) > 0 and rec["target_index"].size > 0
+        else:
+            assert int(rec["n_truth_voxels"]) == 0 and rec["target_index"].size == 0
+
+
+def test_chip_pointing_file_equals_its_scene(sets):
+    """A chip's pointing file is its scene's, byte for byte; zero in every frame when ground-stabilized."""
+    for name, src, dst, i, lab, _, _ in _all_chips(sets):
+        chip_b = L.pointing_path(dst, i, lab).read_bytes()
+        assert chip_b == L.pointing_path(src, i, lab).read_bytes()
+        p = np.load(L.pointing_path(dst, i, lab))
+        assert p.dtype == np.float64 and p.shape == (16, 2)
+        if name == "ground":
+            assert not p.any()
+
+
+def test_cutting_twice_is_byte_identical(sets, tmp_path):
+    """The same config and scenes give byte-identical chip files on a second cut."""
+    src, dst = sets["tracked"]
+    cfg = C.load_chip_config(sets["chip_yaml"])
+    for i in range(N_SCENES):
+        C.cut_chip(cfg, i, src, tmp_path / "again")
+    assert _files_sha(tmp_path / "again") == _files_sha(dst)
+
+
+# ---------------------------------------------------------------------------
+# The chip record
+# ---------------------------------------------------------------------------
+
+def test_chip_record_positions_are_the_scenes_less_the_origin(sets):
+    """Positions, target indices and per-target counts agree with the scene record.
+
+    Positions are subtracted from the same float64 values, so they are
+    compared exactly. The targets listed are recomputed here from the
+    scene's ground-truth entries inside the crop.
+    """
+    for _, _, _, i, lab, scene, rec in _all_chips(sets):
+        r0, c0, cp = int(rec["origin_row"]), int(rec["origin_col"]), int(rec["chip_px"])
+        ty, tx, tk = scene["truth_y"], scene["truth_x"], scene["truth_target"].astype(np.int64)
+        inside = (ty >= r0) & (ty < r0 + cp) & (tx >= c0) & (tx < c0 + cp)
+        expect = np.unique(tk[inside])
+        np.testing.assert_array_equal(rec["target_index"], expect)
+        np.testing.assert_array_equal(rec["target_truth_voxels"], [np.count_nonzero(tk[inside] == k) for k in expect])
+        assert rec["target_pos_chip"].shape == (expect.size, 16, 2)
+        np.testing.assert_array_equal(rec["target_pos_chip"],
+                                      scene["target_pos_image"][expect] - np.array([r0, c0], dtype=np.float64))
+        k = int(scene["followed_target"])
+        assert bool(rec["holds_followed"]) == bool(k >= 0 and k in expect)
+        assert str(rec["mode"]) == str(scene["mode"]) and int(rec["n_layers"]) == int(scene["n_layers"])
+        assert int(rec["idx"]) == i and int(rec["label"]) == lab and int(rec["chip_seed"]) == 20261126
+        assert str(rec["source_dataset"]) == "layered_test" and str(rec["source_stem"]) == f"vid{i}_{lab}"
+        assert str(rec["cell_branch"]) in C.CELL_BRANCHES
+
+
+def test_cell_in_record_is_the_rule_applied_to_the_scene(sets):
+    """The recorded cell and branch are ``choose_cell`` on the scene's occupancy and followed cell."""
+    for _, src, _, i, lab, scene, rec in _all_chips(sets):
+        occ = C.cell_occupancy(np.load(L.scene_paths(src, i, lab)[1]), 2, 32)
+        np.testing.assert_array_equal(rec["occupied_cells"], occ)
+        fcell = C.followed_target_cell(scene, 2, 32)
+        assert int(rec["followed_cell_flat"]) == fcell
+        cell, branch = C.choose_cell(20261126, i, lab, str(scene["mode"]), occ, fcell, 0.5)
+        assert (int(rec["cell_flat"]), str(rec["cell_branch"])) == (cell, branch)
+        if branch in ("followed", "followed_only_occupied"):
+            assert cell == fcell and bool(rec["holds_followed"])
+
+
+def test_scene_with_one_occupied_cell_gives_that_cell_in_the_fixture(sets):
+    """Every fixture chip whose present scene has one occupied cell is that cell.
+
+    Whether the fixture holds such a scene depends on the generator's draws
+    (at the time of writing, target-following index 5 does); the synthetic test below
+    covers the rule whatever the fixture holds.
+    """
+    for _, _, _, _, lab, _, rec in _all_chips(sets):
+        if lab == 1 and int(rec["n_occupied_cells"]) == 1:
+            assert rec["occupied_cells"].ravel()[int(rec["cell_flat"])]
+
+
+# ---------------------------------------------------------------------------
+# The cell rule, on synthetic occupancy
+# ---------------------------------------------------------------------------
+
+def _random_occupancy(rng: np.random.Generator, n_cells: int, at_least: int) -> np.ndarray:
+    """A random ``(side, side)`` bool occupancy with at least ``at_least`` occupied cells."""
+    side = int(math.isqrt(n_cells))
+    k = int(rng.integers(at_least, n_cells + 1))
+    flat = np.zeros(n_cells, dtype=bool)
+    flat[rng.choice(n_cells, size=k, replace=False)] = True
+    return flat.reshape(side, side)
+
+
+def test_cell_draw_depends_on_chip_seed_and_idx_only():
+    """Same inputs give the same cell; another chip_seed gives other cells; the draws are the two seeded uniforms."""
+    occ = np.ones((4, 4), dtype=bool)
+    a = [C.choose_cell(20261126, i, 0, "tracked", np.zeros((4, 4), bool), -1, 0.5) for i in range(64)]
+    b = [C.choose_cell(20261126, i, 0, "tracked", np.zeros((4, 4), bool), -1, 0.5) for i in range(64)]
+    other = [C.choose_cell(7, i, 0, "tracked", np.zeros((4, 4), bool), -1, 0.5) for i in range(64)]
+    assert a == b and a != other
+    for i in range(64):
+        u = np.random.default_rng(np.random.SeedSequence([20261126, i])).random(2)
+        np.testing.assert_array_equal(C.cell_draws(20261126, i), u)
+        # Absent: floor(u_pick * 16) among all cells, whatever the mode.
+        assert C.choose_cell(20261126, i, 0, "ground_stabilized", np.zeros((4, 4), bool), -1, 0.5)[0] == \
+            int(u[1] * 16) == a[i][0]
+        # Ground-stabilized present: floor(u_pick * n) among the occupied cells.
+        occ_i = np.zeros(16, bool)
+        occ_i[[2, 5, 11]] = True
+        assert C.choose_cell(20261126, i, 1, "ground_stabilized", occ_i.reshape(4, 4), -1, 0.5)[0] == \
+            [2, 5, 11][int(u[1] * 3)]
+        # Target-following present: the coin decides; the pick among the others uses u_pick.
+        cell, branch = C.choose_cell(20261126, i, 1, "tracked", occ_i.reshape(4, 4), 5, 0.5)
+        if u[0] < 0.5:
+            assert (cell, branch) == (5, "followed")
+        else:
+            assert (cell, branch) == ([2, 11][int(u[1] * 2)], "other_occupied")
+        # The coin is the same draw whether or not another occupied cell exists.
+        only = np.zeros((4, 4), bool)
+        only.ravel()[5] = True
+        assert C.choose_cell(20261126, i, 1, "tracked", only, 5, 0.5)[1] == \
+            ("followed" if u[0] < 0.5 else "followed_only_occupied")
+    assert C.choose_cell(20261126, 3, 1, "ground_stabilized", occ, -1, 0.5) == \
+        C.choose_cell(20261126, 3, 1, "ground_stabilized", occ.copy(), -1, 0.5)
+
+
+def test_followed_cell_rate_is_within_a_binomial_bound_of_one_half():
+    """Over target-following present cases with more than one occupied cell the followed cell is chosen
+    at rate 1/2.
+
+    n = 4000 cases (idx 0 to 3999) on the 4 x 4 grid, occupancy and followed
+    cell drawn from an unrelated seeded generator. The rate must lie within
+    ``N_BINOMIAL_SIGMA`` binomial standard deviations of 1/2:
+    ``4 * sqrt(0.25 / 4000) = 0.032``. When not followed, the cell is
+    another occupied cell.
+    """
+    rng = np.random.default_rng(12345)
+    n, hits = 4000, 0
+    for i in range(n):
+        occ = _random_occupancy(rng, 16, 2)
+        fcell = int(rng.choice(np.flatnonzero(occ.ravel())))
+        cell, branch = C.choose_cell(20261126, i, 1, "tracked", occ, fcell, 0.5)
+        if branch == "followed":
+            hits += 1
+            assert cell == fcell
+        else:
+            assert branch == "other_occupied" and cell != fcell and occ.ravel()[cell]
+    bound = N_BINOMIAL_SIGMA * math.sqrt(0.25 / n)
+    assert abs(hits / n - 0.5) <= bound, (hits, n, bound)
+
+
+def test_other_occupied_cells_are_picked_uniformly():
+    """With the followed cell and three others occupied, each other is picked at rate 1/3 of the non-followed draws.
+
+    The non-followed draws number about 3000 of 6000; each cell's share
+    among them must lie within ``N_BINOMIAL_SIGMA`` binomial standard
+    deviations of 1/3, ``4 * sqrt((1/3)(2/3) / m)`` for the realized count m.
+    """
+    occ = np.zeros(16, bool)
+    occ[[0, 6, 9, 15]] = True
+    picks = [C.choose_cell(20261126, i, 1, "tracked", occ.reshape(4, 4), 9, 0.5) for i in range(6000)]
+    others = [c for c, b in picks if b == "other_occupied"]
+    m = len(others)
+    bound = N_BINOMIAL_SIGMA * math.sqrt((1 / 3) * (2 / 3) / m)
+    for c in (0, 6, 15):
+        assert abs(others.count(c) / m - 1 / 3) <= bound, (c, others.count(c), m, bound)
+    assert set(others) == {0, 6, 15}
+
+
+def test_one_occupied_cell_gives_that_cell():
+    """A present scene with one occupied cell gives that cell in either mode, on every draw."""
+    for i in range(200):
+        occ = np.zeros(16, bool)
+        occ[i % 16] = True
+        occ = occ.reshape(4, 4)
+        assert C.choose_cell(20261126, i, 1, "ground_stabilized", occ, -1, 0.5) == (i % 16, "occupied_uniform")
+        cell, branch = C.choose_cell(20261126, i, 1, "tracked", occ, i % 16, 0.5)
+        assert cell == i % 16 and branch in ("followed", "followed_only_occupied")
+
+
+def test_absent_draws_cover_every_cell():
+    """Absent draws reach all 16 cells over 400 indices, in either mode, and are spread evenly.
+
+    Each cell's share must lie within ``N_BINOMIAL_SIGMA`` binomial standard
+    deviations of 1/16, ``4 * sqrt((1/16)(15/16) / 400) = 0.048``.
+    """
+    empty = np.zeros((4, 4), bool)
+    cells = [C.choose_cell(20261126, i, 0, "ground_stabilized", empty, -1, 0.5) for i in range(400)]
+    tracked = [C.choose_cell(20261126, i, 0, "tracked", empty, -1, 0.5) for i in range(400)]
+    assert [c for c, _ in cells] == [c for c, _ in tracked]
+    assert {b for _, b in cells} == {"absent_uniform"}
+    flat = [c for c, _ in cells]
+    assert set(flat) == set(range(16))
+    bound = N_BINOMIAL_SIGMA * math.sqrt((1 / 16) * (15 / 16) / 400)
+    for c in range(16):
+        assert abs(flat.count(c) / 400 - 1 / 16) <= bound
+
+
+def test_followed_target_without_truth_takes_the_ground_rule():
+    """A target-following present scene whose followed target has no ground-truth voxel is drawn as a ground-stabilized
+    one."""
+    occ = np.zeros(16, bool)
+    occ[[1, 4, 14]] = True
+    occ = occ.reshape(4, 4)
+    for i in range(50):
+        g = C.choose_cell(20261126, i, 1, "ground_stabilized", occ, -1, 0.5)
+        t = C.choose_cell(20261126, i, 1, "tracked", occ, -1, 0.5)
+        assert t == (g[0], "occupied_uniform_followed_unseen")
+
+
+def test_probability_zero_and_one():
+    """At probability 1 the followed cell is always chosen; at 0 never while another occupied cell exists."""
+    occ = np.ones((2, 2), bool)
+    for i in range(100):
+        assert C.choose_cell(1, i, 1, "tracked", occ, 2, 1.0) == (2, "followed")
+        cell, branch = C.choose_cell(1, i, 1, "tracked", occ, 2, 0.0)
+        assert branch == "other_occupied" and cell != 2
+
+
+def test_followed_target_cell_is_the_majority_cell_with_ties_to_the_lowest():
+    """The followed target's cell holds most of its own ground-truth entries; a tie goes to the lowest flat index."""
+    def rec(followed, ys, xs, ks):
+        return {"followed_target": np.asarray(followed), "truth_y": np.asarray(ys), "truth_x": np.asarray(xs),
+                "truth_target": np.asarray(ks, dtype=np.int16)}
+    # Target 0: two voxels in cell 0 (row 0, col 0), three in cell 1 (row 0, col 1); target 1 (not
+    # followed) has five in cell 3 and must not count.
+    r = rec(0, [1, 2, 1, 2, 3, 40, 40, 40, 40, 40], [1, 2, 40, 41, 42, 40, 41, 42, 43, 44],
+            [0, 0, 0, 0, 0, 1, 1, 1, 1, 1])
+    assert C.followed_target_cell(r, 2, 32) == 1
+    # A tie between cell 3 and cell 2: the lower, 2.
+    r = rec(0, [40, 41, 40, 41], [40, 41, 1, 2], [0, 0, 0, 0])
+    assert C.followed_target_cell(r, 2, 32) == 2
+    assert C.followed_target_cell(rec(-1, [1], [1], [0]), 2, 32) == -1
+    assert C.followed_target_cell(rec(2, [1], [1], [0]), 2, 32) == -1
+
+
+def test_cell_occupancy_is_target_chip_occ_rule():
+    """A cell is occupied when the mask is nonzero in it in any frame."""
+    mask = np.zeros((4, 64, 64), np.uint8)
+    mask[3, 40, 5] = 255
+    mask[0, 63, 63] = 255
+    occ = C.cell_occupancy(mask, 2, 32)
+    np.testing.assert_array_equal(occ, [[False, False], [True, True]])
+    with pytest.raises(ValueError, match="mask must be"):
+        C.cell_occupancy(mask, 4, 32)
+
+
+def test_choose_cell_refuses_inconsistent_inputs():
+    """An absent scene with ground truth, a present scene without, a bad mode or label, or an unoccupied followed cell."""
+    empty, full = np.zeros((2, 2), bool), np.ones((2, 2), bool)
+    with pytest.raises(ValueError, match="absent but cells"):
+        C.choose_cell(1, 0, 0, "tracked", full, -1, 0.5)
+    with pytest.raises(ValueError, match="no cell holds"):
+        C.choose_cell(1, 0, 1, "tracked", empty, -1, 0.5)
+    with pytest.raises(ValueError, match="mode must be"):
+        C.choose_cell(1, 0, 1, "stabilized", full, -1, 0.5)
+    with pytest.raises(ValueError, match="label must be"):
+        C.choose_cell(1, 0, 2, "tracked", full, -1, 0.5)
+    occ = np.array([[True, False], [False, False]])
+    with pytest.raises(ValueError, match="followed cell 3"):
+        C.choose_cell(1, 0, 1, "tracked", occ, 3, 0.5)
+    with pytest.raises(ValueError, match="chip index"):
+        C.cell_draws(1, -1)
+
+
+# ---------------------------------------------------------------------------
+# Config
+# ---------------------------------------------------------------------------
+
+def test_config_refuses_a_missing_key():
+    """A config without ``followed_cell_probability`` raises and names it."""
+    d = _small_chip_dict()
+    del d["followed_cell_probability"]
+    with pytest.raises(ConfigError, match="followed_cell_probability"):
+        C.chip_config_from_dict(d)
+
+
+def test_config_refuses_an_unknown_key():
+    """A config with a key the cutter does not know raises and names it."""
+    with pytest.raises(ConfigError, match="chip_size"):
+        C.chip_config_from_dict(_small_chip_dict(chip_size=32))
+
+
+@pytest.mark.parametrize("p", [-0.1, 1.5, float("nan"), True, "0.5"])
+def test_config_refuses_a_probability_outside_zero_one(p):
+    """A followed-cell probability outside [0, 1], or not a number, raises and names the key."""
+    with pytest.raises(ConfigError, match="followed_cell_probability"):
+        _small_chip_config(followed_cell_probability=p)
+
+
+@pytest.mark.parametrize("key,value", [("chip_seed", -1), ("cells_per_side", 0), ("chip_px", 2.5),
+                                       ("dataset", ""), ("source_dataset", "a/b")])
+def test_config_refuses_bad_values(key, value):
+    """Each other key refuses a value outside its meaning and names the key."""
+    with pytest.raises(ConfigError, match=key):
+        _small_chip_config(**{key: value})
+
+
+def test_grid_not_matching_the_scene_is_refused(sets, tmp_path):
+    """A grid that does not tile the scene raises at cut time, naming the grid and the scene's size."""
+    src, _ = sets["ground"]
+    with pytest.raises(ConfigError, match=r"cells_per_side 4 \* chip_px 32 = 128 px .* 64 x 64"):
+        C.cut_chip(_small_chip_config(cells_per_side=4), 0, src, tmp_path / "out")
+    with pytest.raises(ConfigError, match="= 48 px"):
+        C.check_grid(_small_chip_config(chip_px=24), 64, 64)
+    C.check_grid(_small_chip_config(), 64, 64)
+
+
+def test_scene_of_another_dataset_is_refused(sets, tmp_path):
+    """A scene whose record names a dataset other than ``source_dataset`` is refused, naming both."""
+    src, _ = sets["ground"]
+    with pytest.raises(ConfigError, match="'layered_test'.*'other_set'"):
+        C.cut_chip(_small_chip_config(source_dataset="other_set"), 0, src, tmp_path / "out")
+
+
+def test_missing_scene_is_refused(sets, tmp_path):
+    """An index with no scene record in the source raises and names it."""
+    src, _ = sets["ground"]
+    with pytest.raises(FileNotFoundError, match="scene 99"):
+        C.cut_chip(_small_chip_config(), 99, src, tmp_path / "out")
+
+
+def test_shipped_config_loads_and_tiles_the_512_scene():
+    """The shipped chip config loads, names the 512 v2 set, and its grid tiles that set's frame."""
+    cfg = C.load_chip_config(SHIPPED_CHIP_YAML)
+    scene_cfg = load_config(MAIN_YAML)
+    assert cfg.source_dataset == scene_cfg.dataset == "layered_v2_512x512x64"
+    assert cfg.dataset == "layered_v2_128x128x64"
+    assert (cfg.chip_seed, cfg.followed_cell_probability) == (20261126, 0.5)
+    assert cfg.chip_seed != scene_cfg.dataset_seed
+    C.check_grid(cfg, *scene_cfg.image_size)
+
+
+def test_shipped_config_grid_is_system_evals():
+    """The shipped grid is the one ``localizer.pipeline.system_eval`` cuts a scene into (``NCHIP``, ``CHIP_IN``)."""
+    pytest.importorskip("torch")
+    system_eval = pytest.importorskip("localizer.pipeline.system_eval")
+    cfg = C.load_chip_config(SHIPPED_CHIP_YAML)
+    assert (cfg.cells_per_side, cfg.chip_px) == (system_eval.NCHIP, system_eval.CHIP_IN)
+
+
+# ---------------------------------------------------------------------------
+# Command line and scorer
+# ---------------------------------------------------------------------------
+
+def test_main_writes_the_run_record_and_one_log_line_per_chip(sets):
+    """The run folder holds the run record and one JSON line per chip; resume cuts nothing again."""
+    run_dir = sets["run_dir"]
+    rec = json.loads((run_dir / "run_record.json").read_text())
+    assert rec["config_resolved"] == _small_chip_dict()
+    lines = [json.loads(x) for x in (run_dir / "chip_log.jsonl").read_text().splitlines()]
+    assert sorted(x["idx"] for x in lines) == list(range(N_SCENES))
+    src, dst = sets["tracked"]
+    before = _files_sha(dst)
+    C.main(["--config", str(sets["chip_yaml"]), "--source-dir", str(src), "--out-dir", str(dst),
+            "--run-dir", str(run_dir), "--resume"])
+    assert len((run_dir / "chip_log.jsonl").read_text().splitlines()) == N_SCENES
+    assert _files_sha(dst) == before
+
+
+def test_main_refuses_more_workers_than_the_affinity_mask(sets, tmp_path):
+    """Asking for one worker more than this process may run on is refused (whatever the host's count)."""
+    src, _ = sets["ground"]
+    n = len(os.sched_getaffinity(0))
+    with pytest.raises(SystemExit, match="--workers"):
+        C.main(["--config", str(sets["chip_yaml"]), "--source-dir", str(src), "--out-dir", str(tmp_path / "o"),
+                "--workers", str(n + 1)])
+
+
+def test_scorer_counts_the_fixture(sets, tmp_path):
+    """The scorer's counts, shares and crop check agree with the chip records."""
+    spec = importlib.util.spec_from_file_location("score_layered_chips",
+                                                  REPO / "scripts" / "data" / "score_layered_chips.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    src, dst = sets["tracked"]
+    out = tmp_path / "chip_scores.json"
+    mod.main(["--chip-dir", str(dst), "--source-dir", str(src), "--out", str(out)])
+    res = json.loads(out.read_text())
+    recs = [L.load_scene_record(p) for p in sorted((dst / "scene_meta").glob("*.npz"))]
+    present = [r for r in recs if int(r["label"]) == 1]
+    assert res["n_chips"] == N_SCENES and res["by_label"] == {"0": 2, "1": 6}
+    assert res["by_mode"] == {"tracked": N_SCENES}
+    assert res["equals_crop"] == {"count": N_SCENES, "n": N_SCENES, "all": True, "failed_idx": []}
+    assert sum(res["cell_branches"].values()) == N_SCENES
+    assert res["cell_branches"]["absent_uniform"] == 2
+    voxels = sorted(int(r["n_truth_voxels"]) for r in present)
+    assert sorted(x["n_truth_voxels"] for x in res["per_present_chip"]) == voxels
+    assert res["present"]["truth_voxels"]["all"]["min"] == voxels[0]
+    assert res["present"]["truth_voxels"]["all"]["max"] == voxels[-1]
+    held = res["tracked_present_holds_followed"]["all"]
+    assert (held["count"], held["n"]) == (sum(bool(r["holds_followed"]) for r in present), 6)
+
+
+def _write_sha256_list(folder: Path, out: Path) -> Path:
+    """Write a ``sha256sum``-style list of every file under the four folders of a layered set."""
+    lines = []
+    for d in ("data_all", "label_msk", "scene_meta", "pointing"):
+        for p in sorted((folder / d).glob("*")):
+            lines.append(f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {d}/{p.name}")
+    out.write_text("\n".join(lines) + "\n")
+    return out
+
+
+def _build_metadata_module():
+    """Load ``scripts/data/build_metadata.py`` as a module."""
+    spec = importlib.util.spec_from_file_location("build_metadata", REPO / "scripts" / "data" / "build_metadata.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_build_metadata_records_the_tracked_scenes_and_their_chips(sets, tmp_path, monkeypatch):
+    """The record builder counts scenes by mode, label and layers and chips by label, mode and branch.
+
+    It reads the four files of each scene and chip, checks them against a
+    full sha256 list, and refuses a list that leaves a file out.
+    """
+    mod = _build_metadata_module()
+    src, dst = sets["tracked"]
+    scene_yaml = write_yaml(tmp_path / "scenes.yaml", small_dict(
+        tracking__tracked_probability=1.0, render__field_period_px=TRACKED_SMALL_PERIOD_PX, n_scenes=N_SCENES))
+    scene_sums = _write_sha256_list(src, tmp_path / "SUMS_scenes")
+    chip_sums = _write_sha256_list(dst, tmp_path / "SUMS_chips")
+    first_volume = scene_sums.read_text().splitlines()[0].split("  ")
+    scene_out, chip_out = tmp_path / "scenes.json", tmp_path / "chips.json"
+    monkeypatch.setattr("sys.argv", [
+        "build_metadata.py", "--layered", "--config", str(scene_yaml), "--data_root", str(src),
+        "--dataset_name", "layered_test", "--config_commit", "c", "--generator_commit", "c",
+        "--sha256_list", str(scene_sums), "--spot_hash", f"{first_volume[1]}={first_volume[0][:16]}",
+        "--spot_check_n", "4", "--out", str(scene_out)])
+    mod.main()
+    monkeypatch.setattr("sys.argv", [
+        "build_metadata.py", "--layered_chips", "--config", str(sets["chip_yaml"]), "--data_root", str(dst),
+        "--source_root", str(src), "--dataset_name", "layered_test_chips", "--config_commit", "c",
+        "--generator_commit", "c", "--sha256_list", str(chip_sums), "--out", str(chip_out)])
+    mod.main()
+    scenes, chips = json.loads(scene_out.read_text()), json.loads(chip_out.read_text())
+
+    recs = [L.load_scene_record(p) for p in sorted((src / "scene_meta").glob("*.npz"))]
+    assert scenes["file_bytes"]["files"] == 4 * N_SCENES and scenes["sha256_list"]["lines"] == 4 * N_SCENES
+    by_mode = scenes["counts_by_mode_label_layers"]
+    assert set(by_mode) == {"tracked"} and by_mode["tracked"]["total"] == N_SCENES
+    assert by_mode["tracked"]["present"]["total"] == 6 and by_mode["tracked"]["absent"]["total"] == 2
+    for lab_name, lab in (("present", 1), ("absent", 0)):
+        want: dict[str, int] = {}
+        for r in recs:
+            if int(r["label"]) == lab:
+                want[str(int(r["n_layers"]))] = want.get(str(int(r["n_layers"])), 0) + 1
+        got = {k: v for k, v in by_mode["tracked"][lab_name].items() if k != "total"}
+        assert got == want
+    assert scenes["follow_fallback_scenes"] == sum(bool(r["follow_fallback"]) for r in recs)
+
+    chip_recs = [L.load_scene_record(p) for p in sorted((dst / "scene_meta").glob("*.npz"))]
+    assert chips["total_chips"] == N_SCENES and chips["file_bytes"]["files"] == 4 * N_SCENES
+    assert chips["present_absent_split"] == {"present_count": 6, "absent_count": 2,
+                                             "rule": "a chip's label is its source scene's (spec_0003 D8)"}
+    assert chips["counts_by_label_mode_layers"]["present"]["tracked"]["total"] == 6
+    assert sum(chips["counts_by_cell_branch"].values()) == N_SCENES
+    assert chips["tracked_present_chips"] == 6
+    assert chips["tracked_present_chips_holding_followed"] == sum(
+        bool(r["holds_followed"]) for r in chip_recs if int(r["label"]) == 1)
+    present_voxels = sorted(int(r["n_truth_voxels"]) for r in chip_recs if int(r["label"]) == 1)
+    assert chips["truth_voxels_per_present_chip"]["min"] == present_voxels[0]
+    assert chips["truth_voxels_per_present_chip"]["max"] == present_voxels[-1]
+
+    short = tmp_path / "SUMS_short"
+    short.write_text("".join(scene_sums.read_text().splitlines(keepends=True)[1:]))
+    monkeypatch.setattr("sys.argv", [
+        "build_metadata.py", "--layered", "--config", str(scene_yaml), "--data_root", str(src),
+        "--dataset_name", "layered_test", "--config_commit", "c", "--generator_commit", "c",
+        "--sha256_list", str(short), "--out", str(tmp_path / "x.json")])
+    with pytest.raises(AssertionError, match="sha256 list does not match"):
+        mod.main()

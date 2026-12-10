@@ -1,7 +1,7 @@
-"""Stage 1 v0 / v0.5 / v0.6 segmenter classes and factories.
+"""Stage 1 region-proposal model classes and factories, v0, v0.5, v0.6, v0.7, and v0.8.
 
 v0 (this module) implements the four-variant bottleneck sweep per
-``documents/history/specs/stage1_v0_design.md`` §3. All four variants share an
+``Specs/history/stage1_v0_design.md`` §3. All four variants share an
 identical encoder, decoder (except for ``up4`` in-channels), and output
 head; they differ only in the bottleneck block:
 
@@ -19,23 +19,41 @@ The ``DoubleConv3D`` building block is reused verbatim from
 ``localizer.common.blocks``.
 
 This module also hosts the v0.5 temporal-axis variant sweep per
-``documents/history/specs/stage1_v0_5_design.md`` §6: a ``build_segmenter_v0_5``
+``Specs/history/stage1_v0_5_design.md`` §6: a ``build_segmenter_v0_5``
 factory that dispatches on ``temporal_variant`` and a sibling
-``TemporalVariantSegmenter3D`` class for the three non-baseline arms
-(wide_t_kernel, delayed_t_pool, dilated_t). The factory returns
+``TemporalVariantSegmenter3D`` class for the three non-baseline variants
+(the record's "arms": wide_t_kernel, delayed_t_pool, dilated_t). The factory returns
 ``PureConvSegmenter3D`` directly for ``temporal_variant="baseline"``,
-guaranteeing literal bit-identity with v0 for Arm 1.
+guaranteeing literal bit-identity with v0 for Variant 1.
 
-v0.6 adds the four-arm SSM existence-proof sweep per
-``documents/history/specs/stage1_v0_6_design.md`` §3: a
+v0.6 adds the four-variant SSM existence-proof sweep per
+``Specs/history/stage1_v0_6_design.md`` §3: a
 ``build_segmenter_v0_6`` factory that dispatches on ``arm`` to one of
-four classes. Arms 1 and 2 reuse the v0/v0.5 CNN encoder structure
+four classes. Variants 1 and 2 reuse the v0/v0.5 CNN encoder structure
 (Variant D bottleneck) and insert a single ``TemporalMambaBlock`` after
-``down1``; Arm 1 keeps the full U-Net decoder, Arm 2 replaces it with a
-low-resolution head. Arms 3 and 4 are pure-Mamba with a patchify
-encoder of ``TokenMambaBlock``s; Arm 3 has a symmetric token-split
-decoder + ConvTranspose unpatchify, Arm 4 has a small low-resolution
+``down2``; Variant 1 keeps the full U-Net decoder, Variant 2 replaces it with a
+low-resolution head. Variants 3 and 4 are pure-Mamba with a patchify
+encoder of ``TokenMambaBlock``s; Variant 3 has a symmetric token-split
+decoder + ConvTranspose unpatchify, Variant 4 has a small low-resolution
 head. All v0.6 classes are additive — v0 and v0.5 paths are unchanged.
+
+v0.7 adds ``build_segmenter_v0_7``, which dispatches on ``arm`` (2 or 4) to two
+classes. ``Stage1V07Arm2CnnMambaLowRes`` is the v0.6 Variant 2 with a head whose
+output shape is computed from the input shape and a ``pool_factor``
+(``_v07_low_res_target_shape``), an optional stride-(1, 2, 2) stem in place of
+``down1`` (``stem_stride=2``, ``_Stage1V07StridedStem``), and a ``padding_mode`` for
+its encoder convolutions. ``Stage1V07Arm4PureMambaLowRes`` is the v0.6 Variant 4
+with a selectable bidirectional fusion (``fusion``: sum or concat-then-project) and
+an override of the Mamba ``dt`` initialization (``dt_init_std``).
+
+v0.8 adds ``build_segmenter_v0_8``, which dispatches on ``arm`` (2 or 4) to
+``Stage1V08Arm2CnnMambaLowRes`` and ``Stage1V08Arm4PureMambaLowRes``, each its v0.7
+counterpart with optional gradient checkpointing in training
+(``gradient_checkpoint``: the ``down1`` to ``down4`` blocks of Variant 2; the patch
+embedding and the token-Mamba blocks of Variant 4). The v0.8 Variant 4 head computes
+its output shape from the input shape and a ``pool_factor``, as the Variant 2 heads
+do. The v0.8 Variant 2 takes ``stem_stride`` (1 or 2) and has no ``padding_mode``.
+The v0.6 factory, ``build_segmenter_v0_6``, is the last definition of the module.
 """
 
 from __future__ import annotations
@@ -189,8 +207,8 @@ class _DoubleConv3D_v0_5(nn.Module):
 class TemporalVariantSegmenter3D(nn.Module):
     """3D U-Net segmenter parameterized on the encoder temporal axis.
 
-    Implements the three non-baseline v0.5 arms per
-    ``documents/history/specs/stage1_v0_5_design.md`` §2 and §6:
+    Implements the three non-baseline v0.5 variants per
+    ``Specs/history/stage1_v0_5_design.md`` §2 and §6:
 
     * ``wide_t_kernel`` — all encoder convs use temporal kernel 5
       (5×3×3); pools unchanged at 2×2×2.
@@ -204,14 +222,14 @@ class TemporalVariantSegmenter3D(nn.Module):
       activation memory); stages 1-2 unchanged. Pools 2×2×2.
 
     The bottleneck is held at Variant D (``nn.Identity()``,
-    ``bot_out = c4 = nfeats * 8``) across all three non-baseline arms
+    ``bot_out = c4 = nfeats * 8``) across all three non-baseline variants
     per design §2.5. Decoder convs are the standard
     ``DoubleConv3D(3×3×3)`` — temporal integration is an encoder concern
     per §2.2.
 
     The ``temporal_variant="baseline"`` value is NOT a valid argument
     here — the v0.5 factory dispatches that case to
-    ``PureConvSegmenter3D`` directly so Arm 1 is literally the v0
+    ``PureConvSegmenter3D`` directly so Variant 1 is literally the v0
     model.
 
     Args:
@@ -232,7 +250,7 @@ class TemporalVariantSegmenter3D(nn.Module):
         if temporal_variant == "baseline":
             raise ValueError(
                 "TemporalVariantSegmenter3D does not implement the "
-                "baseline arm; use build_segmenter_v0_5(temporal_variant="
+                "baseline variant; use build_segmenter_v0_5(temporal_variant="
                 "'baseline', ...) which dispatches to PureConvSegmenter3D."
             )
         self.temporal_variant = temporal_variant
@@ -270,7 +288,7 @@ class TemporalVariantSegmenter3D(nn.Module):
         )
         self.pool4 = nn.MaxPool3d(2)
 
-        # Variant D bottleneck (identity) across all v0.5 arms.
+        # Variant D bottleneck (identity) across all v0.5 variants.
         self.bottleneck = nn.Identity()
         bot_out = c4
 
@@ -318,11 +336,11 @@ def build_segmenter_v0_5(
 ) -> nn.Module:
     """Factory for the Stage 1 v0.5 temporal-axis variant sweep.
 
-    Per ``documents/history/specs/stage1_v0_5_design.md`` §6: dispatch on
-    ``temporal_variant`` to either the v0 ``PureConvSegmenter3D`` (Arm 1)
-    or the sibling ``TemporalVariantSegmenter3D`` (Arms 2-4). The
+    Per ``Specs/history/stage1_v0_5_design.md`` §6: dispatch on
+    ``temporal_variant`` to either the v0 ``PureConvSegmenter3D`` (Variant 1)
+    or the sibling ``TemporalVariantSegmenter3D`` (Variants 2-4). The
     baseline branch returns ``PureConvSegmenter3D`` *directly* — no
-    wrapping — so Arm 1 is literally the v0 model, with the same class,
+    wrapping — so Variant 1 is literally the v0 model, with the same class,
     the same parameter initialization, and the same state-dict keys.
 
     Args:
@@ -330,7 +348,7 @@ def build_segmenter_v0_5(
             ``"delayed_t_pool"``, ``"dilated_t"``.
         bottleneck_variant: Used only when ``temporal_variant=="baseline"``;
             passed through to ``PureConvSegmenter3D``. For the
-            non-baseline arms the bottleneck is held at Variant D per
+            non-baseline variants the bottleneck is held at Variant D per
             §2.5 and this argument is ignored.
         nfeats: Number of initial encoder channels.
 
@@ -355,8 +373,8 @@ def build_segmenter_v0_5(
 # --------------------------------------------------------------------------
 # v0.6 SSM existence-proof sweep classes + factory.
 #
-# All four classes accept (B, 1, 64, 128, 128) input. Arms 1 and 3
-# produce (B, 1, 64, 128, 128) logits; Arms 2 and 4 produce
+# All four classes accept (B, 1, 64, 128, 128) input. Variants 1 and 3
+# produce (B, 1, 64, 128, 128) logits; Variants 2 and 4 produce
 # (B, 1, 32, 32, 32) logits supervised on a max-pooled mask per design
 # §3.3, §3.6.
 # --------------------------------------------------------------------------
@@ -366,7 +384,7 @@ _VALID_V0_6_ARMS = (1, 2, 3, 4)
 
 
 class Stage1V06Arm1CnnMambaUnet(nn.Module):
-    """Arm 1 — CNN+Mamba U-Net (full-resolution decoder) per §3.2.
+    """Variant 1 — CNN+Mamba U-Net (full-resolution decoder) per §3.2.
 
     Variant D encoder (identity bottleneck) from ``PureConvSegmenter3D``
     with a single ``TemporalMambaBlock`` inserted between ``down2`` and
@@ -435,9 +453,9 @@ class Stage1V06Arm1CnnMambaUnet(nn.Module):
 
 
 class Stage1V06Arm2CnnMambaLowRes(nn.Module):
-    """Arm 2 — CNN+Mamba encoder + low-resolution head per §3.3.
+    """Variant 2 — CNN+Mamba encoder + low-resolution head per §3.3.
 
-    Same encoder as Arm 1 (Variant D with one ``TemporalMambaBlock``
+    Same encoder as Variant 1 (Variant D with one ``TemporalMambaBlock``
     after ``down2`` per the amended §3.2 — see §11.12 for the
     stage-1 → stage-2 move), tapped at ``down4``'s output
     ``(B, c4=256, 8, 16, 16)``. A 1x1x1 conv reduces to a single
@@ -480,7 +498,7 @@ class Stage1V06Arm2CnnMambaLowRes(nn.Module):
 
 
 class _Stage1V06PureMambaEncoder(nn.Module):
-    """Shared pure-Mamba encoder used by Arms 3 and 4 per §3.4.
+    """Shared pure-Mamba encoder used by Variants 3 and 4 per §3.4.
 
     Patch-embeds the input to ``(B, 16, 32, 32, C_emb)`` channels-last
     tokens, then runs three encoder stages of
@@ -538,7 +556,7 @@ class _Stage1V06PureMambaEncoder(nn.Module):
 
 
 class Stage1V06Arm3PureMambaUnet(nn.Module):
-    """Arm 3 — pure-Mamba U-Net per §3.4.
+    """Variant 3 — pure-Mamba U-Net per §3.4.
 
     Patchify-based encoder of ``TokenMambaBlock`` stages with
     spatial-only ``(1, 2, 2)`` token-merging, mirror-symmetric decoder
@@ -611,9 +629,9 @@ class Stage1V06Arm3PureMambaUnet(nn.Module):
 
 
 class Stage1V06Arm4PureMambaLowRes(nn.Module):
-    """Arm 4 — pure-Mamba encoder + low-resolution head per §3.6.
+    """Variant 4 — pure-Mamba encoder + low-resolution head per §3.6.
 
-    Reuses Arm 3's encoder through the bottleneck ``TokenMambaBlock``.
+    Reuses Variant 3's encoder through the bottleneck ``TokenMambaBlock``.
     The head is two ``TokenSplit3D``s with asymmetric channel factors
     (512 -> 128 then 128 -> 64), a per-token ``Linear(64, 1)``, and
     trilinear interpolation to the supervised low-resolution
@@ -660,16 +678,16 @@ class Stage1V06Arm4PureMambaLowRes(nn.Module):
 
 
 # --------------------------------------------------------------------------
-# v0.7 classes + factory per ``documents/history/specs/stage1_v0_7_design.md``.
+# v0.7 classes + factory per ``Specs/history/stage1_v0_7_design.md``.
 #
 # Two new model classes (additive — v0.6 classes are untouched):
 #
-# * ``Stage1V07Arm2CnnMambaLowRes`` — Arm 2 with the §3.3 head fix that
+# * ``Stage1V07Arm2CnnMambaLowRes`` — Variant 2 with the §3.3 head fix that
 #   makes the head output shape track ``MoverDataset._LOW_RES_POOL =
 #   (2, 4, 4)`` from the input shape, plus the optional ``stem_stride``
 #   flag that swaps ``down1`` for a stride-(1, 2, 2) stem per §3.4.
-# * ``Stage1V07Arm4PureMambaLowRes`` — Arm 4 with ``fusion`` selecting
-#   ``"sum"`` (v0.6 baseline) or ``"concat_proj"`` (arm B fusion
+# * ``Stage1V07Arm4PureMambaLowRes`` — Variant 4 with ``fusion`` selecting
+#   ``"sum"`` (v0.6 baseline) or ``"concat_proj"`` (condition B fusion
 #   variant) and an optional ``dt_init_std`` Mamba override per §5.3.
 #
 # The ``_Stage1V07StridedStem`` helper localizes the §3.4 modification
@@ -688,7 +706,7 @@ class _Stage1V07StridedStem(nn.Module):
     followed by a same-resolution Conv3d + BN + ReLU pair matching the
     ``DoubleConv3D`` two-conv pattern. The full-resolution input
     ``(B, 1, T, H, W)`` is mapped to ``(B, out_ch, T, H/2, W/2)`` at the
-    output of this block — half-spatial — so the rest of the v0.6 Arm 2
+    output of this block — half-spatial — so the rest of the v0.6 Variant 2
     encoder runs on the smaller activation footprint and brings the
     1024² VRAM into a 128 GB unified-memory GPU's budget. See v0.7 §3.4.
     """
@@ -718,7 +736,7 @@ def _v07_low_res_target_shape(
     x_shape: torch.Size | tuple,
     pool_factor: tuple[int, int, int] = (2, 4, 4),
 ) -> tuple[int, int, int]:
-    """Compute the v0.7 Arm 2 head target shape from the input shape.
+    """Compute the v0.7 Variant 2 head target shape from the input shape.
 
     Tracks ``MoverDataset.low_res_pool`` per design §3.3 — head output
     is ``(T // pt, H // ph, W // pw)`` for any input ``(B, 1, T, H, W)``
@@ -750,7 +768,7 @@ def _v07_low_res_target_shape(
 
 
 class Stage1V07Arm2CnnMambaLowRes(nn.Module):
-    """v0.7 Arm 2 — CNN+Mamba encoder + resolution-invariant low-res head.
+    """v0.7 Variant 2 — CNN+Mamba encoder + resolution-invariant low-res head.
 
     Differences from ``Stage1V06Arm2CnnMambaLowRes`` (per v0.7 §3.3, §3.4):
 
@@ -767,18 +785,19 @@ class Stage1V07Arm2CnnMambaLowRes(nn.Module):
     Args:
         nfeats: Initial encoder channel count. Default 32.
         stem_stride: 1 (v0.6-compatible) or 2 (1024² VRAM mitigation).
-        dt_init_std: Accepted but ignored — Arm 2 uses
+        dt_init_std: Accepted but ignored — Variant 2 uses
             ``TemporalMambaBlock`` which was stable in v0.6 with Mamba
             defaults. The argument is accepted for trainer-side
-            uniformity with the Arm 4 plumbing. See v0.7 §5.3 note.
+            uniformity with the Variant 4 plumbing. See v0.7 §5.3 note.
         pool_factor: Head ``F.interpolate`` ``(pt, ph, pw)`` pool factor
             tracking ``MoverDataset.low_res_pool``. Default ``(2, 4, 4)``
             preserves v0.7 behavior bit-identically. v0.9 §5.2.
         padding_mode: ``Conv3d`` padding mode threaded through every
             encoder conv (down1..down4 + the strided stem). Default
             ``'zeros'`` preserves v0.6/v0.7/v0.8 behavior bit-identically;
-            the 512 gate-precision ladder (§4.2) passes ``'replicate'`` to
-            remove the zero-padding perimeter flood (the head is a 1x1x1
+            the 512 precision ladder of the Stage 1 region-proposal model
+            (§4.2) passes ``'replicate'`` to remove the high false-positive
+            rate along the zero-padded perimeter (the head is a 1x1x1
             conv with no padding, so it is unaffected).
     """
 
@@ -841,13 +860,13 @@ class _Stage1V07PureMambaEncoder(nn.Module):
     Identical structure (patch embed -> 3 [block + skip + merge] stages
     + bottleneck block) but uses either ``TokenMambaBlockV07``
     (sum fusion + dt_init_std) or ``TokenMambaBlockConcatFusion``
-    (concat-then-project fusion + dt_init_std) per the v0.7 arm
+    (concat-then-project fusion + dt_init_std) per the v0.7 condition
     assignment. Threads ``dt_init_std`` into every Mamba sub-module.
 
     Args:
         embed_dim: Initial token embedding dimension ``C_emb``. Default 64.
         patch_size: Patch embed kernel/stride. Default ``(4, 4, 4)``.
-        fusion: ``"sum"`` (arm A) or ``"concat_proj"`` (arm B).
+        fusion: ``"sum"`` (condition A) or ``"concat_proj"`` (condition B).
         dt_init_std: Mamba ``dt`` init std override (forwarded to every
             block). ``None`` preserves Mamba defaults.
     """
@@ -907,26 +926,26 @@ class _Stage1V07PureMambaEncoder(nn.Module):
 
 
 class Stage1V07Arm4PureMambaLowRes(nn.Module):
-    """v0.7 Arm 4 — pure-Mamba encoder + low-resolution head with selectable
+    """v0.7 Variant 4 — pure-Mamba encoder + low-resolution head with selectable
     bidirectional fusion (sum vs concat-then-project) and Mamba
     ``dt_init_std`` override per v0.7 §3.2 / §5.3.
 
     Encoder is ``_Stage1V07PureMambaEncoder`` (same structure as v0.6
     but parameterized on ``fusion`` and ``dt_init_std``). Head is
-    identical to v0.6 Arm 4: two ``TokenSplit3D``s (512 -> 128 then
+    identical to v0.6 Variant 4: two ``TokenSplit3D``s (512 -> 128 then
     128 -> 64), per-token ``Linear(64, 1)``, then trilinear interpolation
     to the supervised low-resolution ``(32, 32, 32)`` grid.
 
-    The supervision target for Arm 4 in v0.7 is the slow_swarm 128²
-    dataset (arms A and B); the head's hardcoded ``(32, 32, 32)``
-    interpolate is correct for that resolution. (Arm 4 is *not* an
-    Arm 2-class scale-up candidate in v0.7 — pure-Mamba at 1024² is
+    The supervision target for Variant 4 in v0.7 is the slow_swarm 128²
+    dataset (conditions A and B); the head's hardcoded ``(32, 32, 32)``
+    interpolate is correct for that resolution. (Variant 4 is *not* a
+    Variant 2-class scale-up candidate in v0.7 — pure-Mamba at 1024² is
     a v0.8 question per §10.)
 
     Args:
         embed_dim: Initial token embedding dimension ``C_emb``. Default 64.
         patch_size: Patch embed kernel/stride. Default ``(4, 4, 4)``.
-        fusion: ``"sum"`` (arm A) or ``"concat_proj"`` (arm B).
+        fusion: ``"sum"`` (condition A) or ``"concat_proj"`` (condition B).
         dt_init_std: Mamba ``dt`` init std override. ``None`` preserves
             Mamba defaults.
     """
@@ -984,28 +1003,29 @@ def build_segmenter_v0_7(
     * ``arm=4`` -> ``Stage1V07Arm4PureMambaLowRes`` (sum vs concat
       fusion). Honors ``fusion``; ignores ``stem_stride``.
 
-    ``dt_init_std`` is forwarded to all Mamba blocks. For Arm 2 it is
-    accepted but ignored (Arm 2 uses ``TemporalMambaBlock`` which is
+    ``dt_init_std`` is forwarded to all Mamba blocks. For Variant 2 it is
+    accepted but ignored (Variant 2 uses ``TemporalMambaBlock`` which is
     stable at Mamba defaults).
 
     Args:
-        arm: 2 or 4. Other arms (1 = full-res CNN+Mamba U-Net; 3 =
+        arm: 2 or 4. Other variants (1 = full-res CNN+Mamba U-Net; 3 =
             pure-Mamba U-Net) are not part of the v0.7 sweep.
-        nfeats: CNN encoder channel count for Arm 2. Ignored for Arm 4.
-        fusion: "sum" (v0.6 default) or "concat_proj" (arm B).
-            Ignored for Arm 2.
-        stem_stride: 1 (default) or 2 (Arm 2 1024² VRAM mitigation).
-            Ignored for Arm 4.
+        nfeats: CNN encoder channel count for Variant 2. Ignored for Variant 4.
+        fusion: "sum" (v0.6 default) or "concat_proj" (condition B).
+            Ignored for Variant 2.
+        stem_stride: 1 (default) or 2 (Variant 2 1024² VRAM mitigation).
+            Ignored for Variant 4.
         dt_init_std: Mamba ``dt`` init std override. ``None`` preserves
             library defaults.
-        padding_mode: ``Conv3d`` padding mode for the Arm 2 encoder convs.
+        padding_mode: ``Conv3d`` padding mode for the Variant 2 encoder convs.
             Default ``'zeros'`` preserves prior behavior; ``'replicate'``
-            is the 512 gate-precision ladder border fix (§4.2). Ignored
-            for Arm 4 (pure-Mamba has no spatial-padding perimeter flood).
+            is the 512 Stage 1 precision ladder border fix (§4.2). Ignored
+            for Variant 4 (pure-Mamba has no spatial padding, so no high
+            false-positive rate along the perimeter).
 
     Returns:
         An ``nn.Module``. Accepts the resolution implied by the chosen
-        arm: Arm 2 is resolution-invariant (128² or 1024²); Arm 4 is
+        variant: Variant 2 is resolution-invariant (128² or 1024²); Variant 4 is
         128²-only (v0.7 keeps pure-Mamba at slow_swarm 128²).
     """
     if arm not in (2, 4):
@@ -1032,20 +1052,22 @@ def build_segmenter_v0_7(
 
 
 # --------------------------------------------------------------------------
-# v0.8 classes + factory per ``documents/history/specs/stage1_v0_8_design.md``.
+# v0.8 classes + factory per ``Specs/history/stage1_v0_8_design.md``.
 #
 # Two new model classes (additive — v0.6 and v0.7 classes are untouched):
 #
-# * ``Stage1V08Arm2CnnMambaLowRes`` — v0.7 Arm 2 at ``stem_stride=1`` plus
-#   an optional ``gradient_checkpoint`` flag that wraps each
-#   ``DoubleConv3D`` invocation in
+# * ``Stage1V08Arm2CnnMambaLowRes`` -- v0.7 Variant 2 without
+#   ``padding_mode``, plus an optional ``gradient_checkpoint`` flag that
+#   wraps ``down1`` to ``down4`` (each a ``DoubleConv3D``, or at
+#   ``stem_stride=2`` the strided stem for ``down1``) in
 #   ``torch.utils.checkpoint.checkpoint(..., use_reentrant=False)``. The
 #   ``TemporalMambaBlock`` is NOT wrapped (the selective-scan kernel has
 #   its own backward path; double-wrapping interferes — see design
 #   §11.13). At ``gradient_checkpoint=False`` the forward pass is
-#   bit-identical to ``Stage1V07Arm2CnnMambaLowRes(stem_stride=1)``.
+#   bit-identical to ``Stage1V07Arm2CnnMambaLowRes`` at the same
+#   ``stem_stride``.
 #
-# * ``Stage1V08Arm4PureMambaLowRes`` — v0.7 Arm 4 with the
+# * ``Stage1V08Arm4PureMambaLowRes`` — v0.7 Variant 4 with the
 #   resolution-invariant head target shape (computed from the input
 #   shape via ``_v07_low_res_target_shape`` rather than hardcoded to
 #   ``(32, 32, 32)``) and an optional ``gradient_checkpoint`` flag that
@@ -1054,14 +1076,15 @@ def build_segmenter_v0_7(
 #   ``gradient_checkpoint=False`` the forward pass is bit-identical to
 #   ``Stage1V07Arm4PureMambaLowRes``.
 #
-# The v0.8 spec §2.4 drops the stride-2 stem variant (vanilla 1024² Arm 2
-# fits with bf16 + grad-ckpt), so Stage1V08Arm2CnnMambaLowRes does not
-# parameterize stem_stride.
+# The v0.8 spec §2.4 drops the stride-2 stem variant (vanilla 1024² Variant 2
+# fits with bf16 + grad-ckpt). Stage1V08Arm2CnnMambaLowRes takes stem_stride
+# all the same (1 or 2, default 1): it was re-introduced after the STOP #4
+# diagnostic, as the class docstring records.
 # --------------------------------------------------------------------------
 
 
 class Stage1V08Arm2CnnMambaLowRes(nn.Module):
-    """v0.8 Arm 2 — v0.7 hybrid Arm 2 + optional gradient checkpointing
+    """v0.8 Variant 2 — v0.7 hybrid Variant 2 + optional gradient checkpointing
     + optional stride-2 stem per v0.8 design §3.3 / §5.1.
 
     Forward semantics identical to ``Stage1V07Arm2CnnMambaLowRes`` at
@@ -1082,7 +1105,7 @@ class Stage1V08Arm2CnnMambaLowRes(nn.Module):
     1024² spatial extent (vs 512² with the stride-2 stem). v0.8 §2.4
     dropped stride-2 because the *VRAM* mitigation was no longer
     needed; the *wall* problem was not anticipated. H1/H2 production
-    runs with ``stem_stride=2`` per the user's STOP #4 fallback path.
+    runs with ``stem_stride=2`` per the fallback path the project owner chose at STOP #4.
 
     The resolution-invariant head is inherited from v0.7. At 128²
     input the output is ``(B, 1, 32, 32, 32)``; at 1024² input it is
@@ -1160,7 +1183,7 @@ class Stage1V08Arm2CnnMambaLowRes(nn.Module):
 
 
 class Stage1V08Arm4PureMambaLowRes(nn.Module):
-    """v0.8 Arm 4 — v0.7 Arm 4 + resolution-invariant head + optional
+    """v0.8 Variant 4 — v0.7 Variant 4 + resolution-invariant head + optional
     gradient checkpointing per v0.8 design §3.3 / §5.1.
 
     Architecturally identical to ``Stage1V07Arm4PureMambaLowRes`` with
@@ -1181,7 +1204,7 @@ class Stage1V08Arm4PureMambaLowRes(nn.Module):
     Args:
         embed_dim: Initial token embedding dimension ``C_emb``. Default 64.
         patch_size: Patch embed kernel/stride. Default ``(4, 4, 4)``.
-        fusion: ``"sum"`` (v0.7 arm A) or ``"concat_proj"`` (v0.7 arm B).
+        fusion: ``"sum"`` (v0.7 condition A) or ``"concat_proj"`` (v0.7 condition B).
         dt_init_std: Mamba ``dt`` init std override. ``None`` preserves
             Mamba defaults.
         gradient_checkpoint: When True, wraps the patch-embed and each
@@ -1268,7 +1291,7 @@ def build_segmenter_v0_8(
     gradient_checkpoint: bool = False,
     pool_factor: tuple[int, int, int] = (2, 4, 4),
 ) -> nn.Module:
-    """Factory for the Stage 1 v0.8 four-arm sweep per §6.6.
+    """Factory for the Stage 1 v0.8 sweep of four runs per §6.6.
 
     Dispatches on ``arm``:
 
@@ -1284,11 +1307,11 @@ def build_segmenter_v0_8(
     reproducibility per §6.7.
 
     Args:
-        arm: 2 (hybrid) or 4 (pure-Mamba). Other arms are not in v0.8.
-        nfeats: CNN encoder channel count for Arm 2. Ignored for Arm 4.
-        fusion: "sum" or "concat_proj" for Arm 4. Ignored for Arm 2.
+        arm: 2 (hybrid) or 4 (pure-Mamba). Other variants are not in v0.8.
+        nfeats: CNN encoder channel count for Variant 2. Ignored for Variant 4.
+        fusion: "sum" or "concat_proj" for Variant 4. Ignored for Variant 2.
         stem_stride: 1 (vanilla) or 2 (1024² wall mitigation) for
-            Arm 2. Ignored for Arm 4. Default 1.
+            Variant 2. Ignored for Variant 4. Default 1.
         dt_init_std: Mamba ``dt`` init std override. ``None`` preserves
             library defaults.
         gradient_checkpoint: When True, wraps the appropriate dense
@@ -1327,18 +1350,18 @@ def build_segmenter_v0_8(
 def build_segmenter_v0_6(arm: int, nfeats: int = 32) -> nn.Module:
     """Factory for the Stage 1 v0.6 SSM existence-proof sweep (§6.5).
 
-    Dispatches on ``arm`` to one of four classes. Arms 1 and 2 use
-    ``nfeats`` for the CNN portion; Arms 3 and 4 use the fixed
+    Dispatches on ``arm`` to one of four classes. Variants 1 and 2 use
+    ``nfeats`` for the CNN portion; Variants 3 and 4 use the fixed
     ``embed_dim=64`` patch-embedding dimension and ignore ``nfeats``.
 
     Args:
         arm: One of ``{1, 2, 3, 4}``.
-        nfeats: CNN encoder channel count for Arms 1/2 (default 32).
-            Ignored for Arms 3/4.
+        nfeats: CNN encoder channel count for Variants 1/2 (default 32).
+            Ignored for Variants 3/4.
 
     Returns:
         An ``nn.Module`` accepting ``(B, 1, 64, 128, 128)`` input and
-        producing the per-arm output shape (full or low-res per §3.7).
+        producing the per-variant output shape (full or low-res per §3.7).
     """
     if arm not in _VALID_V0_6_ARMS:
         raise ValueError(

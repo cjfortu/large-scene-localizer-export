@@ -1,0 +1,145 @@
+"""Run one job of a run folder, wait for it, and record how it ended.
+
+``launch_run.py`` starts this script in a new session, detached from any
+terminal, with stdin from ``/dev/null`` and stdout and stderr on the run
+folder's ``job.log``; a person does not run it. It reads the command, the
+working folder and the expected outputs from the run record, starts the
+command in its own session and process group (so ``kill -TERM -- -<pid>`` on
+the pid in ``job.pid`` reaches the job and everything it started), waits for
+it, and then writes, in this order:
+
+1. ``job_exit.json``: the exit code, the end time, and whether each expected
+   output exists, checked after the job ended;
+2. ``DONE`` when the job exited 0 and every expected output exists, else
+   ``FAILED`` with the reason.
+
+So a ``DONE`` marker never stands without its outputs, and a job that ended
+with code 0 but wrote nothing is ``FAILED``. A job killed with SIGKILL takes
+this script with it when the whole group is killed; it then leaves no exit
+file and the status command reports the pidfile as stale.
+
+Usage (by the launcher only):
+    python scripts/run/supervise_job.py <run_dir>
+"""
+
+from __future__ import annotations
+
+import json
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import runlib  # noqa: E402  (the path insertion above makes the sibling module importable)
+
+
+def say(msg: str) -> None:
+    """Write one line of the supervisor's own into the job's log, marked ``[run]``.
+
+    Args:
+        msg: The line, without a newline.
+    """
+    print(f"{runlib.now_iso()} [run] {msg}", flush=True)
+
+
+def finish(run_dir: Path, record: dict, returncode: int, job_start: float) -> dict:
+    """Check the outputs, then write the exit file, then the DONE or FAILED marker.
+
+    The exit file is written before the marker and both after the output
+    check, so a reader that sees ``DONE`` can rely on the outputs having
+    existed when the job ended.
+
+    Args:
+        run_dir: The run folder.
+        record: The run record.
+        returncode: The job's exit code; negative ``-N`` means killed by signal N.
+        job_start: Seconds since the epoch when the job's process started.
+
+    Returns:
+        The exit file's content.
+    """
+    end = time.time()
+    outputs = {str(p): p.exists() for p in runlib.expected_outputs(record)}
+    missing = [p for p, ok in outputs.items() if not ok]
+    if returncode != 0:
+        how = f"killed by signal {-returncode}" if returncode < 0 else f"exit code {returncode}"
+        reason = how + (f"; missing outputs {missing}" if missing else "")
+    elif missing:
+        reason = f"exit code 0 but missing outputs {missing}"
+    else:
+        reason = "exit code 0, every expected output present"
+    outcome = "DONE" if returncode == 0 and not missing else "FAILED"
+    ex = {"exit_code": returncode, "outcome": outcome, "reason": reason, "outputs": outputs,
+          "job_start_epoch_s": job_start, "end_epoch_s": end, "end_time": runlib.now_iso(end),
+          "wall_s": end - float(record["start_epoch_s"]), "host": runlib.host_name()}
+    runlib.write_atomic(run_dir / runlib.EXIT_FILE, json.dumps(ex, indent=2) + "\n")
+    runlib.write_atomic(run_dir / (runlib.DONE_FILE if outcome == "DONE" else runlib.FAILED_FILE), reason + "\n")
+    return ex
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Run the job a run folder's record names and record its end.
+
+    Args:
+        argv: ``[run_dir]``; ``None`` means ``sys.argv[1:]``.
+
+    Returns:
+        The job's exit code (128 + N when killed by signal N), or 2 on a
+        bad argument or record.
+    """
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if len(argv) != 1:
+        print(f"usage: supervise_job.py <run_dir>; got {argv!r}", file=sys.stderr)
+        return 2
+    run_dir = Path(argv[0]).resolve()
+    record = runlib.load_record(run_dir)
+    if record is None:
+        print(f"no {runlib.RECORD_FILE} in {run_dir}; the launcher writes it before starting this", file=sys.stderr)
+        return 2
+    # SIGHUP ignored, as nohup does; the disposition is inherited across exec,
+    # so the job also outlives a hangup of whatever terminal started the launch.
+    signal.signal(signal.SIGHUP, signal.SIG_IGN)
+    say(f"start on {runlib.host_name()}, CUDA_VISIBLE_DEVICES={record['cuda_visible_devices']!r}, "
+        f"command {record['command']!r} in {record['workdir']}")
+    # TERM and INT are caught before the job starts, so a group kill that
+    # lands while the job is being started cannot end this script before it
+    # writes the exit file. One that lands before the job exists is held and
+    # passed on once it does.
+    jobs: list[subprocess.Popen] = []
+    held: list[int] = []
+
+    def forward(signum: int, _frame: object) -> None:
+        """Pass a TERM or INT on to the job (or hold it until the job exists), and keep waiting for the job to end."""
+        if not jobs:
+            held.append(signum)
+            return
+        say(f"signal {signum} received; passed to job pid {jobs[0].pid}")
+        jobs[0].send_signal(signum)
+
+    signal.signal(signal.SIGTERM, forward)
+    signal.signal(signal.SIGINT, forward)
+    job_start = time.time()
+    if held:
+        # Stopped before the job started: record it as killed by that signal, and run nothing.
+        say(f"signal {held[0]} received before the job started; not starting it")
+        finish(run_dir, record, -held[0], job_start)
+        return 128 + held[0]
+    # Same session and process group as this script (the launcher made this
+    # script the leader of both), so one group kill stops the job, its
+    # DataLoader workers, and this script together.
+    jobs.append(subprocess.Popen(record["command"], cwd=record["workdir"], stdin=subprocess.DEVNULL))
+    while held:
+        signum = held.pop(0)
+        say(f"signal {signum} received while the job started; passed to job pid {jobs[0].pid}")
+        jobs[0].send_signal(signum)
+    rc = jobs[0].wait()
+    ex = finish(run_dir, record, rc, job_start)
+    say(f"job ended: {ex['outcome']}: {ex['reason']}; wall {ex['wall_s']:.1f} s")
+    return rc if rc >= 0 else 128 - rc
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

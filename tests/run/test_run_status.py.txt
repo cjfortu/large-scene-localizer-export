@@ -1,0 +1,166 @@
+"""Tests of scripts/run/run_status.py: one line a run in every state, a run of another host, the runs root.
+
+Run folders are made by launch_run.py with CPU jobs, or written by hand where
+a state cannot be made on one host (a run of another host). Every runs root
+is under pytest's tmp_path; ``LSL_RUNS_ROOT`` is set only to such a folder.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import signal
+import time
+from pathlib import Path
+
+from tests.run.conftest import py, runlib, wait_dead, wait_for
+
+TRAINER_LIKE = ("import time\n"
+                "print('INFO chip_train: [epoch 1] step 5/10 running loss=0.5', flush=True)\n"
+                "print('INFO chip_train: [epoch 1] wall train=1.0s dev=0.5s', flush=True)\n"
+                "print('INFO chip_train: [epoch 2] step 5/10 running loss=0.4', flush=True)\n")
+"""A job printing what the chip trainer prints: step lines and one finished-epoch line, for epoch 1 only.
+
+The epoch is the trainer's epoch count (one pass over the training set under ``train_order: shuffle``;
+an interval of 225 optimizer steps under ``permutation_stream``).
+"""
+
+
+def _status(tooling, root: Path, *args: str, env: dict | None = None):
+    """Run the status command over ``root`` (``None``: no --runs-root) and return the completed process."""
+    extra = () if root is None else ("--runs-root", str(root))
+    return tooling.run("run_status.py", *extra, *args, env=env)
+
+
+def _rows(out: str) -> dict[str, dict[str, str]]:
+    """The status output as {run: {column: value}}; columns are separated by two or more spaces."""
+    lines = [ln for ln in out.splitlines() if not ln.startswith("#")]
+    header = re.split(r"\s{2,}", lines[0].strip())
+    rows = {}
+    for ln in lines[1:]:
+        vals = re.split(r"\s{2,}", ln.strip())
+        assert len(vals) == len(header), ln
+        rows[vals[0]] = dict(zip(header, vals))
+    return rows
+
+
+def test_one_line_a_run_in_every_state(tooling):
+    """Running, done, failed, stale pidfile, another host's run, and a folder with no record: one line each, state right."""
+    root = tooling.root
+    out = lambda d: str(d / "out.txt")  # noqa: E731  (each job's expected output, under its own run folder)
+    running, done, failed, stale = (root / "ws" / n for n in ("running", "done", "failed", "stale"))
+    assert tooling.launch(running, *py(TRAINER_LIKE + "time.sleep(60)"), wall_h=2.0).returncode == 0
+    done_code = ("for e in (1, 2, 3):\n    print(f'[epoch {e}] wall train=1.0s dev=0.5s', flush=True)\n"
+                 f"open({out(done)!r}, 'w').write('x')")
+    assert tooling.launch(done, *py(done_code), wall_h=2.0).returncode == 0
+    assert tooling.launch(failed, *py("raise SystemExit(5)")).returncode == 0
+    assert tooling.launch(stale, *py("import time; time.sleep(60)")).returncode == 0
+    for d in (done, failed):
+        assert wait_for(d / runlib.EXIT_FILE)
+    spid = runlib.read_pid(stale / runlib.PID_FILE)
+    os.killpg(spid, signal.SIGKILL)
+    assert wait_dead(spid)
+    # Another host's run: its pidfile names a pid that is live here (the running run's supervisor), so a
+    # status that checked it would call it alive; it must say unchecked and report from files.
+    other = root / "ws" / "other"
+    other.mkdir()
+    rec = json.loads((running / runlib.RECORD_FILE).read_text())
+    rec.update(host="another-workstation", gpu={"index": "2", "uuid": "GPU-x", "name": "NVIDIA H200",
+                                                 "memory_total_mib": 143771})
+    (other / runlib.RECORD_FILE).write_text(json.dumps(rec))
+    (other / runlib.PID_FILE).write_text((running / runlib.PID_FILE).read_text())
+    (other / runlib.LOG_FILE).write_text("[epoch 7] wall train=1.0s dev=0.5s\n")
+    norec = root / "ws" / "norecord"
+    norec.mkdir()
+    (norec / runlib.PID_FILE).write_text("1\n")
+    assert wait_for(running / runlib.LOG_FILE) and _wait_epoch(running)
+
+    r = _status(tooling, root)
+    assert r.returncode == 0, r.stderr
+    rows = _rows(r.stdout)
+    assert sorted(rows) == ["ws/done", "ws/failed", "ws/norecord", "ws/other", "ws/running", "ws/stale"]
+    want = {"ws/running": ("running", "alive"), "ws/done": ("done", "dead"), "ws/failed": ("failed", "dead"),
+            "ws/stale": ("stale-pidfile", "dead"), "ws/other": ("running", "unchecked"),
+            "ws/norecord": ("unknown", "unchecked")}
+    for run, (state, pid) in want.items():
+        assert (rows[run]["state"], rows[run]["pid"]) == (state, pid), (run, rows[run])
+    here = runlib.host_name()
+    for run in ("ws/running", "ws/done", "ws/failed", "ws/stale"):
+        assert rows[run]["host"] == here and rows[run]["gpu"] == "none"
+    assert rows["ws/other"]["host"] == "another-workstation" and rows["ws/other"]["gpu"] == "2:NVIDIA H200"
+    # Epochs: the trainer-like job finished epoch 1 (its epoch 2 step line does not count); the done job 3.
+    assert rows["ws/running"]["epoch"] == "1"
+    assert rows["ws/done"]["epoch"] == "3"
+    assert rows["ws/other"]["epoch"] == "7"
+    assert rows["ws/failed"]["epoch"] == "-"
+    # Wall: taken against stated, both in hours to three significant figures; the stated 2.0 h prints as 2h.
+    m = re.fullmatch(r"([0-9.e-]+)h/([0-9.e-]+)h \((\d+\.\d\d)x\)", rows["ws/done"]["wall"])
+    assert m and m.group(2) == "2"
+    # A job of under a minute against a 2 h wall: the ratio prints as 0.00 or 0.01 (60 s / 7200 s = 0.008).
+    assert float(m.group(3)) <= 0.01
+
+
+def _wait_epoch(run: Path, timeout_s: float = 20.0) -> bool:
+    """Wait, bounded, for the trainer-like job to have printed its finished-epoch line."""
+    deadline = time.time() + timeout_s
+    while time.time() < deadline:
+        if "wall train=" in (run / runlib.LOG_FILE).read_text():
+            return True
+        time.sleep(0.02)
+    return False
+
+
+def test_other_host_run_with_exit_file_reads_done(tooling):
+    """A finished run of another host reads done from its exit file, its pid unchecked."""
+    run = tooling.root / "r"
+    assert tooling.launch(run, *py(f"open({str(run / 'out.txt')!r}, 'w').write('x')")).returncode == 0
+    assert wait_for(run / runlib.DONE_FILE)
+    rec = json.loads((run / runlib.RECORD_FILE).read_text())
+    rec["host"] = "another-workstation"
+    (run / runlib.RECORD_FILE).write_text(json.dumps(rec))
+    rows = _rows(_status(tooling, tooling.root).stdout)
+    assert (rows["r"]["state"], rows["r"]["pid"], rows["r"]["host"]) == ("done", "unchecked", "another-workstation")
+
+
+def test_alerts_counted(tooling):
+    """The alerts column counts the lines of the run's ALERT file."""
+    run = tooling.root / "r"
+    assert tooling.launch(run, "true", expect=("job.log",)).returncode == 0
+    assert wait_for(run / runlib.EXIT_FILE)
+    (run / runlib.ALERT_FILE).write_text("a ALERT r: one\na ALERT r: two\n")
+    assert _rows(_status(tooling, tooling.root).stdout)["r"]["alerts"] == "2"
+
+
+def test_runs_root_required_or_from_environment(tooling):
+    """With no --runs-root and no LSL_RUNS_ROOT the command refuses; with LSL_RUNS_ROOT set it reads that folder."""
+    r = _status(tooling, None)
+    assert r.returncode == 2 and "LSL_RUNS_ROOT" in r.stderr
+    run = tooling.root / "r"
+    assert tooling.launch(run, "true", expect=("job.log",)).returncode == 0
+    r = _status(tooling, None, env={**tooling.env, "LSL_RUNS_ROOT": str(tooling.root)})
+    assert r.returncode == 0 and "r" in _rows(r.stdout)
+
+
+def test_search_depth_and_no_search_inside_a_run(tooling):
+    """Run folders are found down to the depth limit, and a run folder's own subfolders are not searched."""
+    root = tooling.root
+    for rel in ("a/b/deep", "top"):
+        (root / rel).mkdir(parents=True)
+        (root / rel / runlib.PID_FILE).write_text("1\n")
+    inner = root / "top" / "models" / "nested"
+    inner.mkdir(parents=True)
+    (inner / runlib.PID_FILE).write_text("1\n")
+    rows = _rows(_status(tooling, root).stdout)
+    assert sorted(rows) == ["a/b/deep", "top"]
+    rows = _rows(_status(tooling, root, "--max-depth", "2").stdout)
+    assert sorted(rows) == ["top"]
+
+
+def test_status_over_a_single_run_folder(tooling):
+    """The runs root may be a run folder itself; it is listed as '.'."""
+    run = tooling.root / "r"
+    assert tooling.launch(run, "true", expect=("job.log",)).returncode == 0
+    assert wait_for(run / runlib.EXIT_FILE)
+    rows = _rows(_status(tooling, run).stdout)
+    assert list(rows) == ["."] and rows["."]["state"] == "done"

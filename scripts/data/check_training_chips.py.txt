@@ -1,0 +1,533 @@
+"""Checks and records of the training chip sets of spec_0006 (WS4 P4.3): D5, D7 checks 3 to 6.
+
+The cutter (``cut_training_chips.py``) checks each block's chips against
+their scenes (D7 check 2) before the block is promoted. What it cannot check
+from inside one block is here:
+
+- ``scene-hashes``: files of chosen scenes or chips against a committed
+  sha256 list, for D5 (six scenes generated under
+  ``layered_512_v2_ext.yaml`` against ``layered_v2_512x512x64``'s list,
+  volume, mask and pointing file) and for the spot check of the node-local
+  replicas before block A is cut.
+- ``twice``: two generations of the same scenes byte-equal in volume, mask
+  and pointing file (D7 check 4).
+- ``against-v2``: every present chip of ``layered_v2_128x128x64`` with index
+  in block A's range (600 to 2399) has a chip of block A at its scene and
+  cell with byte-equal volume and mask, and byte-equal A1 and A3 residual
+  chips (D7 check 3). An index outside block A's range is refused before
+  any file of it is read, so no validation or test chip is read.
+- ``index``: the joined ``chip_index.csv`` runs from 0 with no gap, each
+  row's label agrees with its stem and its ground-truth voxels, and each set's
+  folders hold exactly the files the index names (D7 check 5).
+- ``metadata``: ``dataset_metadata.json`` of either set (D7 check 6).
+
+A chip set cut without residuals (``cut_training_chips.py --no-residuals``,
+for the ``raw`` input configuration) has no residual set: ``index`` and
+``against-v2`` take ``--no-residuals`` in place of their residual arguments
+and check the chip set alone.
+
+Standard library, NumPy and PyYAML only; nothing reads a model.
+
+Usage:
+    python scripts/data/check_training_chips.py scene-hashes --scene-dir <dir> --sums <SHA256SUMS> \\
+        --indices 0,600,1200,1800,2400,2999 --kinds data_all label_msk pointing --out <json>
+    python scripts/data/check_training_chips.py twice --first <dir> --second <dir> --indices 3000,3050 --out <json>
+    python scripts/data/check_training_chips.py against-v2 --config configs/data/layered_v2_train_128.yaml \\
+        --index <blocks>/A/chip_index.csv --chips <A chips> --residual <A residual chips> \\
+        --v2-chips <layered_v2_128x128x64> --v2-residual <..._residual_...> --indices 600-2399 --out <json>
+    python scripts/data/check_training_chips.py index --index <chip_index.csv> --chip-dir <set> \\
+        --residual-dir <set> --arms A1 A3 --out <json>
+    python scripts/data/check_training_chips.py index --index <chip_index.csv> --chip-dir <set> --no-residuals \\
+        --out <json>
+    python scripts/data/check_training_chips.py metadata --kind chips --config ... --index ... --sums ... \\
+        --state-dir <run>/blocks --out ...
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import hashlib
+import json
+import os
+import sys
+import time
+from pathlib import Path
+
+import numpy as np
+import yaml
+
+KIND_PATHS = {
+    "data_all": "data_all/{stem}.npy", "label_msk": "label_msk/{stem}_mask.npy", "pointing": "pointing/{stem}.npy",
+    "scene_meta": "scene_meta/{stem}.npz", "data_a1": "data_a1/{stem}.npy", "data_a3": "data_a3/{stem}.npy",
+    "front_end": "front_end/{stem}.npz"}
+"""Each kind of file of a scene or chip, by its path relative to its set (stem ``vid{idx}_{label}``)."""
+
+TRUTH_QUANTILES = (0.0, 0.1, 0.25, 0.5, 0.75, 0.9, 1.0)
+"""Quantiles of the ground-truth voxel count of present chips reported in each set's record."""
+
+HASH_PIECE_BYTES = 1 << 24
+"""Bytes read at a time when hashing a file (16 MiB); a chip file is at most about 2 MiB."""
+
+DEFAULT_ARMS = ("A1", "A3")
+"""Method variants whose residuals ``index`` expects when ``--arms`` is not given: the two the v2
+residual sets hold."""
+
+
+def parse_indices(text: str) -> list[int]:
+    """``"0-2999"`` or ``"0,5,8-10"`` -> sorted ints, ranges inclusive."""
+    out: set[int] = set()
+    for part in text.split(","):
+        part = part.strip()
+        if "-" in part:
+            lo, hi = part.split("-")
+            out.update(range(int(lo), int(hi) + 1))
+        elif part:
+            out.add(int(part))
+    return sorted(out)
+
+
+def sha256_file(path: Path) -> str:
+    """sha256 of a file's bytes, read in ``HASH_PIECE_BYTES`` pieces."""
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for block in iter(lambda: fh.read(HASH_PIECE_BYTES), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def read_sums(path: Path) -> dict[str, str]:
+    """A ``sha256sum`` list as relative path -> hex digest.
+
+    Raises:
+        ValueError: when a path is listed twice, since a list that names a
+            file twice cannot say which digest it holds.
+    """
+    out: dict[str, str] = {}
+    for line in Path(path).read_text().splitlines():
+        if line.strip():
+            digest, rel = line.split(None, 1)
+            rel = rel.strip().lstrip("*")
+            if rel in out:
+                raise ValueError(f"{path}: {rel} is listed twice")
+            out[rel] = digest
+    return out
+
+
+def format_sums(sums: dict[str, str]) -> str:
+    """``sha256sum`` lines (digest, two spaces, path), sorted by path, as ``sha256sum -c`` reads them."""
+    return "".join(f"{sums[rel]}  {rel}\n" for rel in sorted(sums))
+
+
+def stem_of(set_dir: Path, idx: int) -> str:
+    """The stem ``vid{idx}_{label}`` of index ``idx`` in a set, from the one record file that names it."""
+    for d in ("scene_meta", "front_end"):
+        hits = sorted((set_dir / d).glob(f"vid{idx}_*.npz")) if (set_dir / d).is_dir() else []
+        if hits:
+            if len(hits) != 1:
+                raise ValueError(f"index {idx}: {len(hits)} records under {set_dir / d}")
+            return hits[0].stem
+    raise FileNotFoundError(f"index {idx}: no record under {set_dir}")
+
+
+def read_index(path: Path) -> list[dict]:
+    """Rows of a ``chip_index.csv``, values as strings."""
+    with open(path, newline="") as fh:
+        return list(csv.DictReader(fh))
+
+
+def scene_hashes(scene_dir: Path, sums: Path, indices: list[int], kinds: list[str]) -> dict:
+    """sha256 of each kind of file of each scene (or chip) against a list.
+
+    Returns:
+        ``{"files", "equal", "differ": [...], "missing_in_list": [...], "all_equal", "rows"}``.
+    """
+    ref = read_sums(sums)
+    rows, differ, missing = [], [], []
+    for i in indices:
+        stem = stem_of(scene_dir, i)
+        for k in kinds:
+            rel = KIND_PATHS[k].format(stem=stem)
+            got = sha256_file(scene_dir / rel)
+            want = ref.get(rel)
+            rows.append({"path": rel, "sha256": got, "listed": want})
+            if want is None:
+                missing.append(rel)
+            elif want != got:
+                differ.append(rel)
+    return {"scene_dir": str(scene_dir), "sums": str(sums), "sums_sha256": sha256_file(sums), "indices": indices,
+            "kinds": kinds, "files": len(rows), "equal": len(rows) - len(differ) - len(missing), "differ": differ,
+            "missing_in_list": missing, "all_equal": bool(rows) and not differ and not missing, "rows": rows}
+
+
+def twice(first: Path, second: Path, indices: list[int]) -> dict:
+    """Volume, mask and pointing file of each scene byte-equal between two generations (D7 check 4)."""
+    rows, bad = [], []
+    for i in indices:
+        stem = stem_of(first, i)
+        if stem != stem_of(second, i):
+            bad.append(f"vid{i}: labels differ")
+            continue
+        for k in ("data_all", "label_msk", "pointing"):
+            rel = KIND_PATHS[k].format(stem=stem)
+            eq = (first / rel).read_bytes() == (second / rel).read_bytes()
+            rows.append({"path": rel, "equal": eq})
+            if not eq:
+                bad.append(rel)
+    return {"first": str(first), "second": str(second), "indices": indices, "files": len(rows),
+            "equal": sum(r["equal"] for r in rows), "differ": bad, "all_equal": bool(rows) and not bad}
+
+
+def against_v2(index: Path, chips: Path, residual: Path | None, v2_chips: Path, v2_residual: Path | None,
+               indices: list[int], allowed: tuple[int, int]) -> dict:
+    """D7 check 3: each present v2 chip of the range is one of block A's chips, byte for byte.
+
+    For every index of the range whose v2 chip is present, the block A chip
+    of the same scene and flat cell is found in the index, and its volume,
+    mask, A1 and A3 residual chips are compared with the v2 chip's files as
+    bytes. The v2 sets' absent chips were drawn by another seed among all 16
+    cells and are counted, not compared. A v2 chip of a present scene is an
+    occupied cell (spec_0003 D8), and block A holds every occupied cell, so
+    a present v2 chip with no block A chip is a failure.
+
+    Args:
+        index: Block A's ``chip_index.csv``.
+        chips, residual: Block A's chip set and residual chip set;
+            ``residual`` None for a block A cut without residuals, which
+            compares volume and mask alone.
+        v2_chips, v2_residual: ``layered_v2_128x128x64`` and its residual
+            set; ``v2_residual`` None exactly when ``residual`` is.
+        indices: v2 chip indices to compare.
+        allowed: ``[start, stop)`` of block A's scenes; an index outside it
+            is refused before any file is read, so no validation or
+            test chip of the v2 sets is read.
+
+    Returns:
+        ``counts`` (present, absent_not_compared, found, and each kind
+        equal; no ``a1`` or ``a3`` without residuals), ``failures`` (first
+        50), ``all_equal``; and ``residuals`` False without residuals (left
+        out otherwise, so the report of a cut with residuals is what it was).
+
+    Raises:
+        ValueError: on an empty range, an index outside ``allowed``, or one
+            residual folder given without the other.
+    """
+    if (residual is None) != (v2_residual is None):
+        raise ValueError(f"residual and v2_residual are both given or both None; got {residual!s}, {v2_residual!s}")
+    with_residuals = residual is not None
+    lo, hi = allowed
+    outside = [i for i in indices if not lo <= i < hi]
+    if not indices or outside:
+        raise ValueError(f"against-v2 compares v2 chips of block A's scenes [{lo}, {hi}) only; "
+                         f"got {len(indices)} indices, outside: {outside[:10]}")
+    by_cell = {}
+    for r in read_index(index):
+        by_cell[(int(r["scene_idx"]), int(r["cell_flat"]))] = r
+    pairs = (("data_all/{s}.npy", chips, "data_all/{v}.npy", v2_chips),
+             ("label_msk/{s}_mask.npy", chips, "label_msk/{v}_mask.npy", v2_chips),
+             ("data_a1/{s}.npy", residual, "data_a1/{v}.npy", v2_residual),
+             ("data_a3/{s}.npy", residual, "data_a3/{v}.npy", v2_residual))
+    kinds = ("volume", "mask", "a1", "a3") if with_residuals else ("volume", "mask")
+    counts = {"present": 0, "absent_not_compared": 0, "found": 0, **{k: 0 for k in kinds}}
+    bad = []
+    for i in indices:
+        v = stem_of(v2_chips, i)
+        if v.endswith("_0"):
+            counts["absent_not_compared"] += 1
+            continue
+        counts["present"] += 1
+        with np.load(v2_chips / "scene_meta" / f"{v}.npz", allow_pickle=False) as z:
+            cell = int(z["cell_flat"])
+        row = by_cell.get((i, cell))
+        if row is None or row["label"] != "1":
+            bad.append(f"{v}: no present block A chip at scene {i} cell {cell}")
+            continue
+        s = row["stem"]
+        counts["found"] += 1
+        for key, (mine, root, theirs, vroot) in zip(kinds, pairs):
+            if (root / mine.format(s=s)).read_bytes() == (vroot / theirs.format(v=v)).read_bytes():
+                counts[key] += 1
+            else:
+                bad.append(f"{v} vs {s}: {key} differs")
+    n = counts["present"]
+    out = {"how": ("each present v2 chip's volume, mask, A1 and A3 residual chip compared as bytes with the block A "
+                   "chip of the same scene and flat cell") if with_residuals else
+                  ("each present v2 chip's volume and mask compared as bytes with the block A chip of the same scene "
+                   "and flat cell; no residual (block A cut without residuals)"),
+           "index": str(index), "v2_chips": str(v2_chips), "v2_residual": str(v2_residual),
+           "indices": f"{indices[0]}-{indices[-1]}", "n_indices": len(indices), "counts": counts,
+           "failures": bad[:50], "n_failures": len(bad),
+           "all_equal": not bad and n > 0 and all(counts[k] == n for k in ("found", *kinds))}
+    if not with_residuals:
+        out["residuals"] = False
+    return out
+
+
+def set_files(stems: list[str], arms: list[str]) -> tuple[set[str], set[str]]:
+    """The data files of a list of chips in each set, as paths relative to the set's folder.
+
+    Returns:
+        ``(chip set files, residual set files)``: four files a chip in the
+        first (volume, mask, record, pointing file), one a residual method
+        variant and the record in the second.
+    """
+    chip = ({f"data_all/{s}.npy" for s in stems} | {f"label_msk/{s}_mask.npy" for s in stems}
+            | {f"scene_meta/{s}.npz" for s in stems} | {f"pointing/{s}.npy" for s in stems})
+    res = {f"data_{a.lower()}/{s}.npy" for a in arms for s in stems} | {f"front_end/{s}.npz" for s in stems}
+    return chip, res
+
+
+def index_check(index: Path, chip_dir: Path, residual_dir: Path | None, arms: list[str] | None) -> dict:
+    """D7 check 5 on a whole set: ``j`` from 0 with no gap, labels, and the folders against the index.
+
+    Args:
+        index: The joined ``chip_index.csv``.
+        chip_dir: The chip set's folder.
+        residual_dir: The residual chip set's folder; None for a set cut
+            without residuals, which checks that the chip folder holds
+            exactly the index's files and reads no residual set.
+        arms: Method variants whose residuals each residual chip holds; None
+            exactly when ``residual_dir`` is None.
+
+    Returns:
+        The report: ``j`` and stems, label disagreements, per set the files
+        found, expected, missing and extra, and ``all_ok``. Without
+        residuals ``residual_set`` is None and ``residuals`` False (the key
+        is left out with residuals, so that report is what it was).
+
+    Raises:
+        ValueError: when one of ``residual_dir`` and ``arms`` is None and
+            the other is not.
+    """
+    if (residual_dir is None) != (arms is None):
+        raise ValueError(f"residual_dir and arms are both given or both None; got {residual_dir!s}, {arms!r}")
+    with_residuals = residual_dir is not None
+    rows = read_index(index)
+    js = [int(r["j"]) for r in rows]
+    stems = [r["stem"] for r in rows]
+    label_bad = [r["stem"] for r in rows
+                 if not (r["stem"] == f"vid{r['j']}_{r['label']}"
+                         and (int(r["n_truth_voxels"]) > 0) == (r["label"] == "1"))]
+    want_c, want_r = set_files(stems, arms or [])
+    out = {"index": str(index), "index_sha256": sha256_file(index), "chips": len(rows),
+           "j_contiguous_from_0": js == list(range(len(rows))), "stems_unique": len(set(stems)) == len(stems),
+           "label_disagreements": label_bad[:20], "n_label_disagreements": len(label_bad)}
+    for name, root, want in (("chip_set", chip_dir, want_c), ("residual_set", residual_dir, want_r)):
+        if root is None:
+            out[name] = None
+            continue
+        have = set()
+        for sub in {w.split("/")[0] for w in want}:
+            d = root / sub
+            if d.is_dir():
+                have |= {f"{sub}/{n}" for n in os.listdir(d)}
+        out[name] = {"dir": str(root), "files": len(have), "expected": len(want),
+                     "missing": sorted(want - have)[:20], "extra": sorted(have - want)[:20], "equal": have == want}
+    out["all_ok"] = bool(rows) and (out["j_contiguous_from_0"] and out["stems_unique"] and not label_bad
+                                    and out["chip_set"]["equal"]
+                                    and (not with_residuals or out["residual_set"]["equal"]))
+    if not with_residuals:
+        out["residuals"] = False
+    return out
+
+
+def _share(n: int, d: int) -> float | None:
+    """``n / d`` rounded to 4 places, or None when ``d`` is 0."""
+    return round(n / d, 4) if d else None
+
+
+def counts_of(rows: list[dict]) -> dict:
+    """The counts spec_0006 asks for (D7 check 6, exit criterion 3), from rows of ``chip_index.csv``.
+
+    Returns:
+        Chips by block (A, and B whole and by sub-block), by label, by the
+        cell rule's branch (an empty chip of a present scene or of an absent
+        one), by mode and by cloud-layer count, each split by label; the
+        share of present chips of target-following scenes that hold the
+        followed target; and the ground-truth voxels of present chips as quantiles, mean and sum.
+    """
+    def tally(key) -> dict:
+        t: dict = {}
+        for r in rows:
+            k = key(r)
+            t.setdefault(k, {"chips": 0, "present": 0, "empty": 0})
+            t[k]["chips"] += 1
+            t[k]["present" if r["label"] == "1" else "empty"] += 1
+        return dict(sorted(t.items()))
+
+    present = [r for r in rows if r["label"] == "1"]
+    tracked_present = [r for r in present if r["mode"] == "tracked"]
+    held = sum(r["holds_followed"] == "1" for r in tracked_present)
+    tv = np.array([int(r["n_truth_voxels"]) for r in present], dtype=np.float64)
+    scenes: dict[str, set] = {}
+    for r in rows:
+        scenes.setdefault(r["block"], set()).add(int(r["scene_idx"]))
+    return {
+        "chips": len(rows), "present": len(present), "empty": len(rows) - len(present),
+        "N_A": sum(r["block"] == "A" for r in rows), "N_B": sum(r["block"].startswith("B") for r in rows),
+        "scenes_by_block": {k: len(v) for k, v in sorted(scenes.items())},
+        "by_block": tally(lambda r: "A" if r["block"] == "A" else "B" if r["block"].startswith("B") else r["block"]),
+        "by_sub_block": tally(lambda r: r["block"]),
+        "by_branch": tally(lambda r: r["cell_branch"]),
+        "by_mode": tally(lambda r: r["mode"]),
+        "by_layers": tally(lambda r: f"{r['n_layers']}_layers"),
+        "by_mode_and_layers": tally(lambda r: f"{r['mode']}_{r['n_layers']}_layers"),
+        "tracked_present_chips": len(tracked_present), "tracked_present_holding_followed": held,
+        "share_tracked_present_holding_followed": _share(held, len(tracked_present)),
+        "present_truth_voxels": ({"quantiles": {str(q): float(np.quantile(tv, q)) for q in TRUTH_QUANTILES},
+                                  "mean": round(float(tv.mean()), 3), "sum": int(tv.sum())} if tv.size else None),
+    }
+
+
+def block_records(state_dir: Path) -> list[dict]:
+    """What each done block's records say: its range of ``j``, commit, lists and class balance.
+
+    Reads ``<state>/<block>/cut.json``, ``done.json`` and, where present,
+    ``promotion_<block>.json`` for every block folder holding ``done.json``.
+    """
+    out = []
+    for d in sorted(p for p in Path(state_dir).iterdir() if (p / "done.json").exists()):
+        cut = json.loads((d / "cut.json").read_text())
+        done = json.loads((d / "done.json").read_text())
+        rec = {"block": d.name, "j_start": cut["j_start"], "n_chips": cut["n_chips"], "commit": cut["commit"],
+               "scene_start": cut["scene_start"], "scene_stop": cut["scene_stop"],
+               "index_sha256": done["index_sha256"], "done": done["done"]}
+        prom = d / f"promotion_{d.name}.json"
+        if prom.exists():
+            p = json.loads(prom.read_text())
+            rec.update({"lists_sha256": p.get("lists_sha256"), "class_balance": p.get("class_balance")})
+        out.append(rec)
+    return sorted(out, key=lambda r: r["j_start"])
+
+
+def metadata(kind: str, config: Path, index: Path, sums: Path, state_dir: Path | None, extra: dict) -> dict:
+    """``dataset_metadata.json`` of the chip set (``kind`` "chips") or the residual chip set ("residual").
+
+    Args:
+        kind: "chips" or "residual".
+        config: The training chip config.
+        index: The joined ``chip_index.csv``.
+        sums: The set's ``SHA256SUMS``.
+        state_dir: The blocks' state folder, read for each block's commit,
+            lists and class balance; None to leave them out.
+        extra: Further members (the other configs' sha256, frozen commits,
+            walls, notes), merged in last.
+    """
+    cfg = yaml.safe_load(config.read_text())
+    rows = read_index(index)
+    sums_map = read_sums(sums)
+    name = cfg["dataset"] if kind == "chips" else cfg["residual_dataset"]
+    blocks = block_records(state_dir) if state_dir is not None else []
+    md = {
+        "dataset": name, "kind": kind, "spec": "Specs/spec_0006_layered_training_chips.md (WS4 P4.3)",
+        "indexed_by": "chip: j from 0 with no gap; stem vid{j}_{label}, label 1 exactly when the chip's mask holds a "
+                      "truth voxel (spec_0006 D1)",
+        "layout": ({"data_all": "uint16 (T, 128, 128) crop of the scene volume",
+                    "label_msk": "uint8 (T, 128, 128) crop of the scene mask",
+                    "pointing": "float64 (T, 2) byte copy of the scene's pointing file",
+                    "scene_meta": "spec_0003 D8's chip record; idx and label are the chip's own (j and its label); "
+                                  "adds j, scene_idx, scene_label, chip_stem, block, train_chip_seed, cell_branch"}
+                   if kind == "chips" else
+                   {"data_a1": "float16 (T, 128, 128) A1 residual in read-noise sigma, 0 where none",
+                    "data_a3": "float16 (T, 128, 128) A3 residual in read-noise sigma, 0 where none",
+                    "front_end": "cut_residual_chips.residual_chip_record: the cell, the scene residual record's "
+                                 "shifts and commits, per arm frame, valid_<arm> (packed) and has_residual_<arm>"}),
+        "per_block_files": "chip_index_<block>.csv (the block's rows of chip_index.csv) and SHA256SUMS_<block> (the "
+                           "block's files and its chip_index_<block>.csv, paths relative to this folder), written "
+                           "when the block was promoted and not rewritten since (spec_0006 Note 1 item 1)",
+        "cell_rule": "present scene: every occupied cell and one empty cell drawn uniformly among its empties if it "
+                     "has one; absent scene: one cell drawn uniformly among all cells; one uniform draw a scene from "
+                     "SeedSequence([train_chip_seed, idx]) (spec_0006 D3)",
+        "order": f"scenes in index order, block A {cfg['block_a']} then block B {cfg['block_b']} (half-open); "
+                 "within a scene its kept cells in row-major order (spec_0006 D4)",
+        "excluded_scenes": cfg["excluded_index_ranges"],
+        "train_chip_seed": cfg["train_chip_seed"],
+        "config_sha256": sha256_file(config),
+        "chip_index_csv_sha256": sha256_file(index),
+        "files": len(sums_map), "sha256sums_sha256": sha256_file(sums),
+        "blocks": blocks,
+        "commits": sorted({b["commit"] for b in blocks}),
+        "counts": counts_of(rows),
+        "created": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+    }
+    md.update(extra)
+    return md
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Run one subcommand and write its JSON; exit 1 when a check fails."""
+    p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    sub = p.add_subparsers(dest="cmd", required=True)
+    s = sub.add_parser("scene-hashes")
+    s.add_argument("--scene-dir", required=True, type=Path)
+    s.add_argument("--sums", required=True, type=Path)
+    s.add_argument("--indices", required=True)
+    s.add_argument("--kinds", nargs="+", required=True, choices=sorted(KIND_PATHS))
+    s.add_argument("--out", required=True, type=Path)
+    s = sub.add_parser("twice")
+    s.add_argument("--first", required=True, type=Path)
+    s.add_argument("--second", required=True, type=Path)
+    s.add_argument("--indices", required=True)
+    s.add_argument("--out", required=True, type=Path)
+    s = sub.add_parser("against-v2")
+    for k in ("config", "index", "chips", "v2-chips", "out"):
+        s.add_argument(f"--{k}", required=True, type=Path)
+    for k in ("residual", "v2-residual"):
+        s.add_argument(f"--{k}", type=Path, default=None, help="Required unless --no-residuals.")
+    s.add_argument("--no-residuals", action="store_true",
+                   help="Block A was cut without residuals: compare volume and mask alone. Refused with "
+                        "--residual or --v2-residual.")
+    s.add_argument("--indices", required=True)
+    s = sub.add_parser("index")
+    for k in ("index", "chip-dir", "out"):
+        s.add_argument(f"--{k}", required=True, type=Path)
+    s.add_argument("--residual-dir", type=Path, default=None, help="Required unless --no-residuals.")
+    s.add_argument("--arms", nargs="+", default=None,
+                   help=f"Method variants whose residuals each residual chip holds; default "
+                        f"{' '.join(DEFAULT_ARMS)}. Refused with --no-residuals.")
+    s.add_argument("--no-residuals", action="store_true",
+                   help="The set was cut without residuals: check the chip folder alone. Refused with "
+                        "--residual-dir or --arms.")
+    s = sub.add_parser("metadata")
+    s.add_argument("--kind", required=True, choices=("chips", "residual"))
+    for k in ("config", "index", "sums", "out"):
+        s.add_argument(f"--{k}", required=True, type=Path)
+    s.add_argument("--state-dir", type=Path, default=None, help="The blocks' state folder.")
+    s.add_argument("--extra", type=Path, default=None, help="JSON file of further members.")
+    a = p.parse_args(argv)
+    if a.cmd in ("against-v2", "index"):
+        res_args = {"against-v2": ("residual", "v2_residual"), "index": ("residual_dir", "arms")}[a.cmd]
+        given = [f"--{k.replace('_', '-')}" for k in res_args if getattr(a, k) is not None]
+        if a.no_residuals and given:
+            p.error(f"{a.cmd}: --no-residuals is refused with {' and '.join(given)}")
+        needed = [k for k in res_args if k != "arms"]
+        if not a.no_residuals and any(getattr(a, k) is None for k in needed):
+            p.error(f"{a.cmd}: {' and '.join('--' + k.replace('_', '-') for k in needed)} required unless "
+                    "--no-residuals")
+        if a.cmd == "index" and not a.no_residuals and a.arms is None:
+            a.arms = list(DEFAULT_ARMS)
+    if a.cmd == "scene-hashes":
+        rep = scene_hashes(a.scene_dir, a.sums, parse_indices(a.indices), a.kinds)
+        ok = rep["all_equal"]
+    elif a.cmd == "twice":
+        rep = twice(a.first, a.second, parse_indices(a.indices))
+        ok = rep["all_equal"]
+    elif a.cmd == "against-v2":
+        allowed = tuple(int(x) for x in yaml.safe_load(a.config.read_text())["block_a"])
+        rep = against_v2(a.index, a.chips, a.residual, a.v2_chips, a.v2_residual, parse_indices(a.indices),
+                         allowed)
+        ok = rep["all_equal"]
+    elif a.cmd == "index":
+        rep = index_check(a.index, a.chip_dir, a.residual_dir, a.arms)
+        ok = rep["all_ok"]
+    else:
+        extra = json.loads(a.extra.read_text()) if a.extra else {}
+        rep, ok = metadata(a.kind, a.config, a.index, a.sums, a.state_dir, extra), True
+    a.out.parent.mkdir(parents=True, exist_ok=True)
+    a.out.write_text(json.dumps(rep, indent=1))
+    print(json.dumps({k: v for k, v in rep.items() if k not in ("rows", "counts", "blocks")}, indent=1)[:2000])
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

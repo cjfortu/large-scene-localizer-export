@@ -1,0 +1,557 @@
+"""Start one training or scoring command detached on this host, on one named GPU, with a run record.
+
+The job outlives the terminal and the remote-desktop session that started
+it: it runs in a new session with no controlling terminal, stdin from
+``/dev/null``, stdout and stderr on ``<run_dir>/job.log``, and SIGHUP
+ignored. One host and one GPU a run; nothing here opens a connection to
+another host.
+
+In order, the launcher:
+
+1. refuses if ``<run_dir>/job.pid`` names a live process of the tooling, or
+   names a process of another host that has not written its exit file
+   (this host cannot check it);
+2. moves an earlier launch's files into ``launch_history/<k>/``;
+3. claims ``job.pid`` (created exclusively, so two launches racing on one
+   folder cannot both start);
+4. checks the GPU: ``--gpu none`` runs on the CPU with
+   ``CUDA_VISIBLE_DEVICES`` empty; a GPU index or UUID must be one
+   ``nvidia-smi`` lists, and is refused when ``nvidia-smi`` shows a compute
+   process on it unless ``--allow-busy-gpu`` is given;
+5. checks that the command's program and its ``--config`` file exist;
+6. writes ``job_record.json`` and ``pip_freeze.txt``: the commit and
+   ``git status --porcelain`` of the working folder, the host, the GPU's name
+   and memory, the env's name and the sha256 of its ``pip freeze``, the
+   command, the stated wall, the start time, and the ``--config`` YAML's text
+   and sha256;
+7. starts ``supervise_job.py``, which runs the command and writes
+   ``job_exit.json`` and then ``DONE`` or ``FAILED`` when it ends, and puts
+   its pid in ``job.pid``;
+8. with ``--watch``, starts ``watch_run.py`` on the run, detached the same
+   way, writing ``watch.log`` and ``watch.pid``.
+
+The job gets ``CUDA_VISIBLE_DEVICES`` as given, ``CUDA_DEVICE_ORDER=PCI_BUS_ID``
+(so an index means the GPU ``nvidia-smi`` lists under it), and
+``PYTHONUNBUFFERED=1`` (so the log, which the watcher reads for silence,
+advances as the job prints).
+
+The run folder has no default, so no command line can reach a run it does
+not name.
+
+Usage:
+    python scripts/run/launch_run.py --run-dir <runs_root>/my_run --gpu 0 --wall-h 6 \\
+        --expect training_result.json --watch -- \\
+        python scripts/segmenter/train_chips.py --config configs/segmenter/chips_raw.yaml \\
+        --output-root <runs_root>/my_run
+
+Exit codes: 0 started; 2 bad arguments; 3 refused (GPU, inputs, settings);
+4 refused because the pidfile names a live or unverifiable job.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import runlib  # noqa: E402  (the path insertion above makes the sibling module importable)
+
+HERE = Path(__file__).resolve().parent
+
+EXIT_BAD_ARGS = 2
+EXIT_REFUSED = 3
+EXIT_LIVE_PIDFILE = 4
+
+
+class Refused(Exception):
+    """A launch refused for a stated reason; ``code`` is the exit code the launcher returns."""
+
+    def __init__(self, msg: str, code: int = EXIT_REFUSED) -> None:
+        """Keep the message and the exit code.
+
+        Args:
+            msg: Why the launch is refused, naming the offending value.
+            code: The launcher's exit code.
+        """
+        super().__init__(msg)
+        self.code = code
+
+
+def parse_args(argv: list[str]) -> argparse.Namespace:
+    """Parse the launcher's command line; the job's command is everything after ``--``.
+
+    Args:
+        argv: The arguments, without the program name.
+
+    Returns:
+        The parsed arguments, with ``command`` the job's argv (non-empty).
+    """
+    p = argparse.ArgumentParser(description=__doc__.splitlines()[0],
+                                usage="launch_run.py --run-dir DIR --gpu {N|GPU-UUID|none} --wall-h H "
+                                      "--expect FILE [FILE ...] [options] -- COMMAND [ARG ...]")
+    p.add_argument("--run-dir", required=True,
+                   help="The run folder (created if absent). Required, no default.")
+    p.add_argument("--gpu", required=True,
+                   help="The one GPU of the run: an nvidia-smi index, a GPU UUID, or 'none' for the CPU.")
+    p.add_argument("--wall-h", type=float, required=True,
+                   help="Stated wall in hours, from a smoke's measured rate; the watcher alerts past "
+                        "wall_factor times it.")
+    p.add_argument("--expect", nargs="+", required=True, metavar="FILE",
+                   help="Output file(s) the job must leave; relative paths are under the run folder.")
+    p.add_argument("--silence-s", type=float, default=None,
+                   help="Seconds the log may go unwritten before the watcher alerts "
+                        "(default the settings' silence_limit_s).")
+    p.add_argument("--workdir", default=None,
+                   help="Folder the command runs in, and whose git state is recorded (default the current one).")
+    p.add_argument("--allow-busy-gpu", action="store_true",
+                   help="Start even when nvidia-smi shows a compute process on the GPU.")
+    p.add_argument("--watch", action="store_true", help="Also start watch_run.py, detached, into watch.log.")
+    p.add_argument("--settings", default=None, help="Tooling settings YAML (default configs/run/run_tooling.yaml).")
+    p.add_argument("command", nargs=argparse.REMAINDER, help="-- then the job's command line.")
+    a = p.parse_args(argv)
+    cmd = list(a.command)
+    if cmd and cmd[0] == "--":
+        cmd = cmd[1:]
+    if not cmd:
+        p.error("no command given: put the job's command line after --")
+    if not a.wall_h > 0:
+        p.error(f"--wall-h {a.wall_h!r}: expected hours > 0")
+    if a.silence_s is not None and not a.silence_s > 0:
+        p.error(f"--silence-s {a.silence_s!r}: expected seconds > 0")
+    a.command = cmd
+    a.argv = list(argv)
+    return a
+
+
+def check_pidfile(run_dir: Path) -> str:
+    """Refuse a second start while the run folder's pidfile names a live job.
+
+    Args:
+        run_dir: The run folder.
+
+    Returns:
+        A note on what was found: ``"no pidfile"``, ``"ended"`` (the exit
+        file is written), or why the pidfile is stale.
+
+    Raises:
+        Refused: The pidfile names a live process of the tooling on this
+            host, or a process of another host whose run has no exit file.
+    """
+    pidfile = run_dir / runlib.PID_FILE
+    try:
+        pid = runlib.read_pid(pidfile)
+    except ValueError as e:
+        raise Refused(f"{e}; remove it by hand once you know no job runs in {run_dir}", EXIT_LIVE_PIDFILE) from e
+    if pid is None:
+        return "no pidfile"
+    rec = runlib.read_json(run_dir / runlib.RECORD_FILE)
+    rec_host = rec.get("host") if isinstance(rec, dict) else None
+    # Checked before the exit file, as runlib.run_state does: a job that ends
+    # between the two reads is then seen as ended, never as live.
+    here = runlib.host_name()
+    state = None
+    if rec_host in (None, here):
+        state = runlib.pid_state(pid, (runlib.SUPERVISOR_SCRIPT, runlib.LAUNCHER_SCRIPT))
+    if (run_dir / runlib.EXIT_FILE).exists():
+        return "ended"
+    if rec_host not in (None, here):
+        raise Refused(f"{pidfile} names pid {pid} of host {rec_host!r} and the run has no exit file; this host "
+                      f"({here!r}) cannot check that pid. Run status or launch from {rec_host!r}, or remove the "
+                      f"pidfile once you know the job is gone.", EXIT_LIVE_PIDFILE)
+    if state == "alive":
+        raise Refused(f"{pidfile} names pid {pid}, a live job of this run folder; refusing to start a second. "
+                      f"Stop it with: kill -TERM -- -{pid}", EXIT_LIVE_PIDFILE)
+    return f"stale pidfile: pid {pid} is {'not running' if state == 'dead' else 'another program now'}"
+
+
+def archive_previous(run_dir: Path) -> Path | None:
+    """Move an earlier launch's files into ``launch_history/<k>/``, k counting from 1.
+
+    Exists so that relaunching into a run folder (a resume) keeps the record,
+    log and exit file of each earlier attempt instead of overwriting them.
+
+    Args:
+        run_dir: The run folder.
+
+    Returns:
+        The folder the files went to, or ``None`` when there were none.
+    """
+    present = [n for n in runlib.LAUNCH_FILES if (run_dir / n).exists()]
+    if not present:
+        return None
+    hist = run_dir / runlib.HISTORY_DIR
+    hist.mkdir(exist_ok=True)
+    k = 1 + max((int(d.name) for d in hist.iterdir() if d.name.isdigit()), default=0)
+    dest = hist / str(k)
+    dest.mkdir()
+    for n in present:
+        try:
+            os.replace(run_dir / n, dest / n)
+        except FileNotFoundError:
+            pass  # a racing launch moved it first; its exclusive pidfile claim decides which one starts
+    return dest
+
+
+def claim_pidfile(run_dir: Path) -> Path:
+    """Create ``job.pid`` exclusively, holding this launcher's pid until the supervisor's replaces it.
+
+    Args:
+        run_dir: The run folder.
+
+    Returns:
+        The pidfile.
+
+    Raises:
+        Refused: Another launch created the pidfile first.
+    """
+    pidfile = run_dir / runlib.PID_FILE
+    try:
+        fd = os.open(pidfile, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+    except FileExistsError as e:
+        raise Refused(f"{pidfile} was created by another launch while this one checked it", EXIT_LIVE_PIDFILE) from e
+    with os.fdopen(fd, "w") as f:
+        f.write(f"{os.getpid()}\n")
+    return pidfile
+
+
+def run_tool(argv: list[str], timeout_s: float, cwd: Path | None = None) -> subprocess.CompletedProcess:
+    """Run a local tool (git, pip, nvidia-smi) with a time bound and capture its output.
+
+    Args:
+        argv: The command.
+        timeout_s: Seconds it may take.
+        cwd: Folder to run in; ``None`` means the current one.
+
+    Returns:
+        The completed process; ``returncode`` 127 with the reason in
+        ``stderr`` when the program does not exist.
+
+    Raises:
+        Refused: The tool took longer than ``timeout_s``.
+    """
+    try:
+        return subprocess.run(argv, capture_output=True, text=True, timeout=timeout_s, cwd=cwd,
+                              stdin=subprocess.DEVNULL)
+    except FileNotFoundError as e:
+        return subprocess.CompletedProcess(argv, 127, "", f"not found: {e}")
+    except subprocess.TimeoutExpired as e:
+        raise Refused(f"{argv[0]} took over {timeout_s} s: {argv!r}") from e
+
+
+def query_gpus(nvidia_smi: str, timeout_s: float) -> list[dict]:
+    """The GPUs ``nvidia-smi`` lists on this host.
+
+    Args:
+        nvidia_smi: The executable.
+        timeout_s: Seconds the call may take.
+
+    Returns:
+        One dict a GPU: ``index`` (str), ``uuid``, ``name``, ``memory_total_mib`` (int, MiB).
+
+    Raises:
+        Refused: nvidia-smi is missing, fails, or prints a line it cannot parse.
+    """
+    r = run_tool([nvidia_smi, "--query-gpu=index,uuid,name,memory.total", "--format=csv,noheader,nounits"],
+                 timeout_s)
+    if r.returncode != 0:
+        raise Refused(f"{nvidia_smi} --query-gpu failed (rc {r.returncode}): {r.stderr.strip()}; a GPU run needs "
+                      f"it, or pass --gpu none for the CPU")
+    gpus = []
+    for line in r.stdout.splitlines():
+        if not line.strip():
+            continue
+        parts = [s.strip() for s in line.split(",")]
+        if len(parts) != 4 or not parts[3].isdigit():
+            raise Refused(f"{nvidia_smi} --query-gpu printed {line!r}, expected 'index, uuid, name, memory MiB'")
+        gpus.append({"index": parts[0], "uuid": parts[1], "name": parts[2], "memory_total_mib": int(parts[3])})
+    return gpus
+
+
+def query_compute_apps(nvidia_smi: str, timeout_s: float) -> list[dict]:
+    """The compute processes ``nvidia-smi`` shows on this host's GPUs.
+
+    Args:
+        nvidia_smi: The executable.
+        timeout_s: Seconds the call may take.
+
+    Returns:
+        One dict a process: ``gpu_uuid``, ``pid``, ``process_name``, ``used_memory_mib`` (str as printed).
+
+    Raises:
+        Refused: The call fails or prints a line it cannot parse.
+    """
+    r = run_tool([nvidia_smi, "--query-compute-apps=gpu_uuid,pid,process_name,used_memory",
+                  "--format=csv,noheader,nounits"], timeout_s)
+    if r.returncode != 0:
+        raise Refused(f"{nvidia_smi} --query-compute-apps failed (rc {r.returncode}): {r.stderr.strip()}")
+    apps = []
+    for line in r.stdout.splitlines():
+        if not line.strip():
+            continue
+        parts = [s.strip() for s in line.split(",")]
+        if len(parts) != 4:
+            raise Refused(f"{nvidia_smi} --query-compute-apps printed {line!r}, expected 4 fields")
+        apps.append({"gpu_uuid": parts[0], "pid": parts[1], "process_name": parts[2], "used_memory_mib": parts[3]})
+    return apps
+
+
+def resolve_gpu(spec: str, allow_busy: bool, settings: runlib.Settings) -> tuple[str, dict | str, list[dict]]:
+    """Pick the run's GPU and refuse one that already has a compute process.
+
+    Args:
+        spec: ``--gpu``: an nvidia-smi index, a UUID (``GPU-...``), or ``none``.
+        allow_busy: Start even when the GPU has a compute process.
+        settings: The tooling's settings (nvidia-smi path, time bound).
+
+    Returns:
+        ``(cuda_visible_devices, gpu, busy)``: the value exported to the job
+        (``spec`` as given, or ``""`` for none); the GPU's index, uuid, name and
+        memory, or ``"none"``; the compute processes seen on it.
+
+    Raises:
+        Refused: Several GPUs named, a GPU nvidia-smi does not list, or a busy
+            GPU without ``allow_busy``.
+    """
+    if spec.lower() == "none":
+        return "", "none", []
+    if "," in spec:
+        raise Refused(f"--gpu {spec!r}: one GPU a run; name one index or UUID")
+    gpus = query_gpus(settings.nvidia_smi, settings.subprocess_timeout_s)
+    match = [g for g in gpus if spec in (g["index"], g["uuid"])]
+    if not match:
+        listed = ", ".join(f"{g['index']} ({g['uuid']}, {g['name']})" for g in gpus) or "none"
+        raise Refused(f"--gpu {spec!r} is not a GPU of this host; nvidia-smi lists: {listed}")
+    gpu = match[0]
+    busy = [a for a in query_compute_apps(settings.nvidia_smi, settings.subprocess_timeout_s)
+            if a["gpu_uuid"] == gpu["uuid"]]
+    if busy and not allow_busy:
+        procs = "; ".join(f"pid {a['pid']} {a['process_name']} {a['used_memory_mib']} MiB" for a in busy)
+        raise Refused(f"GPU {gpu['index']} ({gpu['uuid']}) has compute processes: {procs}. Pick a free GPU, or "
+                      f"pass --allow-busy-gpu if sharing it is intended.")
+    return spec, gpu, busy
+
+
+def git_state(workdir: Path, timeout_s: float) -> tuple[str, str]:
+    """The commit and ``git status --porcelain`` of the working copy holding ``workdir``.
+
+    A restored export tree may not be a git repository yet; that is recorded
+    as ``NOT_A_CHECKOUT`` and does not refuse the launch.
+
+    Args:
+        workdir: The job's working folder.
+        timeout_s: Seconds each git call may take.
+
+    Returns:
+        ``(commit, porcelain)``.
+    """
+    head = run_tool(["git", "-C", str(workdir), "rev-parse", "HEAD"], timeout_s)
+    if head.returncode == 127:
+        return "git not found", "git not found"
+    if head.returncode != 0:
+        if "not a git repository" in head.stderr:
+            return runlib.NOT_A_CHECKOUT, runlib.NOT_A_CHECKOUT
+        return f"ERROR rc={head.returncode}: {head.stderr.strip()}", ""
+    st = run_tool(["git", "-C", str(workdir), "--no-optional-locks", "status", "--porcelain"], timeout_s)
+    porcelain = st.stdout if st.returncode == 0 else f"ERROR rc={st.returncode}: {st.stderr.strip()}"
+    return head.stdout.strip(), porcelain
+
+
+def env_name() -> str:
+    """The Python env's name: the active conda env, else the venv folder's name, else the prefix's name."""
+    return (os.environ.get("CONDA_DEFAULT_ENV") or Path(os.environ.get("VIRTUAL_ENV", "")).name
+            or Path(sys.prefix).name)
+
+
+def config_of(command: list[str], workdir: Path) -> dict | None:
+    """The ``--config <yaml>`` file the command names, as text and sha256.
+
+    Args:
+        command: The job's argv.
+        workdir: The folder a relative config path is resolved in.
+
+    Returns:
+        ``{"path", "sha256", "text"}``, or ``None`` when the command has no ``--config``.
+
+    Raises:
+        Refused: The named config file does not exist.
+    """
+    path = None
+    for i, a in enumerate(command):
+        if a == "--config" and i + 1 < len(command):
+            path = command[i + 1]
+        elif a.startswith("--config="):
+            path = a.split("=", 1)[1]
+    if path is None:
+        return None
+    p = Path(path) if Path(path).is_absolute() else workdir / path
+    if not p.is_file():
+        raise Refused(f"the command's --config {path!r} is not a file (looked at {p})")
+    data = p.read_bytes()
+    return {"path": str(p.resolve()), "sha256": hashlib.sha256(data).hexdigest(),
+            "text": data.decode(errors="replace")}
+
+
+def build_record(a: argparse.Namespace, run_dir: Path, workdir: Path, settings: runlib.Settings,
+                 cvd: str, gpu: dict | str, busy: list[dict]) -> dict:
+    """Assemble the run record and write ``pip_freeze.txt``.
+
+    Args:
+        a: The parsed arguments.
+        run_dir: The run folder.
+        workdir: The job's working folder.
+        settings: The tooling's settings.
+        cvd: The ``CUDA_VISIBLE_DEVICES`` value the job gets.
+        gpu: The GPU (``resolve_gpu``), or ``"none"``.
+        busy: Compute processes seen on the GPU (non-empty only with ``--allow-busy-gpu``).
+
+    Returns:
+        The record.
+
+    Raises:
+        Refused: The command's program or config does not exist, or pip freeze fails.
+    """
+    prog = a.command[0]
+    exe = shutil.which(prog, path=os.environ.get("PATH")) if os.sep not in prog else None
+    if exe is None:
+        cand = Path(prog) if Path(prog).is_absolute() else workdir / prog
+        if not cand.exists():
+            raise Refused(f"the command's program {prog!r} is not on PATH and not a file (looked at {cand})")
+        exe = str(cand)
+    cfg = config_of(a.command, workdir)
+    commit, porcelain = git_state(workdir, settings.subprocess_timeout_s)
+    fr = run_tool([sys.executable, "-m", "pip", "freeze"], settings.subprocess_timeout_s)
+    if fr.returncode != 0:
+        raise Refused(f"pip freeze with {sys.executable} failed (rc {fr.returncode}): {fr.stderr.strip()}")
+    (run_dir / runlib.FREEZE_FILE).write_text(fr.stdout)
+    start = time.time()
+    return {
+        "record_format": runlib.RECORD_FORMAT,
+        "run_dir": str(run_dir),
+        "host": runlib.host_name(),
+        "commit": commit,
+        "git_status_porcelain": porcelain,
+        "workdir": str(workdir),
+        "command": a.command,
+        "command_executable": exe,
+        "launcher_python": sys.executable,
+        "env_name": env_name(),
+        "pip_freeze_sha256": hashlib.sha256(fr.stdout.encode()).hexdigest(),
+        "pip_freeze_file": runlib.FREEZE_FILE,
+        "gpu_spec": a.gpu,
+        "gpu": gpu,
+        "gpu_busy_processes": busy,
+        "gpu_busy_allowed": bool(a.allow_busy_gpu),
+        "cuda_visible_devices": cvd,
+        "job_env_set": {"CUDA_VISIBLE_DEVICES": cvd, "CUDA_DEVICE_ORDER": "PCI_BUS_ID", "PYTHONUNBUFFERED": "1"},
+        "wall_stated_h": a.wall_h,
+        "wall_factor": settings.wall_factor,
+        "silence_limit_s": a.silence_s if a.silence_s is not None else settings.silence_limit_s,
+        "expected_outputs": [str(p if p.is_absolute() else run_dir / p) for p in map(Path, a.expect)],
+        "config": cfg,
+        "launcher_argv": [runlib.LAUNCHER_SCRIPT] + a.argv,
+        "start_epoch_s": start,
+        "start_time": runlib.now_iso(start),
+    }
+
+
+def spawn_detached(argv: list[str], log: Path, cwd: Path, env: dict) -> subprocess.Popen:
+    """Start a process in a new session with stdin from /dev/null and stdout and stderr appended to ``log``.
+
+    The new session (setsid) has no controlling terminal, so closing the
+    terminal or the desktop session that ran the launcher sends it no hangup,
+    and the process is the leader of its own process group.
+
+    Args:
+        argv: The command.
+        log: The file stdout and stderr go to (appended).
+        cwd: The working folder.
+        env: The environment.
+
+    Returns:
+        The started process (not waited for).
+    """
+    with open(log, "ab") as out:
+        return subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=out,
+                                stderr=subprocess.STDOUT, start_new_session=True, close_fds=True)
+
+
+def launch(a: argparse.Namespace) -> int:
+    """Check, record, and start one job; see the module docstring for the order.
+
+    Args:
+        a: The parsed arguments.
+
+    Returns:
+        0 when the job started.
+
+    Raises:
+        Refused: Any check failed; the pidfile this launch claimed is removed first.
+    """
+    settings = runlib.load_settings(a.settings)
+    run_dir = Path(a.run_dir).resolve()
+    workdir = Path(a.workdir).resolve() if a.workdir else Path.cwd()
+    if not workdir.is_dir():
+        raise Refused(f"--workdir {a.workdir!r} is not a folder")
+    run_dir.mkdir(parents=True, exist_ok=True)
+    found = check_pidfile(run_dir)
+    moved = archive_previous(run_dir)
+    pidfile = claim_pidfile(run_dir)
+    try:
+        cvd, gpu, busy = resolve_gpu(a.gpu, a.allow_busy_gpu, settings)
+        record = build_record(a, run_dir, workdir, settings, cvd, gpu, busy)
+        runlib.write_atomic(run_dir / runlib.RECORD_FILE, json.dumps(record, indent=2) + "\n")
+        env = dict(os.environ)
+        env.update(record["job_env_set"])
+        sup = spawn_detached([sys.executable, str(HERE / runlib.SUPERVISOR_SCRIPT), str(run_dir)],
+                             run_dir / runlib.LOG_FILE, workdir, env)
+    except BaseException:
+        pidfile.unlink(missing_ok=True)
+        raise
+    runlib.write_atomic(pidfile, f"{sup.pid}\n")
+    print(f"pidfile: {found}" + (f"; earlier launch moved to {moved}" if moved else ""))
+    print(f"started pid {sup.pid} on {record['host']} (gpu {runlib.gpu_label(record)}, "
+          f"CUDA_VISIBLE_DEVICES={cvd!r}), wall stated {a.wall_h} h")
+    print(f"  record: {run_dir / runlib.RECORD_FILE}")
+    print(f"  log:    {run_dir / runlib.LOG_FILE}")
+    print(f"  stop:   kill -TERM -- -{sup.pid}")
+    if a.watch:
+        w = spawn_detached([sys.executable, str(HERE / runlib.WATCHER_SCRIPT), "--run-dir", str(run_dir)]
+                           + (["--settings", str(Path(a.settings).resolve())] if a.settings else []),
+                           run_dir / runlib.WATCH_LOG_FILE, workdir, dict(os.environ))
+        runlib.write_atomic(run_dir / runlib.WATCH_PID_FILE, f"{w.pid}\n")
+        print(f"  watch:  pid {w.pid}, {run_dir / runlib.WATCH_LOG_FILE}")
+    else:
+        print(f"  watch:  python {HERE / runlib.WATCHER_SCRIPT} --run-dir {run_dir}")
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Parse, launch, and turn a refusal into its message and exit code.
+
+    Args:
+        argv: The arguments; ``None`` means ``sys.argv[1:]``.
+
+    Returns:
+        The exit code (module docstring).
+    """
+    a = parse_args(list(sys.argv[1:] if argv is None else argv))
+    try:
+        return launch(a)
+    except Refused as e:
+        print(f"REFUSED: {e}", file=sys.stderr)
+        return e.code
+    except ValueError as e:
+        print(f"REFUSED: {e}", file=sys.stderr)
+        return EXIT_REFUSED
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,527 @@
+"""The layered chips as the Stage 3 model's input, in five input configurations (spec_0005 D1, D3, D4, D5, D15).
+
+A chip is one 128 px cell of a 64 x 512 x 512 layered scene, all 64 frames:
+``layered_v2_128x128x64`` holds the chip as the sensor delivered it and its
+ground-truth mask, and ``layered_v2_residual_128x128x64`` holds the A1 and A3 front
+ends' residuals of the same cells with where each has a residual. A front end
+is the non-learned preprocessing that suppresses background before Stage 3,
+and its residual is the input frames minus its prediction of the background,
+in read-noise sigma. The Stage 3 model is trained on one of three inputs,
+with everything else held equal:
+
+| Input configuration | Input to the model, ``(1, T, H, W)`` float32 | Where it has an input |
+|---|---|---|
+| ``raw`` | ``(counts - m) / sigma``, ``m`` the median of the chip's own voxels | every voxel |
+| ``a1`` | the A1 residual, in read-noise sigma as stored | the residual record's ``valid_a1`` |
+| ``a3`` | the A3 residual, in read-noise sigma as stored | the residual record's ``valid_a3`` |
+
+``sigma`` is the sensor's read noise, 16 counts, a fact a method may be told
+(spec_0002 D14); nothing is clipped and no further scale is applied. A voxel
+where a residual input configuration has no input is 0 in the input. Ground
+truth is the chip's own mask, 255 read as 1.0, the same for every input configuration,
+in the sensor's frame as every residual of the v2 sets is.
+
+This module exists because ``localizer.common.data.MoverDataset`` divides by
+255 (right for the ``uint8`` swarm sets, wrong for ``uint16`` counts), splits
+at random (the layered sets are split by index, the owner's rule of
+2026-11-27), and knows no residual or valid mask. The residual reader here
+restates ``localizer.gate.residual_dataset.load_residual``'s layout because
+``segmenter`` may import ``common`` only (``tests/test_layering.py``); a test
+holds the two readers equal on the same files.
+
+The training chip sets of spec_0006 (``layered_v2_train_128x128x64`` and its
+residual set) are laid out the same way, with the chip's own index ``j`` and
+its own label in the stem, and grow one index range at a time: block A is
+chips ``[0, N_A)``, listed in ``chip_index_A.csv`` at the set's root, and
+later index ranges only add chips of higher ``j`` (spec_0006 Note 1 item 1).
+``training_block`` reads the index file of such a range and returns the fixed
+range it lists, after checking that every chip of it is on disk, so a run
+trains on the range as promoted whatever else the folder holds by then. ``block_marks``
+reads a 0/1 column of the same file (``holds_followed``), for a stream that
+oversamples the chips the column flags (spec_0005 Note 6 item 4).
+
+Two more input configurations are early-fusion inputs: they give one model several inputs
+of the same chip as channels (spec_0005 Note 10, D15), the data channels first and then, for
+each residual among them, where it has a residual:
+
+| Input configuration | Channels, in order | Count |
+|---|---|---|
+| ``raw_a3`` | raw; A3 residual; where A3 has one | 3 |
+| ``raw_a3_a1`` | raw; A3 residual; A1 residual; where A3 has one; where A1 has one | 5 |
+
+Each data channel is exactly what its single-channel input configuration is
+given, and a "where" channel is that configuration's valid mask as 1.0 or 0.0.
+The raw chip is there at every voxel, so an early-fusion input configuration's
+``valid`` is all True and its loss runs over every voxel, as the raw input
+configuration's does (D16). Without the "where"
+channels a residual's 0 where it has no input could not be told from a
+residual of 0.
+
+Arrays follow ``(T, H, W)``: frames x rows x columns; a sample adds a leading
+channel axis, ``(C, T, H, W)`` with ``C`` the input configuration's channel count
+(``arm_channels``: 1 for a single-channel configuration), and a batch ``(B, C, T, H, W)``.
+"""
+
+from __future__ import annotations
+
+import csv
+import hashlib
+import re
+from dataclasses import dataclass
+from pathlib import Path
+
+import numpy as np
+import torch
+from torch.utils.data import DataLoader, Dataset
+
+ARMS: tuple[str, ...] = ("raw", "a1", "a3")
+"""The three input configurations of spec_0005 D1, each a single-channel input."""
+
+MULTI_INPUT_ARMS: dict[str, tuple[str, ...]] = {"raw_a3": ("raw", "a3"), "raw_a3_a1": ("raw", "a3", "a1")}
+"""The early-fusion input configurations of spec_0005 Note 10 (D15): each one's single-channel
+input configurations, in channel order."""
+
+ALL_ARMS: tuple[str, ...] = ARMS + tuple(MULTI_INPUT_ARMS)
+"""Every input configuration a model may be given: the three of D1, then the two of D15."""
+
+RESIDUAL_ARMS: tuple[str, ...] = ("a1", "a3")
+"""The input configurations whose input is a front end's residual alone; their loss and score are
+over the valid voxels."""
+
+
+def check_arm(arm: str) -> str:
+    """Validate an input configuration's name against ``ALL_ARMS``; raises naming it.
+
+    Args:
+        arm: The input configuration.
+
+    Returns:
+        ``arm``.
+    """
+    if arm not in ALL_ARMS:
+        raise ValueError(f"arm must be one of {ALL_ARMS}; got {arm!r}")
+    return arm
+
+
+def arm_inputs(arm: str) -> tuple[str, ...]:
+    """The single-channel input configurations whose inputs make ``arm``'s data channels, in channel order.
+
+    Args:
+        arm: One of ``ALL_ARMS``.
+
+    Returns:
+        ``(arm,)`` for a single-channel input configuration; ``MULTI_INPUT_ARMS[arm]`` otherwise.
+    """
+    return MULTI_INPUT_ARMS.get(check_arm(arm), (arm,))
+
+
+def arm_residuals(arm: str) -> tuple[str, ...]:
+    """The residual input configurations among ``arm``'s inputs, in channel order: the residuals
+    the configuration reads.
+
+    Args:
+        arm: One of ``ALL_ARMS``.
+
+    Returns:
+        ``()`` for ``raw``; ``("a3",)`` for ``raw_a3``; ``("a3", "a1")`` for ``raw_a3_a1``.
+    """
+    return tuple(x for x in arm_inputs(arm) if x in RESIDUAL_ARMS)
+
+
+def arm_channels(arm: str) -> int:
+    """The input channels of ``arm``'s model (spec_0005 D15, D17).
+
+    1 for a single-channel input configuration, whose input is one channel. An
+    early-fusion input configuration has one data channel an input and one
+    "where" channel a residual: 3 for ``raw_a3``, 5 for ``raw_a3_a1``.
+
+    Args:
+        arm: One of ``ALL_ARMS``.
+
+    Returns:
+        The channel count, >= 1.
+    """
+    if arm in MULTI_INPUT_ARMS:
+        return len(arm_inputs(arm)) + len(arm_residuals(arm))
+    check_arm(arm)
+    return 1
+
+
+RESIDUAL_DTYPE = np.float16
+"""Storage type of a residual chip (``localizer.gate.residual_dataset.RESIDUAL_DTYPE``)."""
+
+RECORD_DIR = "front_end"
+"""Folder of the residual chips' records (``localizer.gate.residual_dataset.RECORD_DIR``)."""
+
+_STEM = re.compile(r"^vid(\d+)_([01])$")
+
+
+def stem_label(stem: str) -> int:
+    """The label in a chip's stem ``vid{idx}_{label}``: 1 present, 0 absent.
+
+    The label follows ``idx % 4`` and is in the file name (spec_0005 D12 item
+    8). It is read for metrics on absent chips and never handed to the model.
+
+    Args:
+        stem: ``vid{idx}_{label}``.
+
+    Returns:
+        0 or 1.
+    """
+    m = _STEM.match(stem)
+    if m is None:
+        raise ValueError(f"chip stem must be vid<idx>_<0|1>; got {stem!r}")
+    return int(m.group(2))
+
+
+def chip_stems(chip_root: str | Path, lo: int, hi: int) -> list[tuple[int, str]]:
+    """The chips with index in ``[lo, hi]``, in index order, from the volume files' names.
+
+    The order is by index whatever order the directory lists the files in,
+    so a split is the same set in the same order on every host.
+
+    Args:
+        chip_root: The chip set folder, holding ``data_all/vid{idx}_{label}.npy``.
+        lo: First index, inclusive, >= 0.
+        hi: Last index, inclusive, >= ``lo``.
+
+    Returns:
+        ``[(idx, stem), ...]`` with ``hi - lo + 1`` entries.
+
+    Raises:
+        ValueError: on a bad range, a name that is not ``vid{idx}_{label}.npy``,
+            an index that appears twice, or an index of the range that the set
+            does not hold (the range lies outside the set).
+    """
+    if not (isinstance(lo, (int, np.integer)) and isinstance(hi, (int, np.integer)) and 0 <= lo <= hi):
+        raise ValueError(f"index range must be integers with 0 <= lo <= hi; got [{lo!r}, {hi!r}]")
+    found: dict[int, str] = {}
+    data_dir = Path(chip_root) / "data_all"
+    if not data_dir.is_dir():
+        raise ValueError(f"no data_all folder under {chip_root}")
+    for p in data_dir.glob("vid*.npy"):
+        m = _STEM.match(p.stem)
+        if m is None:
+            raise ValueError(f"unexpected chip file name {p.name} under {data_dir}")
+        idx = int(m.group(1))
+        if idx in found:
+            raise ValueError(f"index {idx} appears twice under {data_dir}: {found[idx]} and {p.stem}")
+        found[idx] = p.stem
+    missing = [i for i in range(int(lo), int(hi) + 1) if i not in found]
+    if missing:
+        raise ValueError(f"index range [{lo}, {hi}] lies outside the chip set {chip_root}: "
+                         f"{len(missing)} indices missing, first {missing[0]}")
+    return [(i, found[i]) for i in range(int(lo), int(hi) + 1)]
+
+
+def unpack_valid(packed: np.ndarray, shape: tuple[int, int, int]) -> np.ndarray:
+    """Unpack a bit-packed valid mask (``numpy.packbits`` of the flattened volume).
+
+    Args:
+        packed: ``uint8`` bytes.
+        shape: ``(T, H, W)`` of the mask.
+
+    Returns:
+        bool ``(T, H, W)``.
+    """
+    n = int(np.prod(shape))
+    p = np.asarray(packed, dtype=np.uint8).ravel()
+    if p.size != (n + 7) // 8:
+        raise ValueError(f"packed mask holds {p.size} bytes; shape {shape} needs {(n + 7) // 8}")
+    return np.unpackbits(p, count=n).astype(bool).reshape(shape)
+
+
+def read_residual_chip(residual_root: str | Path, arm: str, stem: str) -> tuple[np.ndarray, np.ndarray]:
+    """One residual chip and where its input configuration has a residual.
+
+    Args:
+        residual_root: The residual chip set folder.
+        arm: ``"a1"`` or ``"a3"``.
+        stem: ``vid{idx}_{label}``.
+
+    Returns:
+        ``(residual, valid)``: ``float16`` ``(T, H, W)`` read-noise sigma,
+        0 where there is no residual; bool ``(T, H, W)``.
+
+    Raises:
+        ValueError: on an input configuration that is not a residual one, or a residual whose
+            shape or type is not the one its record gives.
+    """
+    if arm not in RESIDUAL_ARMS:
+        raise ValueError(f"residual input configuration must be one of {RESIDUAL_ARMS}; got {arm!r}")
+    root = Path(residual_root)
+    with np.load(root / RECORD_DIR / f"{stem}.npz", allow_pickle=False) as z:
+        shape = tuple(int(x) for x in z["shape"])
+        packed = z[f"valid_{arm}"]
+    res = np.load(root / f"data_{arm}" / f"{stem}.npy", allow_pickle=False)
+    if res.shape != shape or res.dtype != RESIDUAL_DTYPE:
+        raise ValueError(f"{arm} {stem}: residual is {res.dtype} {res.shape}; its record says "
+                         f"{np.dtype(RESIDUAL_DTYPE)} {shape}")
+    return res, unpack_valid(packed, shape)
+
+
+def raw_input(counts: np.ndarray, read_noise_counts: float) -> np.ndarray:
+    """A raw chip in read-noise sigma about its own median (spec_0005 D3).
+
+    The median of the chip's voxels stands in for the background level, which
+    the model is not told; the read noise is a sensor fact. Nothing is
+    clipped: a hot pixel or a bright target stays as bright as it came.
+
+    Args:
+        counts: ``(T, H, W)`` sensor counts, any integer or real type.
+        read_noise_counts: Read noise, counts, > 0.
+
+    Returns:
+        float32 ``(T, H, W)``, ``(counts - median) / read_noise_counts``.
+    """
+    if not (np.isfinite(read_noise_counts) and read_noise_counts > 0):
+        raise ValueError(f"read_noise_counts must be a finite number > 0; got {read_noise_counts!r}")
+    c = np.asarray(counts)
+    m = np.median(c)
+    return ((c.astype(np.float64) - m) / float(read_noise_counts)).astype(np.float32)
+
+
+class LayeredChipDataset(Dataset):
+    """The chips of one index range as one input configuration's input, ground truth and valid mask.
+
+    Each item is a dict:
+
+    - ``input``: float32 ``(C, T, H, W)``, the input configuration's input (module
+      tables), ``C = arm_channels(arm)``: 1 for a single-channel configuration;
+    - ``truth``: float32 ``(1, T, H, W)``, the chip's mask, 0.0 or 1.0;
+    - ``valid``: bool ``(1, T, H, W)``, where the configuration has an input (all
+      True for ``raw`` and for an early-fusion configuration, which holds the raw chip);
+    - ``stem``: ``vid{idx}_{label}``; ``idx``: int; ``label``: int.
+
+    Only ``input`` is ever handed to the model (spec_0005 D12); the label is
+    carried for the absent chips' metrics.
+
+    Args:
+        chip_root: ``layered_v2_128x128x64`` folder.
+        residual_root: ``layered_v2_residual_128x128x64`` folder; may be None
+            for the raw input configuration.
+        arm: One of ``ALL_ARMS``.
+        index_range: ``(lo, hi)``, inclusive.
+        read_noise_counts: Read noise, counts (16.0 for the layered sets).
+    """
+
+    def __init__(self, chip_root: str | Path, residual_root: str | Path | None, arm: str,
+                 index_range: tuple[int, int], read_noise_counts: float) -> None:
+        check_arm(arm)
+        if arm_residuals(arm) and residual_root is None:
+            raise ValueError(f"input configuration {arm!r} reads residual chips; residual_root is None")
+        if len(index_range) != 2:
+            raise ValueError(f"index_range must be (lo, hi); got {index_range!r}")
+        if not (np.isfinite(read_noise_counts) and read_noise_counts > 0):
+            raise ValueError(f"read_noise_counts must be a finite number > 0; got {read_noise_counts!r}")
+        self.chip_root = Path(chip_root)
+        self.residual_root = None if residual_root is None else Path(residual_root)
+        self.arm = arm
+        self.read_noise_counts = float(read_noise_counts)
+        self.chips = chip_stems(self.chip_root, int(index_range[0]), int(index_range[1]))
+
+    def __len__(self) -> int:
+        return len(self.chips)
+
+    def _single(self, arm: str, stem: str) -> tuple[np.ndarray, np.ndarray]:
+        """One single-channel input configuration's input and valid mask for a chip: float32 and bool
+        ``(T, H, W)``."""
+        if arm == "raw":
+            counts = np.load(self.chip_root / "data_all" / f"{stem}.npy", allow_pickle=False)
+            x = raw_input(counts, self.read_noise_counts)
+            valid = np.ones(x.shape, dtype=bool)
+        else:
+            res, valid = read_residual_chip(self.residual_root, arm, stem)
+            # A voxel without a residual is 0 in the input (D3); the stored
+            # value there is already 0, and this makes it so whatever is stored.
+            x = np.where(valid, res.astype(np.float32), np.float32(0.0))
+        return x, valid
+
+    def __getitem__(self, i: int) -> dict:
+        idx, stem = self.chips[i]
+        mask = np.load(self.chip_root / "label_msk" / f"{stem}_mask.npy", allow_pickle=False)
+        if self.arm not in MULTI_INPUT_ARMS:
+            x, valid = self._single(self.arm, stem)
+            x = x[None]
+        else:
+            # D15: each data channel is what its single-channel input configuration is
+            # given, in the configuration's order, then one "where" channel a residual,
+            # 1.0 where it has one. The raw chip covers every voxel, so the
+            # configuration's valid mask is all True (D16).
+            parts = {a: self._single(a, stem) for a in arm_inputs(self.arm)}
+            x = np.stack([parts[a][0] for a in arm_inputs(self.arm)]
+                         + [parts[a][1].astype(np.float32) for a in arm_residuals(self.arm)])
+            valid = np.ones(x.shape[1:], dtype=bool)
+        if mask.shape != x.shape[1:]:
+            raise ValueError(f"{stem}: mask {mask.shape} and {self.arm} input {x.shape[1:]} differ in shape")
+        truth = (mask > 0).astype(np.float32)
+        return {"input": x, "truth": truth[None], "valid": valid[None], "stem": stem, "idx": idx,
+                "label": stem_label(stem)}
+
+
+INDEX_FIRST_COLUMN = "j"
+"""First column of a training chip set's index file: the chip's own index (spec_0006 D1, D4)."""
+
+
+@dataclass(frozen=True)
+class TrainingBlock:
+    """An index range of a training chip set as its index file lists it (spec_0006 Note 1; spec_0005 Note 3 item 1).
+
+    Attributes:
+        index_path: The range's index file, e.g. ``<set>/chip_index_A.csv``.
+        index_sha256: Its sha256, so a run records which list it read.
+        n_chips: Chips the file lists, ``N_A`` for block A.
+        index_range: ``(0, n_chips - 1)``, inclusive, as ``LayeredChipDataset`` takes it.
+    """
+
+    index_path: str
+    index_sha256: str
+    n_chips: int
+    index_range: tuple[int, int]
+
+    def record(self) -> dict:
+        """The index range as plain values, for a run record or a training-log entry."""
+        return {"index_file": self.index_path, "index_sha256": self.index_sha256, "n_chips": self.n_chips,
+                "index_range": list(self.index_range)}
+
+
+def training_block(chip_root: str | Path, residual_root: str | Path | None, arm: str,
+                   index_name: str) -> TrainingBlock:
+    """The fixed chip range a promoted index file lists, read from that file, with every chip of it on disk.
+
+    The index file sits at the chip set's root (``chip_index_A.csv`` for
+    block A). Its first column is ``j``, which must run 0, 1, 2, ... with no
+    gap; the range is chips ``[0, N)`` with ``N`` its rows. Files of higher
+    ``j`` in the folders (a later index range being promoted) are not part of it
+    and do not change it. Where the file has a ``stem`` column, each stem
+    must be the chip file's. Every chip of the range must have its volume
+    and mask, and for a residual input configuration its residual and record.
+
+    Args:
+        chip_root: The training chip set (``layered_v2_train_128x128x64``).
+        residual_root: Its residual set; may be None for ``raw``.
+        arm: One of ``ALL_ARMS``; decides which residual files must exist (every
+            residual among its inputs, ``arm_residuals``).
+        index_name: The index file's name under ``chip_root``.
+
+    Returns:
+        The index range.
+
+    Raises:
+        ValueError: naming the value, on a missing or empty index file, a
+            first column that is not ``j``, a ``j`` out of sequence, a stem
+            that differs from the file's, or a missing chip file.
+    """
+    check_arm(arm)
+    if arm_residuals(arm) and residual_root is None:
+        raise ValueError(f"input configuration {arm!r} reads residual chips; the training residual root is None")
+    if not index_name or Path(index_name).name != index_name:
+        raise ValueError(f"the index file must be a file name at the chip set's root; got {index_name!r}")
+    root = Path(chip_root)
+    path = root / index_name
+    if not path.is_file():
+        raise ValueError(f"no training index file {path}")
+    raw = path.read_bytes()
+    rows = list(csv.reader(raw.decode("utf-8").splitlines()))
+    if not rows or not rows[0] or rows[0][0] != INDEX_FIRST_COLUMN:
+        raise ValueError(f"{path}: the first column must be {INDEX_FIRST_COLUMN!r}; header is "
+                         f"{rows[0] if rows else None!r}")
+    header, body = rows[0], rows[1:]
+    if not body:
+        raise ValueError(f"{path} lists no chip")
+    stem_col = header.index("stem") if "stem" in header else None
+    for k, row in enumerate(body):
+        try:
+            j = int(row[0])
+        except (ValueError, IndexError):
+            raise ValueError(f"{path}: row {k + 1} holds j={row[0] if row else None!r}, not an integer") from None
+        if j != k:
+            raise ValueError(f"{path}: j is not contiguous from 0: row {k + 1} holds j={j}, expected {k}")
+    n = len(body)
+    found = dict(chip_stems(root, 0, n - 1))
+    missing = []
+    for k, row in enumerate(body):
+        stem = found[k]
+        if stem_col is not None and row[stem_col] != stem:
+            raise ValueError(f"{path}: j={k} lists stem {row[stem_col]!r}; the chip file is {stem}.npy")
+        need = [root / "label_msk" / f"{stem}_mask.npy"]
+        res_arms = arm_residuals(arm)
+        if res_arms:
+            res = Path(residual_root)
+            need += [res / f"data_{a}" / f"{stem}.npy" for a in res_arms] + [res / RECORD_DIR / f"{stem}.npz"]
+        missing += [p for p in need if not p.is_file()]
+    if missing:
+        raise ValueError(f"block of {path}: {len(missing)} chip files missing, first {missing[0]}")
+    return TrainingBlock(str(path), hashlib.sha256(raw).hexdigest(), n, (0, n - 1))
+
+
+def block_marks(block: TrainingBlock, column: str) -> np.ndarray:
+    """Which chips of an index range a 0/1 column of its index file flags for oversampling, in ``j`` order
+    (spec_0005 Note 6 item 4).
+
+    The trainer oversamples those chips (``holds_followed``: the chips that
+    hold the target the line of sight follows, 0.040 of T10, the 31 001-chip
+    training set, and 0.546 of the validation chips' target-following present
+    ones). The file is read again here and must be the one the range was read
+    from, byte for byte, so the oversampling flags belong to the range the run
+    trains on.
+
+    Args:
+        block: The index range, from ``training_block``.
+        column: The index file's column; every row holds ``0`` or ``1``.
+
+    Returns:
+        bool ``(block.n_chips,)``; entry ``j`` True where chip ``j`` is flagged for oversampling.
+
+    Raises:
+        ValueError: naming the value, on a file that differs from the range's
+            sha256, a column the header does not hold, a row whose value is
+            not ``0`` or ``1``, or a row count that is not the range's.
+    """
+    path = Path(block.index_path)
+    raw = path.read_bytes()
+    sha = hashlib.sha256(raw).hexdigest()
+    if sha != block.index_sha256:
+        raise ValueError(f"{path} has sha256 {sha}; the block was read from a file of sha256 {block.index_sha256}")
+    rows = list(csv.reader(raw.decode("utf-8").splitlines()))
+    header, body = rows[0], rows[1:]
+    if column not in header:
+        raise ValueError(f"{path} has no column {column!r}; its header is {header!r}")
+    if len(body) != block.n_chips:
+        raise ValueError(f"{path} lists {len(body)} chips; the index range holds {block.n_chips}")
+    c = header.index(column)
+    bad = [(k, row[c] if c < len(row) else None) for k, row in enumerate(body)
+           if c >= len(row) or row[c] not in ("0", "1")]
+    if bad:
+        raise ValueError(f"{path}: column {column!r} must hold 0 or 1; j={bad[0][0]} holds {bad[0][1]!r} "
+                         f"({len(bad)} such rows)")
+    return np.array([row[c] == "1" for row in body], dtype=bool)
+
+
+def make_chip_loader(dataset: Dataset, batch_size: int, num_workers: int, shuffle: bool,
+                     generator: torch.Generator | None = None) -> DataLoader:
+    """A DataLoader over a chip dataset whose shuffle and worker seeds come from ``generator``.
+
+    With a generator given, neither the shuffle order nor the workers' base
+    seed draws on torch's global random state, so a run stopped after an
+    interval (the trainer's unit: one pass over the training set under
+    ``train_order: shuffle``, an interval of 225 optimizer steps under
+    ``permutation_stream``) and resumed sees the same batches and the same
+    global state as one that was not stopped. The trainer reseeds the
+    generator each interval.
+
+    Args:
+        dataset: The chips: a ``LayeredChipDataset``, or a ``Subset`` of one
+            in the order an interval of the stream takes them.
+        batch_size: Chips a batch, >= 1.
+        num_workers: Loader worker processes, >= 0.
+        shuffle: Reorder each epoch.
+        generator: Source of the order and the workers' seeds.
+
+    Returns:
+        The loader.
+    """
+    if batch_size < 1 or num_workers < 0:
+        raise ValueError(f"batch_size must be >= 1 and num_workers >= 0; got {batch_size}, {num_workers}")
+    return DataLoader(dataset, batch_size=batch_size, shuffle=shuffle, num_workers=num_workers,
+                      generator=generator, persistent_workers=False)

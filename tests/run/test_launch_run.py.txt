@@ -1,0 +1,366 @@
+"""Tests of scripts/run/launch_run.py and supervise_job.py: refusals, detachment, the GPU, the record, the end.
+
+Every job here is a few lines of Python run on the CPU; every run folder is
+under pytest's tmp_path; nvidia-smi is the stub of conftest.py.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import signal
+import socket
+import subprocess
+import time
+from pathlib import Path
+
+import pytest
+
+from tests.run.conftest import py, runlib, wait_dead, wait_for
+
+SLEEPER = py("import time; print('job up', flush=True); time.sleep(60)")
+"""A job that stays alive for the length of any test; teardown kills it."""
+
+
+def _git(cwd: Path, *args: str) -> str:
+    """Run git in a scratch repository with no global or system config (no hooks, no signing)."""
+    env = {**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+    r = subprocess.run(["git", "-c", "user.name=test", "-c", "user.email=test", "-c", "commit.gpgsign=false", *args],
+                       cwd=cwd, env=env, capture_output=True, text=True, check=True)
+    return r.stdout.strip()
+
+
+def test_refuses_without_run_dir(tooling):
+    """No --run-dir: argparse refuses (exit 2) and the job never runs, so no default can reach a real run."""
+    marker = tooling.root / "job_ran"
+    r = tooling.run("launch_run.py", "--gpu", "none", "--wall-h", "1", "--expect", "out.txt", "--",
+                    *py(f"open({str(marker)!r}, 'w')"))
+    assert r.returncode == 2
+    assert "--run-dir" in r.stderr
+    time.sleep(0.5)  # long enough for a wrongly started job to have written its marker
+    assert not marker.exists()
+    assert list(tooling.root.iterdir()) == []
+
+
+@pytest.mark.parametrize("drop", ["--gpu", "--wall-h", "--expect"])
+def test_refuses_without_gpu_wall_or_expect(tooling, drop):
+    """--gpu, --wall-h and --expect have no defaults either: each one left out is refused."""
+    full = {"--gpu": ["none"], "--wall-h": ["1"], "--expect": ["out.txt"]}
+    args = ["--run-dir", str(tooling.root / "r")]
+    for k, v in full.items():
+        if k != drop:
+            args += [k, *v]
+    r = tooling.run("launch_run.py", *args, "--", "true")
+    assert r.returncode == 2 and drop in r.stderr
+    assert not (tooling.root / "r").exists()
+
+
+def test_refuses_without_command(tooling):
+    """A launch with nothing after -- is refused before anything is written."""
+    r = tooling.run("launch_run.py", "--run-dir", str(tooling.root / "r"), "--gpu", "none", "--wall-h", "1",
+                    "--expect", "out.txt")
+    assert r.returncode == 2 and "no command" in r.stderr
+    assert not (tooling.root / "r").exists()
+
+
+def test_refuses_second_start_while_pidfile_names_live_job(tooling):
+    """A second launch into a folder whose pidfile names a live supervisor exits 4 and changes nothing."""
+    run = tooling.root / "r"
+    assert tooling.launch(run, *SLEEPER).returncode == 0
+    pid = runlib.read_pid(run / runlib.PID_FILE)
+    record_before = (run / runlib.RECORD_FILE).read_text()
+    r = tooling.launch(run, *py("print('second')"))
+    assert r.returncode == 4
+    assert f"pid {pid}" in r.stderr and "live job" in r.stderr
+    assert runlib.read_pid(run / runlib.PID_FILE) == pid
+    assert (run / runlib.RECORD_FILE).read_text() == record_before
+    assert not (run / runlib.HISTORY_DIR).exists()
+
+
+def test_starts_again_after_stale_pidfile(tooling):
+    """A pidfile naming a dead pid, with no exit file, is stale: the launch starts and keeps the old files."""
+    run = tooling.root / "r"
+    run.mkdir()
+    dead = subprocess.Popen(["true"])
+    dead.wait()  # reaped, so the pid names no process
+    (run / runlib.PID_FILE).write_text(f"{dead.pid}\n")
+    (run / runlib.LOG_FILE).write_text("old log\n")
+    r = tooling.launch(run, *py(f"open({str(run / 'out.txt')!r}, 'w').write('x')"))
+    assert r.returncode == 0, r.stderr
+    assert "stale pidfile" in r.stdout and "not running" in r.stdout
+    assert (run / runlib.HISTORY_DIR / "1" / runlib.LOG_FILE).read_text() == "old log\n"
+    assert wait_for(run / runlib.DONE_FILE)
+
+
+def test_pidfile_naming_another_program_is_stale(tooling):
+    """A pidfile whose pid is now a live process that is not the tooling (pid reused) does not block a start."""
+    run = tooling.root / "r"
+    run.mkdir()
+    other = subprocess.Popen(["sleep", "60"], start_new_session=True)
+    tooling.pids.append(other.pid)
+    (run / runlib.PID_FILE).write_text(f"{other.pid}\n")
+    r = tooling.launch(run, *py(f"open({str(run / 'out.txt')!r}, 'w').write('x')"))
+    assert r.returncode == 0, r.stderr
+    assert "another program now" in r.stdout
+    assert other.poll() is None  # the unrelated process was left alone
+
+
+def test_refuses_pidfile_of_another_host_without_exit_file(tooling):
+    """A pidfile of a run recorded on another host cannot be checked from here, so the launch refuses."""
+    run = tooling.root / "r"
+    run.mkdir()
+    (run / runlib.PID_FILE).write_text("12345\n")
+    (run / runlib.RECORD_FILE).write_text(json.dumps({"host": "another-workstation", "record_format": 1}))
+    r = tooling.launch(run, "true")
+    assert r.returncode == 4 and "another-workstation" in r.stderr and "cannot check" in r.stderr
+
+
+def test_relaunch_after_done_moves_earlier_launch_to_history(tooling):
+    """A launch into a folder whose job ended keeps the earlier record, log, exit file and marker under launch_history/1."""
+    run = tooling.root / "r"
+    job = py(f"open({str(run / 'out.txt')!r}, 'w').write('x')")
+    assert tooling.launch(run, *job).returncode == 0
+    assert wait_for(run / runlib.DONE_FILE)
+    first = json.loads((run / runlib.RECORD_FILE).read_text())
+    r = tooling.launch(run, *job)
+    assert r.returncode == 0 and "pidfile: ended" in r.stdout
+    hist = run / runlib.HISTORY_DIR / "1"
+    for name in (runlib.RECORD_FILE, runlib.LOG_FILE, runlib.EXIT_FILE, runlib.DONE_FILE, runlib.PID_FILE):
+        assert (hist / name).exists(), name
+    assert json.loads((hist / runlib.RECORD_FILE).read_text()) == first
+    assert wait_for(run / runlib.DONE_FILE)
+
+
+def test_descriptors_session_and_group(tooling):
+    """The job's stdin is /dev/null, stdout and stderr are job.log, and it runs in a new session led by the supervisor."""
+    run = tooling.root / "r"
+    code = ("import os, json; print(json.dumps({'fd': [os.readlink(f'/proc/self/fd/{i}') for i in range(3)], "
+            "'sid': os.getsid(0), 'pgid': os.getpgid(0), 'stdin': os.read(0, 10).decode()}), flush=True); "
+            f"open({str(run / 'out.txt')!r}, 'w').write('x')")
+    assert tooling.launch(run, *py(code)).returncode == 0
+    assert wait_for(run / runlib.EXIT_FILE)
+    line = next(ln for ln in (run / runlib.LOG_FILE).read_text().splitlines() if ln.startswith("{"))
+    got = json.loads(line)
+    log = str((run / runlib.LOG_FILE).resolve())
+    assert got["fd"] == ["/dev/null", log, log]
+    assert got["stdin"] == ""  # reading /dev/null gives end of file at once
+    sup = runlib.read_pid(run / runlib.PID_FILE)
+    assert got["sid"] == sup and got["pgid"] == sup  # the supervisor leads the job's session and group
+    assert got["sid"] != os.getsid(0)  # not the session of the shell that ran the launcher
+
+
+def test_job_ignores_hangup(tooling):
+    """A SIGHUP to the job's whole group (a closed terminal) leaves the job running, as nohup would."""
+    run = tooling.root / "r"
+    assert tooling.launch(run, *SLEEPER).returncode == 0
+    pid = runlib.read_pid(run / runlib.PID_FILE)
+    assert wait_for(run / runlib.LOG_FILE) and _wait_text(run / runlib.LOG_FILE, "job up")
+    os.killpg(pid, signal.SIGHUP)
+    time.sleep(0.5)  # a process killed by SIGHUP is gone well within this
+    assert runlib.pid_state(pid, (runlib.SUPERVISOR_SCRIPT,)) == "alive"
+    assert not (run / runlib.EXIT_FILE).exists()
+
+
+def _wait_text(path: Path, text: str, timeout_s: float = 20.0) -> bool:
+    """Wait, bounded by ``timeout_s`` seconds, for ``text`` to appear in a file."""
+    deadline = time.time() + timeout_s
+    while time.time() < deadline:
+        if path.exists() and text in path.read_text():
+            return True
+        time.sleep(0.02)
+    return False
+
+
+def _child_env(run: Path) -> dict:
+    """The environment variables the job printed as JSON into its log (see ``ENV_JOB``)."""
+    line = next(ln for ln in (run / runlib.LOG_FILE).read_text().splitlines() if ln.startswith("{"))
+    return json.loads(line)
+
+
+ENV_JOB = ("import os, json; print(json.dumps({k: os.environ.get(k) for k in "
+           "('CUDA_VISIBLE_DEVICES', 'CUDA_DEVICE_ORDER', 'PYTHONUNBUFFERED')}), flush=True)")
+
+
+@pytest.mark.parametrize("gpu,want", [("none", ""), ("1", "1"), ("GPU-aaaa-0000", "GPU-aaaa-0000")])
+def test_cuda_visible_devices_reaches_job_as_given(tooling, gpu, want):
+    """The job sees CUDA_VISIBLE_DEVICES as --gpu gave it (empty for none), with PCI bus order, and the record names the GPU."""
+    run = tooling.root / "r"
+    r = tooling.launch(run, *py(ENV_JOB), gpu=gpu, expect=("job.log",))
+    assert r.returncode == 0, r.stderr
+    assert wait_for(run / runlib.EXIT_FILE)
+    env = _child_env(run)
+    assert env == {"CUDA_VISIBLE_DEVICES": want, "CUDA_DEVICE_ORDER": "PCI_BUS_ID", "PYTHONUNBUFFERED": "1"}
+    rec = json.loads((run / runlib.RECORD_FILE).read_text())
+    assert rec["cuda_visible_devices"] == want
+    if gpu == "none":
+        assert rec["gpu"] == "none"
+        assert not (tooling.stub_dir / "calls.log").exists()  # no GPU named, nvidia-smi not called
+    else:
+        want_gpu = ({"index": "1", "uuid": "GPU-bbbb-1111", "name": "NVIDIA H200", "memory_total_mib": 143771}
+                    if gpu == "1" else
+                    {"index": "0", "uuid": "GPU-aaaa-0000", "name": "NVIDIA A100-SXM4-80GB", "memory_total_mib": 81920})
+        assert rec["gpu"] == want_gpu
+
+
+def test_busy_gpu_refused_free_gpu_started_override_started(tooling):
+    """A GPU with a compute process is refused (naming the process); another GPU starts; --allow-busy-gpu starts it."""
+    tooling.set_apps("GPU-aaaa-0000, 4242, python, 30000\n")
+    busy = tooling.root / "busy"
+    r = tooling.launch(busy, "true", gpu="0")
+    assert r.returncode == 3
+    assert "pid 4242" in r.stderr and "--allow-busy-gpu" in r.stderr
+    assert not (busy / runlib.PID_FILE).exists() and not (busy / runlib.RECORD_FILE).exists()
+    calls = (tooling.stub_dir / "calls.log").read_text()
+    assert "--query-gpu=" in calls and "--query-compute-apps=" in calls  # the stub, not a real nvidia-smi
+
+    free = tooling.root / "free"
+    assert tooling.launch(free, *py(ENV_JOB), gpu="1", expect=("job.log",)).returncode == 0
+    assert json.loads((free / runlib.RECORD_FILE).read_text())["gpu_busy_processes"] == []
+
+    over = tooling.root / "over"
+    r = tooling.launch(over, *py(ENV_JOB), gpu="0", expect=("job.log",), extra=("--allow-busy-gpu",))
+    assert r.returncode == 0, r.stderr
+    rec = json.loads((over / runlib.RECORD_FILE).read_text())
+    assert rec["gpu_busy_allowed"] is True
+    assert [a["pid"] for a in rec["gpu_busy_processes"]] == ["4242"]
+    assert wait_for(over / runlib.EXIT_FILE)
+    assert _child_env(over)["CUDA_VISIBLE_DEVICES"] == "0"
+
+
+@pytest.mark.parametrize("gpu,msg", [("7", "not a GPU of this host"), ("0,1", "one GPU a run")])
+def test_unknown_or_several_gpus_refused(tooling, gpu, msg):
+    """A GPU nvidia-smi does not list, or more than one GPU, is refused and leaves no pidfile."""
+    run = tooling.root / "r"
+    r = tooling.launch(run, "true", gpu=gpu)
+    assert r.returncode == 3 and msg in r.stderr
+    assert not (run / runlib.PID_FILE).exists()
+
+
+def test_gpu_run_refused_without_nvidia_smi(tooling):
+    """With no nvidia-smi a GPU run is refused, pointing at --gpu none; a CPU run still starts."""
+    tooling.write_settings(nvidia_smi=str(tooling.stub_dir / "absent-nvidia-smi"))
+    r = tooling.launch(tooling.root / "g", "true", gpu="0")
+    assert r.returncode == 3 and "--gpu none" in r.stderr
+    assert tooling.launch(tooling.root / "c", "true", expect=("job.log",)).returncode == 0
+
+
+def test_record_written_before_job_and_holds_every_field(tooling):
+    """The record exists before the job's first line and holds commit, status, host, GPU, env, freeze hash, wall, start, config."""
+    repo = tooling.root / "repo"
+    repo.mkdir()
+    (repo / "cfg.yaml").write_text("lr: 0.001  # a config the job names\n")
+    _git(repo, "init", "-q", ".")
+    _git(repo, "add", "cfg.yaml")
+    _git(repo, "commit", "-qm", "config")
+    (repo / "untracked.txt").write_text("x")
+    head = _git(repo, "rev-parse", "HEAD")
+    run = tooling.root / "r"
+    # The job's first act is to look for the record, then write the output.
+    code = (f"import os, time; print('record_seen', os.path.exists({str(run / runlib.RECORD_FILE)!r}), time.time(), "
+            f"flush=True); open({str(run / 'out.txt')!r}, 'w').write('x')")
+    r = tooling.launch(run, *py(code), "--config", "cfg.yaml", wall_h=2.5, extra=("--workdir", str(repo)))
+    assert r.returncode == 0, r.stderr
+    assert wait_for(run / runlib.DONE_FILE)
+    job_lines = [ln for ln in (run / runlib.LOG_FILE).read_text().splitlines() if "[run]" not in ln]
+    first = job_lines[0].split()
+    assert first[:2] == ["record_seen", "True"]
+    rec = json.loads((run / runlib.RECORD_FILE).read_text())
+    assert rec["start_epoch_s"] <= float(first[2])  # the record's start precedes the job's first line
+    assert rec["record_format"] == runlib.RECORD_FORMAT
+    assert rec["commit"] == head
+    assert "?? untracked.txt" in rec["git_status_porcelain"]
+    assert rec["host"] == socket.gethostname()
+    assert rec["gpu"] == "none" and rec["cuda_visible_devices"] == ""
+    assert rec["env_name"]
+    freeze = (run / runlib.FREEZE_FILE).read_bytes()
+    assert rec["pip_freeze_sha256"] == hashlib.sha256(freeze).hexdigest()
+    assert rec["command"][-2:] == ["--config", "cfg.yaml"]
+    assert rec["wall_stated_h"] == 2.5 and rec["wall_factor"] == 1.5
+    assert rec["start_time"] and rec["workdir"] == str(repo.resolve())
+    cfg_bytes = (repo / "cfg.yaml").read_bytes()
+    assert rec["config"] == {"path": str((repo / "cfg.yaml").resolve()),
+                             "sha256": hashlib.sha256(cfg_bytes).hexdigest(), "text": cfg_bytes.decode()}
+    assert rec["expected_outputs"] == [str(run.resolve() / "out.txt")]
+    assert rec["silence_limit_s"] == 1200
+
+
+def test_record_of_a_tree_that_is_not_a_git_checkout(tooling):
+    """A working folder outside any git repository (a restored export tree) is recorded as such, and the run starts."""
+    work = tooling.root / "plain"
+    work.mkdir()
+    run = tooling.root / "r"
+    assert tooling.launch(run, "true", expect=("job.log",), extra=("--workdir", str(work))).returncode == 0
+    rec = json.loads((run / runlib.RECORD_FILE).read_text())
+    assert rec["commit"] == runlib.NOT_A_CHECKOUT and rec["git_status_porcelain"] == runlib.NOT_A_CHECKOUT
+    assert rec["config"] is None
+
+
+def test_missing_config_or_program_refused(tooling):
+    """A --config file or a program that does not exist is refused before the record, and the pidfile is released."""
+    run = tooling.root / "r"
+    r = tooling.launch(run, "true", "--config", "absent.yaml")
+    assert r.returncode == 3 and "absent.yaml" in r.stderr
+    r = tooling.launch(run, "no-such-program-here")
+    assert r.returncode == 3 and "no-such-program-here" in r.stderr
+    assert not (run / runlib.PID_FILE).exists() and not (run / runlib.RECORD_FILE).exists()
+
+
+def test_done_only_with_output_present(tooling):
+    """Exit 0 with the output: exit file, then DONE; no FAILED."""
+    run = tooling.root / "r"
+    assert tooling.launch(run, *py(f"open({str(run / 'out.txt')!r}, 'w').write('x')")).returncode == 0
+    assert wait_for(run / runlib.DONE_FILE)
+    ex = json.loads((run / runlib.EXIT_FILE).read_text())
+    assert ex["exit_code"] == 0 and ex["outcome"] == "DONE"
+    assert ex["outputs"] == {str(run.resolve() / "out.txt"): True}
+    assert not (run / runlib.FAILED_FILE).exists()
+    # The exit file is written before the marker.
+    assert (run / runlib.EXIT_FILE).stat().st_mtime_ns <= (run / runlib.DONE_FILE).stat().st_mtime_ns
+
+
+def test_exit_zero_without_output_is_failed(tooling):
+    """Exit 0 with no output file: FAILED naming the missing file, never DONE."""
+    run = tooling.root / "r"
+    assert tooling.launch(run, "true").returncode == 0
+    assert wait_for(run / runlib.FAILED_FILE)
+    ex = json.loads((run / runlib.EXIT_FILE).read_text())
+    assert ex["exit_code"] == 0 and ex["outcome"] == "FAILED"
+    assert "missing outputs" in ex["reason"] and "out.txt" in ex["reason"]
+    assert not (run / runlib.DONE_FILE).exists()
+
+
+def test_nonzero_exit_with_output_is_failed(tooling):
+    """A non-zero exit is FAILED even with the output present."""
+    run = tooling.root / "r"
+    code = f"open({str(run / 'out.txt')!r}, 'w').write('x'); raise SystemExit(3)"
+    assert tooling.launch(run, *py(code)).returncode == 0
+    assert wait_for(run / runlib.FAILED_FILE)
+    ex = json.loads((run / runlib.EXIT_FILE).read_text())
+    assert ex["exit_code"] == 3 and "exit code 3" in ex["reason"]
+    assert not (run / runlib.DONE_FILE).exists()
+
+
+def test_group_terminate_records_signal(tooling):
+    """The documented stop (SIGTERM to the pidfile's group) ends the job, and the exit file records the signal."""
+    run = tooling.root / "r"
+    assert tooling.launch(run, *SLEEPER).returncode == 0
+    assert _wait_text(run / runlib.LOG_FILE, "job up")
+    os.killpg(runlib.read_pid(run / runlib.PID_FILE), signal.SIGTERM)
+    assert wait_for(run / runlib.FAILED_FILE)
+    ex = json.loads((run / runlib.EXIT_FILE).read_text())
+    assert ex["exit_code"] == -signal.SIGTERM and "signal" in ex["reason"]
+
+
+def test_watch_flag_starts_a_detached_watcher(tooling):
+    """--watch starts watch_run.py in its own session, writing watch.log to the job's end."""
+    run = tooling.root / "r"
+    # 1.5 s keeps the watcher alive past the session check below on a loaded host.
+    code = f"import time; time.sleep(1.5); open({str(run / 'out.txt')!r}, 'w').write('x')"
+    r = tooling.launch(run, *py(code), extra=("--watch",))
+    assert r.returncode == 0, r.stderr
+    wpid = runlib.read_pid(run / runlib.WATCH_PID_FILE)
+    assert wpid is not None and os.getsid(wpid) == wpid
+    assert wait_dead(wpid, 20.0)
+    log = (run / runlib.WATCH_LOG_FILE).read_text()
+    assert "stop: job ended DONE" in log and " ALERT " not in log

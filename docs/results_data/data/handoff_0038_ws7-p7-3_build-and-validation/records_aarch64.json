@@ -1,0 +1,117 @@
+{
+ "regenerated": "scenes 0-7 regenerated on a GB10 node (aarch64), lsl-tier1, CPU",
+ "original": "layered_v2_512x512x64 as generated (x86-64)",
+ "tolerance": "float members rtol 1e-12, atol 0, NaN equal; others exact",
+ "n_records": 8,
+ "all_within_rtol_1e-12": true,
+ "all_bitwise_equal": false,
+ "records": [
+  {
+   "file": "vid0_1.npz",
+   "members": 68,
+   "same_members": true,
+   "bitwise_equal_members": 65,
+   "within_1e-12": true,
+   "max_rel_diff": 1.4189876891473082e-14,
+   "differing": [
+    "cloud_tau_scale",
+    "cloud_threshold",
+    "target_transmittance"
+   ]
+  },
+  {
+   "file": "vid1_1.npz",
+   "members": 68,
+   "same_members": true,
+   "bitwise_equal_members": 63,
+   "within_1e-12": true,
+   "max_rel_diff": 9.473604464528192e-15,
+   "differing": [
+    "cloud_tau_scale",
+    "cloud_threshold",
+    "realized_terrain_std_rendered_sigma",
+    "target_peak_sigma",
+    "target_transmittance"
+   ]
+  },
+  {
+   "file": "vid2_1.npz",
+   "members": 68,
+   "same_members": true,
+   "bitwise_equal_members": 65,
+   "within_1e-12": true,
+   "max_rel_diff": 1.3795329566359218e-14,
+   "differing": [
+    "cloud_tau_scale",
+    "cloud_threshold",
+    "target_transmittance"
+   ]
+  },
+  {
+   "file": "vid3_0.npz",
+   "members": 68,
+   "same_members": true,
+   "bitwise_equal_members": 66,
+   "within_1e-12": true,
+   "max_rel_diff": 5.622613995099617e-16,
+   "differing": [
+    "cloud_tau_scale",
+    "cloud_threshold"
+   ]
+  },
+  {
+   "file": "vid4_1.npz",
+   "members": 68,
+   "same_members": true,
+   "bitwise_equal_members": 65,
+   "within_1e-12": true,
+   "max_rel_diff": 9.674759826462294e-15,
+   "differing": [
+    "cloud_tau_scale",
+    "cloud_threshold",
+    "target_transmittance"
+   ]
+  },
+  {
+   "file": "vid5_1.npz",
+   "members": 68,
+   "same_members": true,
+   "bitwise_equal_members": 65,
+   "within_1e-12": true,
+   "max_rel_diff": 1.0741818340380234e-14,
+   "differing": [
+    "cloud_tau_scale",
+    "cloud_threshold",
+    "target_transmittance"
+   ]
+  },
+  {
+   "file": "vid6_1.npz",
+   "members": 68,
+   "same_members": true,
+   "bitwise_equal_members": 63,
+   "within_1e-12": true,
+   "max_rel_diff": 1.1568003935260365e-14,
+   "differing": [
+    "cloud_tau_scale",
+    "cloud_threshold",
+    "realized_terrain_std_rendered_sigma",
+    "target_peak_sigma",
+    "target_transmittance"
+   ]
+  },
+  {
+   "file": "vid7_0.npz",
+   "members": 68,
+   "same_members": true,
+   "bitwise_equal_members": 65,
+   "within_1e-12": true,
+   "max_rel_diff": 7.563027497135069e-16,
+   "differing": [
+    "cloud_tau_scale",
+    "cloud_threshold",
+    "realized_terrain_std_rendered_sigma"
+   ]
+  }
+ ]
+}

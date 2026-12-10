@@ -1,0 +1,89 @@
+"""Small layered-scene configs shared by the layered generator's tests.
+
+The tests run the generator on 64 x 64 x 16 scenes so the whole suite stays
+in seconds. Every value is the main config's (``configs/data/layered_512_v2.yaml``)
+except the sizes below, which shrink the scene and keep its fields periodic
+over a square that still exceeds what a ground-stabilized scene sees (64 px +
+2 * 8 px margin + a 2.0 px/frame cloud over 15 frames = 110 px < 128 px), and
+the probability of target-following pointing, which is 0 so that every small scene is
+ground-stabilized as spec_0002's tests assume. A target-following small
+scene needs ``tracked_small_config``: a cloud moving against a followed
+target sees up to 64 + 16 + (2.0 + 2.0) * 15 + 12 = 152 px, so its period is 192 px.
+"""
+
+from __future__ import annotations
+
+import copy
+from pathlib import Path
+
+import yaml
+
+from localizer.synth.layered_config import LayeredConfig, config_from_dict
+
+REPO = Path(__file__).resolve().parents[2]
+MAIN_YAML = REPO / "configs" / "data" / "layered_512_v2.yaml"
+TRACKED_SMALL_PERIOD_PX = 192
+
+
+def main_dict() -> dict:
+    """The main config as a plain mapping."""
+    with open(MAIN_YAML) as fh:
+        return yaml.safe_load(fh)
+
+
+def small_dict(**overrides) -> dict:
+    """The main config shrunk to 64 x 64 x 16 scenes, with optional top-level or dotted overrides.
+
+    Args:
+        **overrides: ``key=value`` for a top-level key, or ``section__key=value``
+            for a key inside a section (``cloud__layer_count_probs=[1, 0, 0]``).
+
+    Returns:
+        The mapping.
+    """
+    d = copy.deepcopy(main_dict())
+    d["dataset"] = "layered_test"
+    d["n_scenes"] = 40
+    d["n_frames"] = 16
+    d["image_size"] = [64, 64]
+    d["render"]["field_period_px"] = 128
+    d["targets"]["chip_size"] = 32
+    d["tracking"]["tracked_probability"] = 0.0
+    for k, v in overrides.items():
+        if "__" in k:
+            sec, key = k.split("__", 1)
+            if "__" in key:
+                sub, key2 = key.split("__", 1)
+                d[sec][sub][key2] = v
+            else:
+                d[sec][key] = v
+        else:
+            d[k] = v
+    return d
+
+
+def small_config(**overrides) -> LayeredConfig:
+    """``small_dict`` validated into a config."""
+    return config_from_dict(small_dict(**overrides))
+
+
+def tracked_small_config(**overrides) -> LayeredConfig:
+    """``small_config`` with every scene target-following and a field period that holds a followed
+    target.
+
+    Args:
+        **overrides: As ``small_dict``; they are applied after the two
+            tracking defaults, so a test may set either.
+
+    Returns:
+        The validated config.
+    """
+    base = {"tracking__tracked_probability": 1.0, "render__field_period_px": TRACKED_SMALL_PERIOD_PX}
+    base.update(overrides)
+    return config_from_dict(small_dict(**base))
+
+
+def write_yaml(path: Path, d: dict) -> Path:
+    """Write a mapping as YAML and return the path."""
+    path.write_text(yaml.safe_dump(d, sort_keys=False))
+    return path

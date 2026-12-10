@@ -1,0 +1,1090 @@
+"""Track-before-detect (track integration): a front-end residual's score summed along the paths a target could take.
+
+A target is in every frame and moves. What a front end leaves of it is weak in
+one frame and lies on a path over the ground; what it leaves of read noise does
+not. The front end is the non-learned preprocessing that suppresses background,
+and its residual is the input frames minus its prediction of the background, in
+read-noise sigma. This stage sums one method variant's matched-filter score
+along such paths and reports, for each voxel, the best sum and the path that
+gave it. Nothing in it is fitted. It exists so that a later learned stage has a
+number to beat that a non-learned baseline already reaches on the same scenes
+(``Specs/spec_0004_track_integration.md`` section 1).
+
+The integrators (spec_0004 section 6):
+
+- ``N``: no sum, the input's own matched-filter score (WS3's number);
+- ``S<L>``: a straight segment over the ground at constant velocity, over the
+  ``L`` frames centred on the frame scored, best over a bank of velocities;
+- ``B``: a path whose velocity changes by at most one grid step from one frame
+  to the next, over 18 frames that hold the frame scored.
+
+**Paths follow the ground** (section 5.2). A residual is in the sensor's frame.
+The front end's summed shifts ``d_t`` (``shifts_px`` of the residual set's
+record) say where ground appears: a ground point at reference position ``g``
+sits at ``g + d_t`` in frame ``t``. A path at ground velocity ``v`` through
+sensor position ``x`` in frame ``t0`` is therefore at
+``x + v (t - t0) + d_t - d_{t0}`` in frame ``t``, rounded to the nearest pixel (halves up)
+in each frame on its own, so the rounding never accumulates (at most 0.5 px
+per axis off the exact path). The pointing path is inside ``d_t``; in a
+ground-stabilized scene it is zero and the same code runs.
+
+**No constant from white noise** (sections 5.3 and 5.4). Each frame's score is
+first standardized by its own measured median and spread. A straight path's
+sum is then scaled by the spread of that same sum (the same velocity, at the
+same frame) measured over the scene's own voxels, so a correlation between
+frames, a spatial smoothing, or a frame whose noise is not unit leaves a path's
+null spread at one. A path whose window holds voxels with no residual sums the
+voxels it has, and its spread is the measured one carried to its count of
+frames through the measured frame-to-frame covariance of that path (a run of
+``n`` frames of the measured lag covariances). B's best sum is scaled by the
+spread of B's own output among voxels whose best path has the same count. A
+voxel with no residual takes no part in any sum, and a value there never
+reaches an output: the input's NaN is the only mark of "no residual".
+
+Arrays follow ``(T, H, W)``: frames x rows x columns; positions are
+``(row, col)`` px. NumPy and SciPy only; imports only ``localizer.gate``.
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass, fields
+from pathlib import Path
+
+import numpy as np
+import yaml
+from scipy import ndimage
+
+from localizer.gate import front_end_arms as fe
+from localizer.gate import one_frame_contrast as ofc
+
+INTEGRATORS = ("N", "S5", "S9", "S17", "B")
+"""Names of the integrators of spec_0004 section 6, with the configured windows."""
+
+NO_PREDECESSOR = 255
+"""Back-pointer code of a B state whose path came from outside the frame."""
+
+
+# ---------------------------------------------------------------------------
+# Configuration
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class TrackIntegrationConfig:
+    """Values of the stage, loaded from YAML (``configs/gate/track_integration.yaml`` carries the reasons).
+
+    Attributes:
+        max_speed_px_per_frame: Largest ground speed a path may have, px/frame, > 0.
+        straight_windows_frames: Lengths of the straight windows, frames, odd, >= 3.
+        bend_block_frames: B's block, frames; a path of B spans three blocks.
+        bend_velocity_step_px_per_frame: B's velocity grid step and largest
+            change of velocity per frame on each axis, px/frame, > 0.
+        min_share: Share of a path's nominal frames that must take part, in (0, 1].
+        spread_quantiles: ``(lo, hi)``; the spread of a score is half their difference.
+        scale_samples: Voxels sampled to measure a spread and a covariance, >= 16.
+        min_group_voxels: Fewest voxels for a scale to be measured, >= 16.
+        sample_seed: Seed of the voxel samples.
+        pick_frame_ratio_max: Section 5.6's rule, its first reading: the
+            largest median over frames of A1's score spread over the spread
+            of its frame-to-frame difference for which a scene may take A1, > 0.
+        pick_pairs_max: Section 5.6's rule, its second reading: the most
+            residual-clutter pairs a frame for which a scene may take A1, >= 0.
+        pick_pair_level: Level a residual-clutter pair's two voxels both pass, in
+            units of the frame-to-frame difference's spread, > 0.
+        pick_pair_offset_px: Distance between a residual-clutter pair's two voxels
+            along a row or a column, px, int >= 1.
+    """
+
+    max_speed_px_per_frame: float
+    straight_windows_frames: tuple
+    bend_block_frames: int
+    bend_velocity_step_px_per_frame: float
+    min_share: float
+    spread_quantiles: tuple
+    scale_samples: int
+    min_group_voxels: int
+    sample_seed: int
+    pick_frame_ratio_max: float
+    pick_pairs_max: float
+    pick_pair_level: float
+    pick_pair_offset_px: int
+
+    def __post_init__(self) -> None:
+        """Validate every field, naming the offending value and what was expected."""
+        def pos(name: str) -> None:
+            v = getattr(self, name)
+            if not (ofc._is_scalar(v) and math.isfinite(v) and v > 0):
+                raise ValueError(f"{name} must be a finite number > 0; got {v!r}")
+        for name in ("max_speed_px_per_frame", "bend_velocity_step_px_per_frame", "pick_frame_ratio_max",
+                     "pick_pair_level"):
+            pos(name)
+        if not (ofc._is_scalar(self.pick_pairs_max) and math.isfinite(self.pick_pairs_max)
+                and self.pick_pairs_max >= 0):
+            raise ValueError(f"pick_pairs_max must be a finite number >= 0; got {self.pick_pairs_max!r}")
+        if not ofc._is_int(self.pick_pair_offset_px) or self.pick_pair_offset_px < 1:
+            raise ValueError(f"pick_pair_offset_px must be an int >= 1; got {self.pick_pair_offset_px!r}")
+        w = tuple(self.straight_windows_frames)
+        if not w or any(not ofc._is_int(x) or x < 3 or x % 2 == 0 for x in w) or len(set(w)) != len(w):
+            raise ValueError(f"straight_windows_frames must be distinct odd ints >= 3; got {w!r}")
+        object.__setattr__(self, "straight_windows_frames", tuple(sorted(w)))
+        if not ofc._is_int(self.bend_block_frames) or self.bend_block_frames < 1:
+            raise ValueError(f"bend_block_frames must be an int >= 1; got {self.bend_block_frames!r}")
+        if not (ofc._is_scalar(self.min_share) and 0 < self.min_share <= 1):
+            raise ValueError(f"min_share must be in (0, 1]; got {self.min_share!r}")
+        q = tuple(self.spread_quantiles)
+        if len(q) != 2 or not all(ofc._is_scalar(x) for x in q) or not 0 < q[0] < q[1] < 1:
+            raise ValueError(f"spread_quantiles must be (lo, hi) with 0 < lo < hi < 1; got {q!r}")
+        object.__setattr__(self, "spread_quantiles", (float(q[0]), float(q[1])))
+        for name in ("scale_samples", "min_group_voxels"):
+            v = getattr(self, name)
+            if not ofc._is_int(v) or v < 16:
+                raise ValueError(f"{name} must be an int >= 16; got {v!r}")
+        if not ofc._is_int(self.sample_seed) or self.sample_seed < 0:
+            raise ValueError(f"sample_seed must be an int >= 0; got {self.sample_seed!r}")
+
+    @property
+    def bend_span_frames(self) -> int:
+        """Frames a path of B spans: three blocks."""
+        return 3 * self.bend_block_frames
+
+    @classmethod
+    def from_mapping(cls, mapping: dict) -> "TrackIntegrationConfig":
+        """Build a config from a mapping that holds exactly the dataclass's keys."""
+        ofc._check_keys(cls, mapping, "track integration")
+        return cls(**{f.name: mapping[f.name] for f in fields(cls)})
+
+
+def load_config(path: str | Path) -> TrackIntegrationConfig:
+    """Load a track-integration config from a YAML file whose top level holds exactly the fields."""
+    with open(path) as f:
+        doc = yaml.safe_load(f)
+    if not isinstance(doc, dict):
+        raise ValueError(f"{path}: top level must be a mapping; got {type(doc).__name__}")
+    return TrackIntegrationConfig.from_mapping(doc)
+
+
+# ---------------------------------------------------------------------------
+# What the stage returns
+# ---------------------------------------------------------------------------
+
+@dataclass
+class IntegratedScore:
+    """One integrator's output on one scene and method variant (spec_0004 section 5.5).
+
+    Attributes:
+        name: The integrator (``N``, ``S<L>``, ``B``).
+        score: float32 ``(T, H, W)`` in the sensor's frame on the residual's
+            grid; NaN where the voxel has no score.
+        valid: bool ``(T, H, W)``, where ``score`` is a number.
+        mark_t, mark_y, mark_x: int64 ``(M,)`` every local maximum of ``score``
+            within ``peak_radius_px`` in its frame at or above ``floor``
+            (``one_frame_contrast.find_peaks``), sorted by frame, row, column.
+        mark_value: float64 ``(M,)`` its score.
+        path_t: int16 ``(M, L)`` the frames of each candidate detection's window or span,
+            -1 where the window runs past the scene.
+        path_y, path_x: int16 ``(M, L)`` the path's position in each of those
+            frames in the sensor's frame, px (may lie outside the frame).
+        path_used: bool ``(M, L)`` the frame took part in the candidate detection's sum: its
+            path lies in the frame there and the voxel has a score.
+        floor: The candidate detections' floor, score units.
+        peak_radius_px: The candidate detections' window half-size, px.
+    """
+
+    name: str
+    score: np.ndarray
+    valid: np.ndarray
+    mark_t: np.ndarray
+    mark_y: np.ndarray
+    mark_x: np.ndarray
+    mark_value: np.ndarray
+    path_t: np.ndarray
+    path_y: np.ndarray
+    path_x: np.ndarray
+    path_used: np.ndarray
+    floor: float
+    peak_radius_px: int
+
+    def mark_index(self, t: np.ndarray, y: np.ndarray, x: np.ndarray) -> np.ndarray:
+        """Row of each queried voxel among the candidate detections, -1 where it is not one.
+
+        Args:
+            t, y, x: int ``(Q,)`` voxels.
+
+        Returns:
+            int64 ``(Q,)``.
+        """
+        _, h, w = self.score.shape
+        key = (self.mark_t * h + self.mark_y) * w + self.mark_x  # sorted: candidate detections are in (t, y, x) order
+        q = (np.asarray(t, np.int64) * h + np.asarray(y, np.int64)) * w + np.asarray(x, np.int64)
+        i = np.searchsorted(key, q)
+        i = np.minimum(i, max(key.size - 1, 0))
+        hit = (key.size > 0) & (key[i] == q) if key.size else np.zeros(q.shape, bool)
+        return np.where(hit, i, -1)
+
+
+# ---------------------------------------------------------------------------
+# The input
+# ---------------------------------------------------------------------------
+
+def matched_score(residual_sigma: np.ndarray, valid: np.ndarray, psf_fwhm_px: float,
+                  half_size_px: int) -> np.ndarray:
+    """A method variant's residual in read-noise sigma through the front end's matched filter (the
+    input of every integrator).
+
+    ``front_end_arms.matched_filter_score`` with a read noise of 1, since the
+    residual sets hold residuals already divided by it. A voxel without a
+    residual, or whose filter footprint holds one, gets NaN.
+
+    Args:
+        residual_sigma: ``(T, H, W)`` sigma, any real dtype (the set's float16).
+        valid: bool ``(T, H, W)``, where the method variant has a residual.
+        psf_fwhm_px: PSF FWHM, px (the front end's, a sensor fact).
+        half_size_px: Filter half-size, px (the front end's).
+
+    Returns:
+        float32 ``(T, H, W)`` score, NaN where undefined.
+    """
+    return fe.matched_filter_score(np.asarray(residual_sigma, dtype=np.float32), valid, psf_fwhm_px, 1.0,
+                                   half_size_px)
+
+
+def spread(values: np.ndarray, quantiles: tuple[float, float]) -> float:
+    """Half the difference of two quantiles of ``values``: the measured spread of a score.
+
+    Args:
+        values: 1D real array, finite.
+        quantiles: ``(lo, hi)``.
+
+    Returns:
+        The spread, NaN for fewer than two values.
+    """
+    v = np.asarray(values, dtype=np.float64).ravel()
+    if v.size < 2:
+        return float("nan")
+    lo, hi = np.quantile(v, quantiles)
+    return float(0.5 * (hi - lo))
+
+
+def standardize_frames(score: np.ndarray, cfg: TrackIntegrationConfig) -> tuple[np.ndarray, np.ndarray, dict]:
+    """Each frame's score less its median over its scored voxels, divided by its measured spread.
+
+    The front end's noise is not the same in every frame (A3's second
+    resampling depends on the frame's fractional shift; R3), so a sum of raw
+    scores would weight frames by their noise. After this, every frame's noise
+    spread is one by measurement, not by assumption.
+
+    Args:
+        score: float ``(T, H, W)``, NaN where undefined.
+        cfg: The stage's config.
+
+    Returns:
+        ``(z, ok, stats)``: float32 ``(T, H, W)`` standardized score, 0 where
+        ``ok`` is False; bool ``(T, H, W)`` where the score is defined;
+        ``stats`` with float64 ``(T,)`` arrays ``median`` and ``spread``,
+        NaN for a frame with no score.
+    """
+    s = np.asarray(score)
+    if s.ndim != 3:
+        raise ValueError(f"score must be (T, H, W); got {s.shape}")
+    ok = np.isfinite(s)
+    n_t = s.shape[0]
+    med = np.full(n_t, np.nan)
+    spr = np.full(n_t, np.nan)
+    z = np.zeros(s.shape, dtype=np.float32)
+    for t in range(n_t):
+        if not ok[t].any():
+            continue
+        v = s[t][ok[t]].astype(np.float64)
+        med[t] = float(np.median(v))
+        spr[t] = spread(v, cfg.spread_quantiles)
+        if not (np.isfinite(spr[t]) and spr[t] > 0):
+            raise ValueError(f"frame {t}: the score's measured spread is {spr[t]!r}; a frame with a score "
+                             "must vary")
+        z[t][ok[t]] = ((v - med[t]) / spr[t]).astype(np.float32)
+    return z, ok, {"median": med, "spread": spr}
+
+
+def _round_half_up(x: np.ndarray) -> np.ndarray:
+    """Nearest whole pixel, halves rounded up: ``floor(x + 0.5)`` as int64.
+
+    ``numpy.rint`` rounds halves to even, which a whole-pixel shift of the
+    content changes (2.5 -> 2 but 3.5 -> 4); rounding halves up commutes with
+    any whole-pixel shift, so the same ground under another whole-pixel
+    pointing gives the same paths.
+    """
+    return np.floor(np.asarray(x, dtype=np.float64) + 0.5).astype(np.int64)
+
+
+def _check_inputs(score: np.ndarray, shifts_px: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Validate a score volume and its summed shifts; return them as arrays."""
+    s = np.asarray(score)
+    d = np.asarray(shifts_px, dtype=np.float64)
+    if s.ndim != 3:
+        raise ValueError(f"score must be (T, H, W); got {s.shape}")
+    if d.shape != (s.shape[0], 2) or not np.isfinite(d).all():
+        raise ValueError(f"shifts_px must be finite (T, 2) for {s.shape[0]} frames; got {d.shape}")
+    return s, d
+
+
+def _marks(score: np.ndarray, floor: float, peak_radius_px: int) -> dict[str, np.ndarray]:
+    """The integrated score's candidate detections (``one_frame_contrast.find_peaks``)."""
+    return ofc.find_peaks(score, floor, peak_radius_px)
+
+
+# ---------------------------------------------------------------------------
+# N: no sum
+# ---------------------------------------------------------------------------
+
+def no_sum(score: np.ndarray, floor: float, peak_radius_px: int) -> IntegratedScore:
+    """The integrator N: the input's own matched-filter score, its candidate detections, each one's path its own voxel.
+
+    Args:
+        score: float ``(T, H, W)`` matched-filter score, NaN where undefined.
+        floor: Lowest candidate detection kept, score units.
+        peak_radius_px: Candidate detection window half-size, px.
+
+    Returns:
+        The integrated score (unchanged values, float32).
+    """
+    s = np.asarray(score, dtype=np.float32)
+    pk = _marks(s, floor, peak_radius_px)
+    one = lambda a: a.astype(np.int16)[:, None]                    # noqa: E731
+    return IntegratedScore("N", s, np.isfinite(s), pk["t"], pk["y"], pk["x"], pk["value"],
+                           one(pk["t"]), one(pk["y"]), one(pk["x"]), np.ones((pk["t"].size, 1), bool),
+                           float(floor), int(peak_radius_px))
+
+
+# ---------------------------------------------------------------------------
+# Straight windows
+# ---------------------------------------------------------------------------
+
+def straight_velocities(max_speed_px_per_frame: float, half_frames: int) -> np.ndarray:
+    """The straight bank: ground velocities on a grid of step ``1 / half_frames`` px/frame within the speed limit.
+
+    At that step two neighbouring velocities differ by one pixel at the
+    window's ends, so every whole-pixel straight path of the window is within
+    half a pixel of one in the bank there.
+
+    Args:
+        max_speed_px_per_frame: Largest speed, px/frame.
+        half_frames: The longest window's half-length, frames, >= 1.
+
+    Returns:
+        float64 ``(Nv, 2)`` ``(v_row, v_col)``, px/frame.
+    """
+    step = 1.0 / half_frames
+    k = int(math.floor(max_speed_px_per_frame / step + 1e-9))
+    g = np.arange(-k, k + 1) * step
+    vy, vx = np.meshgrid(g, g, indexing="ij")
+    v = np.stack([vy.ravel(), vx.ravel()], axis=1)
+    return v[np.einsum("ij,ij->i", v, v) <= max_speed_px_per_frame ** 2 + 1e-9]
+
+
+def _toeplitz_variance(cov: np.ndarray) -> np.ndarray:
+    """Variance of a sum over a run of ``n`` consecutive frames, ``n = 0..N``, from a measured frame covariance.
+
+    ``V(n) = n c_0 + 2 sum_{m=1}^{n-1} (n - m) c_m`` with ``c_m`` the mean of
+    the covariance's ``m``-th diagonal: exact for a run of the window when the
+    noise is the same at every lag along the window, and the measured value
+    for the whole window (``n = N``) in any case.
+
+    Args:
+        cov: ``(N, N)`` covariance of a path's frame values, frames in time order.
+
+    Returns:
+        float64 ``(N + 1,)``, ``V(0) = 0``.
+    """
+    n_f = cov.shape[0]
+    lag = np.abs(np.arange(n_f)[:, None] - np.arange(n_f)[None, :]).ravel()
+    c = np.bincount(lag, weights=cov.ravel(), minlength=n_f) / np.bincount(lag, minlength=n_f)
+    # V(n) = n c_0 + 2 (n sum_{m<n} c_m - sum_{m<n} m c_m), the sums over 1 <= m < n as cumulative sums.
+    m = np.arange(n_f, dtype=np.float64)
+    a = np.concatenate([[0.0], np.cumsum(np.where(m >= 1, c, 0.0))])          # sum_{1<=m<n} c_m at index n
+    b = np.concatenate([[0.0], np.cumsum(np.where(m >= 1, m * c, 0.0))])
+    n = np.arange(n_f + 1, dtype=np.float64)
+    return n * c[0] + 2.0 * (n * a - b)
+
+
+def _sample(rng: np.random.Generator, flat: np.ndarray, n: int) -> np.ndarray:
+    """Up to ``n`` of ``flat`` without replacement, sorted (for memory locality).
+
+    Each caller seeds ``rng`` from the config's seed and the frame (and the
+    window or count group), so a frame's samples do not depend on which
+    other windows or frames were asked for in the same call.
+    """
+    if flat.size <= n:
+        return flat
+    return np.sort(rng.choice(flat, size=n, replace=False))
+
+
+def straight_sums(score: np.ndarray, shifts_px: np.ndarray, cfg: TrackIntegrationConfig, floor: float,
+                  peak_radius_px: int, windows: tuple[int, ...] | None = None) -> dict[int, IntegratedScore]:
+    """The integrators ``S<L>``: sums along straight ground segments over ``L`` frames centred on each frame.
+
+    For each frame ``t0``, voxel ``x`` and velocity ``v`` of the bank, the sum
+    of the standardized score over the window's frames at the path's
+    whole-pixel position ``x + round(v j + d_{t0+j} - d_{t0})``, scaled by the
+    sum's measured spread, and the best over the bank. All windows come from
+    one walk: the frames ``t0 - k`` and ``t0 + k`` join the sum at depth
+    ``k``, and velocities whose paths share every whole-pixel position so far
+    share the sum, so a window of half-length ``k`` is read at depth ``k``.
+
+    Scale: per window, frame and velocity group, the sum's median and spread
+    are measured over up to ``scale_samples`` voxels of the frame's interior,
+    where every path of the window lies inside a scored voxel in every frame
+    that has a score. Elsewhere a path sums the frames it has; its spread is
+    the interior's scaled by ``sqrt(V(n) / V(N))`` of ``_toeplitz_variance`` of
+    the frame covariance measured on the same samples, and its median by
+    ``n / N``. A path with fewer than ``min_share`` of its window's frames
+    taking part, or at a frame whose interior holds fewer than
+    ``min_group_voxels`` voxels, has no score.
+
+    Args:
+        score: float ``(T, H, W)`` matched-filter score, NaN where undefined.
+        shifts_px: float ``(T, 2)`` the front end's summed shifts ``d_t``, px.
+        cfg: The stage's config.
+        floor: Lowest candidate detection kept, in the integrated score's units.
+        peak_radius_px: Candidate detection window half-size, px.
+        windows: Window lengths to return, a subset of the config's; default all.
+
+    Returns:
+        Window length -> its integrated score.
+    """
+    s, d = _check_inputs(score, shifts_px)
+    windows = tuple(cfg.straight_windows_frames if windows is None else sorted(windows))
+    if not windows or any(w not in cfg.straight_windows_frames for w in windows):
+        raise ValueError(f"windows {windows} must be a non-empty subset of {cfg.straight_windows_frames}")
+    z, ok, _ = standardize_frames(s, cfg)
+    n_t, h, w = s.shape
+    levels = [wl // 2 for wl in windows]
+    hmax = max(levels)
+    # The bank's step is set by the longest configured window, not the longest asked, so a window's
+    # output does not depend on which others are asked with it.
+    vel = straight_velocities(cfg.max_speed_px_per_frame, max(cfg.straight_windows_frames) // 2)
+    n_v = vel.shape[0]
+    has = ok.any(axis=(1, 2))
+    j_all = np.arange(-hmax, hmax + 1)
+    # Whole-pixel offset of every velocity's path in every frame of every window, (T, 2 hmax + 1, Nv, 2).
+    tt = np.arange(n_t)[:, None] + j_all[None, :]
+    inside = (tt >= 0) & (tt < n_t)
+    dd = np.where(inside[..., None], d[np.clip(tt, 0, n_t - 1)] - d[:, None, :], 0.0)
+    offs = _round_half_up(j_all[None, :, None, None] * vel[None, None, :, :] + dd[:, :, None, :])
+    pad = int(np.abs(offs).max()) + 1
+    zpad = np.zeros((n_t, h + 2 * pad, w + 2 * pad), dtype=np.float32)
+    zpad[:, pad:pad + h, pad:pad + w] = z
+    okpad = np.zeros((n_t, h + 2 * pad, w + 2 * pad), dtype=np.uint8)
+    okpad[:, pad:pad + h, pad:pad + w] = ok
+    out_score = {k: np.full((n_t, h, w), np.nan, dtype=np.float32) for k in levels}
+    out_id = {k: np.full((n_t, h, w), -1, dtype=np.int32) for k in levels}
+    node_offsets: dict[int, list] = {k: [None] * n_t for k in levels}
+    need = {k: int(math.ceil(cfg.min_share * (2 * k + 1) - 1e-9)) for k in levels}
+
+    def window(t: int, o: np.ndarray, src: np.ndarray) -> np.ndarray:
+        """The ``(H, W)`` view of padded frame ``t`` at whole-pixel offset ``o``: entry ``x`` is ``src[t](x + o)``."""
+        return src[t, pad + o[0]:pad + o[0] + h, pad + o[1]:pad + o[1] + w]
+
+    for t0 in range(n_t):
+        if not has[t0]:
+            continue
+        part = {j: bool(inside[t0, j + hmax] and has[t0 + j]) for j in range(-hmax, hmax + 1)}
+        n_full = {k: sum(part[j] for j in range(-k, k + 1)) for k in levels}
+        # Interior of each level: every path of the bank lies on a scored voxel in every taking-part frame.
+        interior = ok[t0].copy()
+        inter = {}
+        for lev in range(1, hmax + 1):
+            for j in (-lev, lev):
+                if not part[j]:
+                    continue
+                o = offs[t0, j + hmax]
+                lo, hi = o.min(axis=0), o.max(axis=0)
+                rad = (hi - lo + 1) // 2
+                cen = lo + rad
+                ero = ndimage.minimum_filter(okpad[t0 + j], size=(2 * rad[0] + 1, 2 * rad[1] + 1),
+                                             mode="constant", cval=0)
+                interior &= window(0, cen, ero[None]).astype(bool)
+            if lev in levels:
+                inter[lev] = interior.copy()
+        samples, bands, cols = {}, {}, {}
+        for k in levels:
+            flat_in = np.flatnonzero(inter[k])
+            if flat_in.size < cfg.min_group_voxels or n_full[k] < need[k]:
+                continue
+            samples[k] = _sample(np.random.default_rng([cfg.sample_seed, t0, k]), flat_in, cfg.scale_samples)
+            bands[k] = np.flatnonzero(ok[t0] & ~inter[k])
+            cols[k] = {j: c for c, j in enumerate(j for j in range(-k, k + 1) if part[j])}
+        if not samples:
+            continue
+        xbuf = {k: np.zeros((samples[k].size, n_full[k]), dtype=np.float64) for k in samples}
+        sy = {k: samples[k] // w for k in samples}
+        sx = {k: samples[k] % w for k in samples}
+        best = {k: np.full((h, w), -np.inf, dtype=np.float32) for k in samples}
+        best_id = {k: np.full((h, w), -1, dtype=np.int32) for k in samples}
+        tables = {k: [] for k in samples}
+        sums = np.empty((hmax + 1, h, w), dtype=np.float32)
+        cnts = np.empty((hmax + 1, h, w), dtype=np.uint8)
+        zbuf = np.empty((h, w), dtype=np.float32)
+        gt = np.empty((h, w), dtype=bool)
+        np.copyto(sums[0], window(t0, np.zeros(2, np.int64), zpad))
+        np.copyto(cnts[0], window(t0, np.zeros(2, np.int64), okpad))
+        for k in samples:
+            xbuf[k][:, cols[k][0]] = zpad[t0, pad + sy[k], pad + sx[k]]
+        top = max(samples)
+
+        def children(lev: int, idx: np.ndarray) -> list[tuple[int, np.ndarray]]:
+            """The velocities of ``idx`` grouped by their whole-pixel offsets in the frames ``t0 -+ lev``."""
+            zero = np.zeros((idx.size, 2), np.int64)
+            key = np.concatenate([offs[t0, hmax - lev, idx] if part[-lev] else zero,
+                                  offs[t0, hmax + lev, idx] if part[lev] else zero], axis=1)
+            _, inv = np.unique(key, axis=0, return_inverse=True)
+            inv = inv.ravel()
+            return [(lev, idx[inv == g]) for g in range(int(inv.max()) + 1)]
+
+        # Depth-first walk; a node is (depth, velocity indices sharing the path so far).
+        stack = children(1, np.arange(n_v))
+        while stack:
+            lev, idx = stack.pop()
+            o_m, o_p = offs[t0, hmax - lev, idx[0]], offs[t0, hmax + lev, idx[0]]
+            src_s, src_c = sums[lev - 1], cnts[lev - 1]
+            for j, o in ((-lev, o_m), (lev, o_p)):
+                if part[j]:
+                    np.add(src_s, window(t0 + j, o, zpad), out=sums[lev])
+                    np.add(src_c, window(t0 + j, o, okpad), out=cnts[lev])
+                    src_s, src_c = sums[lev], cnts[lev]
+                    for k in samples:
+                        if k >= lev:
+                            xbuf[k][:, cols[k][j]] = zpad[t0 + j, pad + sy[k] + o[0], pad + sx[k] + o[1]]
+            if src_s is not sums[lev]:                       # neither frame takes part at this depth
+                np.copyto(sums[lev], src_s)
+                np.copyto(cnts[lev], src_c)
+            if lev in samples:
+                k = lev
+                x = xbuf[k]
+                tot = x.sum(axis=1)
+                q_lo, loc, q_hi = np.quantile(tot, (cfg.spread_quantiles[0], 0.5, cfg.spread_quantiles[1]))
+                sp = 0.5 * float(q_hi - q_lo)
+                if np.isfinite(sp) and sp > 0:
+                    xc = x - x.mean(axis=0)
+                    var = _toeplitz_variance(xc.T @ xc / max(x.shape[0] - 1, 1))
+                    nf = n_full[k]
+                    ratio = np.sqrt(np.where(var > 0, var, np.nan) / var[nf]) if var[nf] > 0 else \
+                        np.full(nf + 1, np.nan)
+                    n_ax = np.arange(nf + 1)
+                    usable = (n_ax >= need[k]) & np.isfinite(ratio)
+                    inv_tab = np.where(usable, 1.0 / (sp * np.where(usable, ratio, 1.0)), np.nan)
+                    loc_tab = loc * n_ax / nf
+                    np.subtract(sums[k], loc, out=zbuf)
+                    zbuf *= np.float32(1.0 / sp)
+                    b = bands[k]
+                    if b.size:
+                        # Only a voxel whose path missed a frame needs its own scale; a full one has the interior's.
+                        cb = cnts[k].ravel()[b]
+                        short = cb < nf
+                        if short.any():
+                            bs = b[short]
+                            cs = cb[short].astype(np.int64)
+                            zb = (sums[k].ravel()[bs] - loc_tab[cs]) * inv_tab[cs]
+                            zbuf.ravel()[bs] = np.where(np.isfinite(zb), zb, -np.inf)
+                    node = len(tables[k])
+                    tables[k].append(np.stack([offs[t0, hmax + j, idx[0]] for j in range(-k, k + 1)]))
+                    np.greater(zbuf, best[k], out=gt)
+                    np.copyto(best_id[k], node, where=gt)
+                    np.maximum(best[k], zbuf, out=best[k])
+            if lev < top:
+                stack.extend(children(lev + 1, idx))
+        for k in samples:
+            sc = best[k]
+            sc[~ok[t0] | ~np.isfinite(sc)] = np.nan
+            out_score[k][t0] = sc
+            out_id[k][t0] = np.where(np.isfinite(sc), best_id[k], -1)
+            node_offsets[k][t0] = np.asarray(tables[k], dtype=np.int64).reshape(-1, 2 * k + 1, 2)
+
+    result = {}
+    for wl, k in zip(windows, levels):
+        sc = out_score[k]
+        pk = _marks(sc, floor, peak_radius_px)
+        m = pk["t"].size
+        jj = np.arange(-k, k + 1)
+        pt = pk["t"][:, None] + jj[None, :]
+        py = np.zeros((m, 2 * k + 1), dtype=np.int64)
+        px = np.zeros((m, 2 * k + 1), dtype=np.int64)
+        for t0 in np.unique(pk["t"]):
+            sel = np.nonzero(pk["t"] == t0)[0]
+            o = node_offsets[k][t0][out_id[k][t0, pk["y"][sel], pk["x"][sel]]]          # (m_t, 2k+1, 2)
+            py[sel] = pk["y"][sel, None] + o[:, :, 0]
+            px[sel] = pk["x"][sel, None] + o[:, :, 1]
+        result[wl] = _with_paths(f"S{wl}", sc, pk, pt, py, px, ok, floor, peak_radius_px)
+    return result
+
+
+def _with_paths(name: str, sc: np.ndarray, pk: dict, pt: np.ndarray, py: np.ndarray, px: np.ndarray,
+                ok: np.ndarray, floor: float, peak_radius_px: int) -> IntegratedScore:
+    """Package an integrated score with its candidate detections and their paths; a frame is used where
+    the path has a scored voxel."""
+    n_t, h, w = ok.shape
+    used = (pt >= 0) & (pt < n_t) & (py >= 0) & (py < h) & (px >= 0) & (px < w)
+    used[used] = ok[pt[used], py[used], px[used]]
+    pt = np.where((pt >= 0) & (pt < n_t), pt, -1)
+    return IntegratedScore(name, sc, np.isfinite(sc), pk["t"], pk["y"], pk["x"], pk["value"],
+                           pt.astype(np.int16), py.astype(np.int16), px.astype(np.int16), used,
+                           float(floor), int(peak_radius_px))
+
+
+# ---------------------------------------------------------------------------
+# B: a path that may bend
+# ---------------------------------------------------------------------------
+
+def bend_velocities(max_speed_px_per_frame: float, step_px_per_frame: float) -> tuple[np.ndarray, np.ndarray]:
+    """B's velocity grid: a square grid of ``step`` px/frame, with the planes inside the speed limit marked.
+
+    Returns:
+        ``(vel, in_disk)``: float64 ``(ny, nx, 2)`` and bool ``(ny, nx)``.
+    """
+    k = int(math.floor(max_speed_px_per_frame / step_px_per_frame + 1e-9))
+    g = np.arange(-k, k + 1) * step_px_per_frame
+    vy, vx = np.meshgrid(g, g, indexing="ij")
+    vel = np.stack([vy, vx], axis=-1)
+    return vel, (vy ** 2 + vx ** 2) <= max_speed_px_per_frame ** 2 + 1e-9
+
+
+class _BendWork:
+    """Buffers of B's recursion, reused from step to step.
+
+    A step touches arrays of ``ny * nx * H * W`` elements (85 MB of float32
+    for 81 planes of 512 x 512); allocating them afresh each step costs a page
+    fault per 4 KiB, which measured as a large share of a step.
+    """
+
+    def __init__(self, shape: tuple[int, int, int, int]) -> None:
+        """Allocate the buffers for planes ``(ny, nx)`` of frames ``(H, W)``."""
+        self.m = np.empty(shape, np.float32)
+        self.m2 = np.empty(shape, np.float32)
+        self.cm = np.empty(shape, np.uint8)
+        self.cm2 = np.empty(shape, np.uint8)
+        self.cy = np.empty(shape, np.uint8)
+        self.code = np.empty(shape, np.uint8)
+        self.tmp = np.empty(shape, np.uint8)
+        self.b = np.empty(shape, bool)
+
+
+def _neighbour_max(f: np.ndarray, c: np.ndarray, work: _BendWork) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Best of the 3 x 3 velocity neighbourhood of every plane, with the chosen neighbour's count and code.
+
+    Separable: the best of the three planes along the row velocity, then of
+    three along the column velocity. A tie keeps the centre (the same
+    velocity), so the result does not depend on the order of the planes.
+
+    Args:
+        f: float32 ``(ny, nx, H, W)`` sums, -inf on planes outside the grid's disk.
+        c: uint8 ``(ny, nx, H, W)`` counts of the same paths.
+        work: Buffers of ``f``'s shape; the results live in them until the next call.
+
+    Returns:
+        ``(m, cm, code)``: best sum, its count, and uint8 code
+        ``(dy + 1) * 3 + (dx + 1)`` of the chosen neighbour ``(iy + dy, ix + dx)``.
+    """
+    m, cm, cy, b = work.m, work.cm, work.cy, work.b
+    np.copyto(m, f)
+    np.copyto(cm, c)
+    cy.fill(1)
+    for sl_dst, sl_src, val in ((slice(1, None), slice(None, -1), 0), (slice(None, -1), slice(1, None), 2)):
+        bb = np.greater(f[sl_src], m[sl_dst], out=b[sl_dst])
+        np.copyto(m[sl_dst], f[sl_src], where=bb)
+        np.copyto(cm[sl_dst], c[sl_src], where=bb)
+        np.copyto(cy[sl_dst], val, where=bb)
+    m2, cm2, code, tmp = work.m2, work.cm2, work.code, work.tmp
+    np.copyto(m2, m)
+    np.copyto(cm2, cm)
+    np.multiply(cy, 3, out=code)
+    code += 1
+    for sl_dst, sl_src, val in ((slice(1, None), slice(None, -1), 0), (slice(None, -1), slice(1, None), 2)):
+        bb = np.greater(m[:, sl_src], m2[:, sl_dst], out=b[:, sl_dst])
+        np.copyto(m2[:, sl_dst], m[:, sl_src], where=bb)
+        np.copyto(cm2[:, sl_dst], cm[:, sl_src], where=bb)
+        t8 = np.multiply(cy[:, sl_src], 3, out=tmp[:, sl_dst])
+        t8 += val
+        np.copyto(code[:, sl_dst], t8, where=bb)
+    return m2, cm2, code
+
+
+def _shift_slices(o: tuple[int, int], h: int, w: int) -> tuple[tuple[slice, slice], tuple[slice, slice]]:
+    """Slices so that ``dst[x] = src[x - o]`` where both lie in an ``(H, W)`` frame."""
+    oy, ox = int(o[0]), int(o[1])
+    ys, yd = (slice(0, h - oy), slice(oy, h)) if oy >= 0 else (slice(-oy, h), slice(0, h + oy))
+    xs, xd = (slice(0, w - ox), slice(ox, w)) if ox >= 0 else (slice(-ox, w), slice(0, w + ox))
+    return (yd, xd), (ys, xs)
+
+
+def _bend_step(f: np.ndarray, c: np.ndarray, z_t: np.ndarray, ok_t: np.ndarray, disp: np.ndarray,
+               in_disk: np.ndarray, sign: int, work: _BendWork, f_new: np.ndarray,
+               c_new: np.ndarray) -> np.ndarray:
+    """One step of B's recursion: every plane's best predecessor, moved by the plane's displacement, plus this frame.
+
+    ``new[v](x) = z_t(x) + best_{v' near v} f[v'](x - sign * disp[v])``; a
+    predecessor outside the frame is an empty path (sum 0, count 0, code
+    ``NO_PREDECESSOR``), so a path may enter through the frame's edge.
+
+    Args:
+        f, c: The previous frame's sums and counts, ``(ny, nx, H, W)``.
+        z_t: float32 ``(H, W)`` this frame's standardized score, 0 where not scored.
+        ok_t: bool ``(H, W)`` where it is scored.
+        disp: int ``(ny, nx, 2)`` each plane's whole-pixel step, px.
+        in_disk: bool ``(ny, nx)``.
+        sign: +1 for the forward run (the predecessor is at ``x - disp``),
+            -1 for the backward run (at ``x + disp``).
+        work: The recursion's buffers.
+        f_new, c_new: Written with this frame's sums and counts; must not be ``f`` or ``c``.
+
+    Returns:
+        ``back``, uint8 codes of each state's chosen predecessor, aligned to ``x``.
+    """
+    ny, nx, h, w = f.shape
+    m, cm, code = _neighbour_max(f, c, work)
+    back = np.full(c.shape, NO_PREDECESSOR, dtype=np.uint8)
+    ok8 = ok_t.astype(np.uint8)
+    for iy in range(ny):
+        for ix in range(nx):
+            if not in_disk[iy, ix]:
+                f_new[iy, ix] = -np.inf
+                c_new[iy, ix] = 0
+                continue
+            f_new[iy, ix] = z_t
+            c_new[iy, ix] = ok8
+            dst, src = _shift_slices(sign * disp[iy, ix], h, w)
+            f_new[iy, ix][dst] += m[iy, ix][src]
+            c_new[iy, ix][dst] += cm[iy, ix][src]
+            back[iy, ix][dst] = code[iy, ix][src]
+    return back
+
+
+def bending_sum(score: np.ndarray, shifts_px: np.ndarray, cfg: TrackIntegrationConfig, floor: float,
+                peak_radius_px: int) -> IntegratedScore:
+    """The integrator B: the best sum along a path whose velocity changes by at most one grid step a frame.
+
+    Frames are taken in blocks of ``bend_block_frames``. For the frames
+    ``t0`` of one block, a forward run starts one block before it and a
+    backward run ends one block after it, so each path spans the same three
+    blocks (``bend_span_frames``, moved inward at the scene's ends) and holds
+    ``t0``. Each run is a max-plus recursion over (position, velocity): the
+    velocity of a step may differ from the step before by one grid step on
+    each axis. A step's displacement is the whole-pixel difference of
+    ``round(v (t - a) + d_t - d_a)`` (halves up) with ``a`` the run's anchor frame, so a
+    path at constant velocity is the straight path rounded frame by frame. At
+    ``t0`` the best arrival and the best departure within one grid step of its
+    velocity are joined. Sums are of the standardized score; voxels with no
+    score add nothing and are not counted.
+
+    Scale: B's best sum at ``t0`` is, among the scored voxels whose best path
+    has the same count, less its measured median and divided by its measured
+    spread (both over up to ``scale_samples`` of them). A count group of fewer
+    than ``min_group_voxels`` voxels, or a count below ``min_share`` of the
+    span, gives no score.
+
+    Args:
+        score: float ``(T, H, W)`` matched-filter score, NaN where undefined.
+        shifts_px: float ``(T, 2)`` the front end's summed shifts, px.
+        cfg: The stage's config.
+        floor: Lowest candidate detection kept, integrated score units.
+        peak_radius_px: Candidate detection window half-size, px.
+
+    Returns:
+        The integrated score; each candidate detection's path covers the span's frames.
+    """
+    s, d = _check_inputs(score, shifts_px)
+    z, ok, _ = standardize_frames(s, cfg)
+    n_t, h, w = s.shape
+    blk = cfg.bend_block_frames
+    span = cfg.bend_span_frames
+    if n_t < span:
+        raise ValueError(f"B spans {span} frames; the scene has {n_t}")
+    vel, in_disk = bend_velocities(cfg.max_speed_px_per_frame, cfg.bend_velocity_step_px_per_frame)
+    ny, nx = in_disk.shape
+    need = int(math.ceil(cfg.min_share * span - 1e-9))
+    out = np.full((n_t, h, w), np.nan, dtype=np.float32)
+    mt, my, mx, mv, mpt, mpy, mpx = [], [], [], [], [], [], []
+    ok8 = ok.astype(np.uint8)
+    work = _BendWork((ny, nx, h, w))
+    fa, fb = np.empty((ny, nx, h, w), np.float32), np.empty((ny, nx, h, w), np.float32)
+    ca, cb = np.empty((ny, nx, h, w), np.uint8), np.empty((ny, nx, h, w), np.uint8)
+
+    def positions(anchor: int, t: np.ndarray) -> np.ndarray:
+        """``round(v (t - a) + d_t - d_a)``, halves up, for every plane, int ``(len(t), ny, nx, 2)``."""
+        dt = (t - anchor).astype(np.float64)
+        return _round_half_up(dt[:, None, None, None] * vel[None] + (d[t] - d[anchor])[:, None, None, :])
+
+    for b0 in range(0, n_t, blk):
+        t_lo, t_hi = b0, min(b0 + blk, n_t) - 1
+        r, e = b0 - blk, b0 + 2 * blk - 1
+        if r < 0:
+            r, e = 0, span - 1
+        if e > n_t - 1:
+            r, e = n_t - span, n_t - 1
+        # Forward run r -> t_hi, keeping each block frame's state and the back-pointers.
+        pf = positions(r, np.arange(r, t_hi + 1))
+        f, c = fa, ca
+        f[...] = z[r]
+        c[...] = ok8[r]
+        f[~in_disk] = -np.inf
+        c[~in_disk] = 0
+        back_f, snap = {}, {}
+        if r >= t_lo:
+            snap[r] = (f.copy(), c.copy())
+        for t in range(r + 1, t_hi + 1):
+            fo, co = (fb, cb) if f is fa else (fa, ca)
+            back_f[t] = _bend_step(f, c, z[t], ok[t], pf[t - r] - pf[t - r - 1], in_disk, +1, work, fo, co)
+            f, c = fo, co
+            if t >= t_lo:
+                snap[t] = (f.copy(), c.copy())
+        # Backward run e -> t_lo, joining at each block frame.
+        pb = positions(e, np.arange(t_lo, e + 1))
+        g, cg = fa, ca
+        g[...] = z[e]
+        cg[...] = ok8[e]
+        g[~in_disk] = -np.inf
+        cg[~in_disk] = 0
+        back_b = {}
+        for t in range(e, t_lo - 1, -1):
+            if t < e:
+                go, cgo = (fb, cb) if g is fa else (fa, ca)
+                back_b[t] = _bend_step(g, cg, z[t], ok[t], pb[t + 1 - t_lo] - pb[t - t_lo], in_disk, -1, work,
+                                       go, cgo)
+                g, cg = go, cgo
+            if t > t_hi:
+                continue
+            ff, cf = snap[t]
+            gm, gc, gcode = _neighbour_max(g, cg, work)
+            best = np.full((h, w), -np.inf, dtype=np.float32)
+            bcnt = np.zeros((h, w), dtype=np.uint8)
+            bpl = np.zeros((h, w), dtype=np.int32)
+            tot = np.empty((h, w), dtype=np.float32)
+            gt = np.empty((h, w), dtype=bool)
+            for iy in range(ny):
+                for ix in range(nx):
+                    if not in_disk[iy, ix]:
+                        continue
+                    np.add(ff[iy, ix], gm[iy, ix], out=tot)
+                    tot -= z[t]
+                    np.greater(tot, best, out=gt)
+                    np.copyto(best, tot, where=gt)
+                    np.copyto(bcnt, cf[iy, ix] + gc[iy, ix] - ok8[t], where=gt)
+                    np.copyto(bpl, iy * nx + ix, where=gt)
+            zt = np.full((h, w), np.nan, dtype=np.float32)
+            for n in np.unique(bcnt[ok[t]]):
+                flat = np.flatnonzero(ok[t] & (bcnt == n))
+                if n < need or flat.size < cfg.min_group_voxels:
+                    continue
+                smp = _sample(np.random.default_rng([cfg.sample_seed, t, int(n)]), flat, cfg.scale_samples)
+                vals = best.ravel()[smp].astype(np.float64)
+                sp = spread(vals, cfg.spread_quantiles)
+                if not (np.isfinite(sp) and sp > 0):
+                    continue
+                zt.ravel()[flat] = ((best.ravel()[flat] - np.median(vals)) / sp).astype(np.float32)
+            out[t] = zt
+            pk = _marks(zt[None], floor, peak_radius_px)
+            nm = pk["y"].size
+            if nm == 0:
+                continue
+            path_y = np.zeros((nm, span), dtype=np.int64)
+            path_x = np.zeros((nm, span), dtype=np.int64)
+            known = np.zeros((nm, span), dtype=bool)
+            y0, x0 = pk["y"], pk["x"]
+            i0 = t - r
+            path_y[:, i0], path_x[:, i0], known[:, i0] = y0, x0, True
+            # Arrival: back through the forward run's pointers.
+            pl = bpl[y0, x0]
+            py_, px_ = y0.copy(), x0.copy()
+            alive = np.ones(nm, dtype=bool)
+            for tt in range(t, r, -1):
+                iy, ix = pl // nx, pl % nx
+                code = back_f[tt][iy, ix, np.clip(py_, 0, h - 1), np.clip(px_, 0, w - 1)]
+                alive &= code != NO_PREDECESSOR
+                step = pf[tt - r][iy, ix] - pf[tt - r - 1][iy, ix]
+                py_, px_ = py_ - step[:, 0], px_ - step[:, 1]
+                path_y[:, tt - 1 - r], path_x[:, tt - 1 - r] = py_, px_
+                known[:, tt - 1 - r] = alive
+                cd = np.where(alive, code, 4).astype(np.int64)
+                pl = (iy + cd // 3 - 1) * nx + (ix + cd % 3 - 1)
+            # Departure: the neighbour joined at t, then forward through the backward run's pointers.
+            iy, ix = bpl[y0, x0] // nx, bpl[y0, x0] % nx
+            cd = gcode[iy, ix, y0, x0].astype(np.int64)
+            pl = (iy + cd // 3 - 1) * nx + (ix + cd % 3 - 1)
+            py_, px_ = y0.copy(), x0.copy()
+            alive = np.ones(nm, dtype=bool)
+            for tt in range(t, e):
+                iy, ix = pl // nx, pl % nx
+                code = back_b[tt][iy, ix, np.clip(py_, 0, h - 1), np.clip(px_, 0, w - 1)]
+                alive &= code != NO_PREDECESSOR
+                step = pb[tt + 1 - t_lo][iy, ix] - pb[tt - t_lo][iy, ix]
+                py_, px_ = py_ + step[:, 0], px_ + step[:, 1]
+                path_y[:, tt + 1 - r], path_x[:, tt + 1 - r] = py_, px_
+                known[:, tt + 1 - r] = alive
+                cd = np.where(alive, code, 4).astype(np.int64)
+                pl = (iy + cd // 3 - 1) * nx + (ix + cd % 3 - 1)
+            mt.append(np.full(nm, t, dtype=np.int64)); my.append(y0); mx.append(x0); mv.append(pk["value"])
+            mpt.append(np.where(known, np.arange(r, e + 1)[None, :], -1))
+            mpy.append(path_y); mpx.append(path_x)
+        del back_f, back_b, snap
+    cat = (lambda parts, dt, shape: np.concatenate(parts).astype(dt) if parts else np.zeros(shape, dt))  # noqa: E731
+    pk = {"t": cat(mt, np.int64, (0,)), "y": cat(my, np.int64, (0,)), "x": cat(mx, np.int64, (0,)),
+          "value": cat(mv, np.float64, (0,))}
+    order = np.lexsort((pk["x"], pk["y"], pk["t"]))
+    pk = {k: v[order] for k, v in pk.items()}
+    pt = cat(mpt, np.int64, (0, span))[order]
+    py = cat(mpy, np.int64, (0, span))[order]
+    px = cat(mpx, np.int64, (0, span))[order]
+    res = _with_paths("B", out, pk, pt, py, px, ok, floor, peak_radius_px)
+    res.path_used &= res.path_t >= 0
+    return res
+
+
+# ---------------------------------------------------------------------------
+# One scene, every integrator; the choice of section 5.6
+# ---------------------------------------------------------------------------
+
+def integrate(score: np.ndarray, shifts_px: np.ndarray, cfg: TrackIntegrationConfig, floor: float,
+              peak_radius_px: int, integrators: tuple[str, ...] = INTEGRATORS) -> dict[str, IntegratedScore]:
+    """Every asked integrator of spec_0004 section 6 on one input's score.
+
+    Args:
+        score: float ``(T, H, W)`` matched-filter score of one method variant, NaN where undefined.
+        shifts_px: float ``(T, 2)`` the front end's summed shifts, px.
+        cfg: The stage's config.
+        floor: Lowest candidate detection kept.
+        peak_radius_px: Candidate detection window half-size, px.
+        integrators: Names among ``N``, ``S<L>`` for a configured ``L``, and ``B``.
+
+    Returns:
+        Name -> integrated score.
+    """
+    names = tuple(integrators)
+    known = {"N", "B"} | {f"S{x}" for x in cfg.straight_windows_frames}
+    bad = [x for x in names if x not in known]
+    if bad:
+        raise ValueError(f"integrators {bad} are not among {sorted(known)}")
+    out: dict[str, IntegratedScore] = {}
+    if "N" in names:
+        out["N"] = no_sum(score, floor, peak_radius_px)
+    wins = tuple(int(x[1:]) for x in names if x.startswith("S"))
+    if wins:
+        for wl, r in straight_sums(score, shifts_px, cfg, floor, peak_radius_px, wins).items():
+            out[f"S{wl}"] = r
+    if "B" in names:
+        out["B"] = bending_sum(score, shifts_px, cfg, floor, peak_radius_px)
+    return {x: out[x] for x in names}
+
+
+def _leftover_pairs(z: np.ndarray, ok: np.ndarray, level: float, offset_px: int) -> int:
+    """Pairs of scored voxels ``offset_px`` apart along a row or a column whose values both pass ``level``, same sign.
+
+    Args:
+        z: float ``(H, W)`` one frame's score in units of a measured spread, any value where not ``ok``.
+        ok: bool ``(H, W)`` where the frame is scored.
+        level: The level both voxels pass, > 0.
+        offset_px: Distance of the pair, px.
+
+    Returns:
+        The count over both axes.
+    """
+    pos, neg = ok & (z > level), ok & (z < -level)
+    d = int(offset_px)
+    n = 0
+    for a_, b_ in (((slice(None, -d), slice(None)), (slice(d, None), slice(None))),
+                   ((slice(None), slice(None, -d)), (slice(None), slice(d, None)))):
+        n += int(np.count_nonzero((pos[a_] & pos[b_]) | (neg[a_] & neg[b_])))
+    return n
+
+
+def pick_statistics(score_a1: np.ndarray, shifts_px: np.ndarray, cfg: TrackIntegrationConfig) -> dict:
+    """Two readings of a cloud's residual clutter in A1's matched-filter score, for the choice of spec_0004 section 5.6.
+
+    A1 (artifact-corrected, registered, the median over time taken away) leaves a
+    cloud's residual clutter where the cloud moved over the ground; A3 removes most of it, and
+    with no cloud A1 is the better input. The rule is told nothing about
+    cloud, so it looks for what residual clutter does that read noise and targets do
+    not: it stays at the same place over the ground from one frame to the
+    next, and it is wider than one point of light.
+
+    Each frame ``t`` is paired with the next (the last with the one before),
+    the next frame's score read at the same ground position through the
+    summed shifts, rounded to the nearest pixel (halves up). The spread
+    (``cfg.spread_quantiles``) of the difference of the two scores is the
+    frame's **noise scale**: residual clutter that persists from frame to frame
+    cancels in the difference, so the scale is not widened by residual clutter
+    over any share of the frame, where the frame's own spread is.
+
+    - **The frame ratio**: the frame's own spread over its noise scale, median
+      over frames. Noise independent between frames gives ``1 / sqrt(2)``;
+      residual clutter that persists over a large share of the frame raises it.
+      It sees weak residual clutter spread wide; it cannot see clutter on a few percent
+      of the frame, which the quantiles pass over.
+    - **Residual-clutter pairs a frame**: in each frame, the score less its median, in
+      units of the noise scale; the pairs of scored voxels
+      ``cfg.pick_pair_offset_px`` apart along a row or a column whose values
+      both pass ``cfg.pick_pair_level`` with the same sign, counted over the
+      frame; mean over frames. A pair that far apart cannot lie in one
+      point's response, so targets and noise make few; residual clutter makes them
+      in proportion to its area, whatever share of the frame that is.
+
+    Args:
+        score_a1: float ``(T, H, W)`` A1's matched-filter score (``matched_score``), NaN where undefined.
+        shifts_px: float ``(T, 2)`` the front end's summed shifts, px.
+        cfg: The stage's config.
+
+    Returns:
+        ``{"frame_ratio": float, "pairs_per_frame": float, "frame_ratio_by_frame": list,
+        "pairs_by_frame": list}``; a frame with fewer than ``cfg.min_group_voxels``
+        scored voxels, or pairs of voxels in its difference, has NaN in both
+        lists and is left out; a statistic with no frame is NaN.
+    """
+    s, sh = _check_inputs(score_a1, shifts_px)
+    n_t, h, w = s.shape
+    if n_t < 2:
+        raise ValueError(f"the per-scene input-selection rule needs at least 2 frames; got {n_t}")
+    ok = np.isfinite(s)
+    ratio = np.full(n_t, np.nan)
+    pairs = np.full(n_t, np.nan)
+    for t in range(n_t):
+        if np.count_nonzero(ok[t]) < cfg.min_group_voxels:
+            continue
+        u = t + 1 if t + 1 < n_t else t - 1
+        # Ground at sensor position x in frame t sits at x + (d_u - d_t) in frame u.
+        o = _round_half_up(sh[u] - sh[t])
+        dst, src = _shift_slices((-int(o[0]), -int(o[1])), h, w)        # dst[x] = frame u at x + o
+        a_, b_ = s[t][dst], s[u][src]
+        both = np.isfinite(a_) & np.isfinite(b_)
+        if np.count_nonzero(both) < cfg.min_group_voxels:
+            continue
+        noise = spread((a_[both] - b_[both]).astype(np.float64), cfg.spread_quantiles)
+        v = s[t][ok[t]].astype(np.float64)
+        if not (np.isfinite(noise) and noise > 0):
+            raise ValueError(f"frame {t}: the spread of its difference with frame {u} is {noise!r}; "
+                             "two frames with a score must differ")
+        ratio[t] = spread(v, cfg.spread_quantiles) / noise
+        z = np.where(ok[t], (s[t] - np.median(v)) / noise, 0.0)
+        pairs[t] = _leftover_pairs(z, ok[t], cfg.pick_pair_level, cfg.pick_pair_offset_px)
+    have = np.isfinite(ratio)
+    return {"frame_ratio": float(np.median(ratio[have])) if have.any() else float("nan"),
+            "pairs_per_frame": float(np.mean(pairs[have])) if have.any() else float("nan"),
+            "frame_ratio_by_frame": [None if not np.isfinite(x) else float(x) for x in ratio],
+            "pairs_by_frame": [None if not np.isfinite(x) else int(x) for x in pairs]}
+
+
+def pick_arm(stats: dict, cfg: TrackIntegrationConfig) -> str:
+    """Section 5.6's choice: ``"A1"`` when neither reading of ``pick_statistics`` passes its limit, ``"A3"`` otherwise.
+
+    A scene takes A3 when its frame ratio is over ``cfg.pick_frame_ratio_max``
+    or its residual-clutter pairs a frame are over ``cfg.pick_pairs_max``, and when
+    either is NaN or missing: a scene whose A1 could not be read takes the
+    method variant made for cloud.
+
+    Args:
+        stats: ``pick_statistics``'s output (its two scalars are read).
+        cfg: The stage's config.
+
+    Returns:
+        ``"A1"`` or ``"A3"``.
+    """
+    r = stats.get("frame_ratio") if stats else None
+    p = stats.get("pairs_per_frame") if stats else None
+    if r is None or p is None or not (np.isfinite(r) and np.isfinite(p)):
+        return "A3"
+    return "A1" if r <= cfg.pick_frame_ratio_max and p <= cfg.pick_pairs_max else "A3"

@@ -1,10 +1,11 @@
-# Phase 2 gate-precision collapse-onset study — 512² rung, REQUIRED arm.
+# Phase 2 collapse-onset study of the precision of the Stage 1
+# region-proposal model — 512² rung, REQUIRED run.
 # Spec: stage1_hybrid_collapse_isolation_diagnostic_spec.md § Phase 2.
 #
 # stem2/bs1 (the operationally relevant 1024² config: stride-2 stem,
 # batch_size=1 forced at scale). v0.7 factory (strided stem), fp32,
-# hard-binary, on the 512² GRF multi-target set at 1024²-equal per-pixel
-# density. Measures whether K1's clean 128² gate behavior
+# hard (binary) labels, on the 512² GRF multi-target set at 1024²-equal per-pixel
+# density. Measures whether K1's clean 128² Stage 1 behavior
 # (proposals_absent 0.16, precision_present 0.78) survives at 512².
 #
 # proposal_patch 64 = the 512² rung of the 1/8-of-field schedule
@@ -49,14 +50,15 @@ proposal_patch_h: 64
 proposal_patch_w: 64
 
 # Phase 2 Section A: full-res chip size for val_cluster_recall (the
-# coverage verdict metric). 512² uses chip_size 128 (4x4 grid), so the
+# recall metric the verdict rests on). 512² uses chip_size 128 (4x4 grid), so the
 # GRF clusters are 4-conn groups of the 128px chips.
 cluster_chip_size: 128
 
-# Gate-aware checkpoint selection (fixes best_recall@K rewarding the ep2
-# transient spike seen in the settle50 runs). best_gate_model.pth = the
-# settled epoch (>= 30, past the absent-side rise-and-recover) with the
-# highest cluster_recall that holds abs_pos_frac <= 0.25. last_epoch_model.pth
-# is also always saved. Required for the eventual 1024² run.
+# Checkpoint selection aware of the Stage 1 objective (fixes best_recall@K
+# rewarding the ep2 transient spike seen in the settle50 runs).
+# best_gate_model.pth = the settled epoch (>= 30, past the absent-side
+# rise-and-recover) with the highest cluster_recall that holds
+# abs_pos_frac <= 0.25. last_epoch_model.pth is also always saved. Required
+# for the eventual 1024² run.
 gate_settle_min_epoch: 30
 gate_abs_frac_bar: 0.25

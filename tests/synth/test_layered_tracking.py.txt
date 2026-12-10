@@ -1,0 +1,531 @@
+"""Tests of target-following in the layered-scene generator (spec_0003 section 7).
+
+A target-following scene (rate-tracked pointing) is the ground-stabilized
+scene of the same draws seen through a window that moves with one target
+(spec_0003 D3, D4). These tests cover the streams, the moving window, the
+followed target, the sensor's parts, label and mode independence, the
+footprint, the record and the pointing file, the edge cases, and the
+keys of the config's ``tracking`` section. The chips are tested in ``test_layered_chips.py``.
+
+Scenes are 64 x 64 x 16 (``tests/synth/layered_helpers.py``). A
+target-following small scene uses a 192 px field period, which holds a cloud moving against a
+followed target.
+"""
+
+from __future__ import annotations
+
+import copy
+import dataclasses
+import math
+
+import numpy as np
+import pytest
+
+from localizer.synth import fields as fl
+from localizer.synth import layered as L
+from localizer.synth.layered_config import ConfigError, config_from_dict, load_config
+from localizer.synth.target_paths import path_velocities, positions_from_velocities, track_span_px
+
+from tests.synth.layered_helpers import (
+    MAIN_YAML, TRACKED_SMALL_PERIOD_PX, small_config, small_dict, tracked_small_config,
+)
+
+POINTS_ONLY = L.RenderSwitches(terrain_texture=False, cloud_layers=(), hot_pixels=False, hits=False,
+                               noise=False)
+"""Flat terrain, no cloud, no sensor artifacts, no noise: only targets on a constant floor."""
+
+NO_CLOUD_NOISE_ARTIFACTS = L.RenderSwitches(cloud_layers=(), hot_pixels=False, hits=False, noise=False)
+"""Terrain and targets only, without noise: the moving window can be compared exactly."""
+
+RENDER_ATOL_COUNTS = 1e-6
+"""Tolerance on rendered float parts, counts. A frame is a sum of about 1e5
+FFT terms of a field near 200 sigma (3200 counts), so float64 rounding stays
+near 1e-9 counts; the PSF's leak round the 8 px margin is under 1e-11 of the
+field. 1e-6 counts leaves three decades of room and is far below a count."""
+
+
+def _untracked(scene: L.Scene) -> L.Scene:
+    """The same scene with the tracking switched off: the same draws, no line of sight."""
+    return dataclasses.replace(scene, tracked=False, followed=-1, los=np.zeros_like(scene.los),
+                               followed_anchor=np.full(2, np.nan))
+
+
+def _held_scene(cfg, idx: int, keep: list[int] | None = None) -> L.Scene:
+    """A present scene drawn ground-stabilized, optionally cut to the targets in ``keep``."""
+    sc = L.build_scene(cfg, idx, force_label=1, force_tracked=False)
+    if keep is not None:
+        k = np.asarray(keep)
+        sc.target_ground, sc.target_peak = sc.target_ground[k], sc.target_peak[k]
+        sc.target_kind, sc.target_mean_speed = sc.target_kind[k], sc.target_mean_speed[k]
+        sc.target_draws = sc.target_draws[k]
+        sc.target_peak_multiple, sc.target_peak_at_floor = sc.target_peak_multiple[k], sc.target_peak_at_floor[k]
+    return sc
+
+
+def _integer_path(n_t: int, step: tuple[int, int]) -> np.ndarray:
+    """A ground path of whole-pixel steps, ``(T, 2)`` px from 0, so a window shift is a pure index shift."""
+    t = np.arange(n_t)[:, None]
+    return t * np.asarray(step, dtype=np.float64)[None, :]
+
+
+def _shifted_equal(a: np.ndarray, b: np.ndarray, shift: tuple[int, int], atol: float) -> None:
+    """Assert ``a[r, c] == b[r + dr, c + dc]`` wherever both are in the frame."""
+    dr, dc = shift
+    h, w = a.shape
+    ra = slice(max(0, -dr), min(h, h - dr))
+    ca = slice(max(0, -dc), min(w, w - dc))
+    rb = slice(ra.start + dr, ra.stop + dr)
+    cb = slice(ca.start + dc, ca.stop + dc)
+    np.testing.assert_allclose(a[ra, ca], b[rb, cb], rtol=0, atol=atol)
+
+
+# ---------------------------------------------------------------------------
+# Streams (spec_0003 D4)
+# ---------------------------------------------------------------------------
+
+def test_first_five_streams_are_spec_0002s():
+    """The first five streams of an index draw what a five-way spawn of the same SeedSequence drew."""
+    for idx in (0, 7, 2999):
+        st = L.scene_streams(20261125, idx)
+        five = np.random.SeedSequence([20261125, idx]).spawn(5)
+        assert L.STREAM_NAMES[:5] == ("terrain", "cloud", "targets", "sensor_artifacts", "sensor")
+        for name, seq in zip(L.STREAM_NAMES[:5], five):
+            np.testing.assert_array_equal(st[name].random(16), np.random.default_rng(seq).random(16))
+    assert L.STREAM_NAMES[5] == "tracking"
+
+
+def test_ground_stabilized_scene_does_not_depend_on_the_tracking_stream(monkeypatch):
+    """A scene drawn ground-stabilized is byte-identical whatever the tracking stream holds."""
+    cfg = small_config()
+    ref = {i: L.render_scene(L.build_scene(cfg, i)) for i in (0, 3)}
+    real = L.scene_streams
+
+    def other_tracking(seed, idx):
+        st = real(seed, idx)
+        st["tracking"] = np.random.default_rng(12345)
+        st["tracking"].random(1000)
+        return st
+
+    monkeypatch.setattr(L, "scene_streams", other_tracking)
+    for i, r in ref.items():
+        sc = L.build_scene(cfg, i)
+        assert not sc.tracked
+        got = L.render_scene(sc)
+        np.testing.assert_array_equal(got.volume, r.volume)
+        np.testing.assert_array_equal(got.mask, r.mask)
+
+
+def test_tracked_scene_draws_the_ground_stabilized_scene_and_then_the_mode():
+    """With target-following forced off, a scene of a config with target-following scenes equals the same index of a config without any."""
+    on = tracked_small_config()
+    off = small_config(render__field_period_px=TRACKED_SMALL_PERIOD_PX)
+    for idx in (0, 1, 3):
+        a = L.render_scene(L.build_scene(on, idx, force_tracked=False))
+        b = L.render_scene(L.build_scene(off, idx))
+        np.testing.assert_array_equal(a.volume, b.volume)
+
+
+# ---------------------------------------------------------------------------
+# The moving window (spec_0003 D3, D4)
+# ---------------------------------------------------------------------------
+
+def test_tracked_frame_is_the_held_frame_displaced_by_minus_p():
+    """With cloud, noise and sensor artifacts off, each frame of the target-following scene equals the ground-stabilized frame displaced by -p(t).
+
+    The followed target's path is set to whole-pixel steps so that the
+    displacement is a pure index shift and the comparison is exact; the
+    window, not an interpolation, is what is tested. Terrain and targets
+    both move with the window. Tolerance ``RENDER_ATOL_COUNTS``.
+    """
+    cfg = tracked_small_config(cloud__layer_count_probs=[1.0, 0.0, 0.0])
+    sc = _held_scene(cfg, 0)
+    k = 0
+    sc.target_ground[k] = sc.target_ground[k, 0] + _integer_path(cfg.n_frames, (1, -2))
+    held = L.render_scene(_untracked(sc), NO_CLOUD_NOISE_ARTIFACTS, keep_parts=True)
+    L.apply_following(sc, k)
+    trk = L.render_scene(sc, NO_CLOUD_NOISE_ARTIFACTS, keep_parts=True)
+    for t in range(cfg.n_frames):
+        p = tuple(int(v) for v in np.rint(sc.los[t]))
+        for part in ("background", "targets"):
+            _shifted_equal(trk.parts[part][t], held.parts[part][t], p, RENDER_ATOL_COUNTS)
+
+
+def test_pointing_path_undoes_the_window():
+    """Shifting a target-following scene's frames by its pointing path gives the ground-stabilized scene, on the region both hold.
+
+    As the test above, with the path read back from the pointing file a
+    generated scene writes. The scene's content appears displaced by -p(t),
+    so the ground-stabilized frame at x is the target-following scene's frame at x - p(t).
+    """
+    cfg = tracked_small_config(cloud__layer_count_probs=[1.0, 0.0, 0.0])
+    sc = _held_scene(cfg, 1)
+    sc.target_ground[0] = sc.target_ground[0, 0] + _integer_path(cfg.n_frames, (-1, 1))
+    held = L.render_scene(_untracked(sc), NO_CLOUD_NOISE_ARTIFACTS, keep_parts=True)
+    L.apply_following(sc, 0)
+    trk = L.render_scene(sc, NO_CLOUD_NOISE_ARTIFACTS, keep_parts=True)
+    path = np.ascontiguousarray(sc.los, dtype=np.float64)
+    for t in range(cfg.n_frames):
+        p = tuple(int(v) for v in np.rint(path[t]))
+        _shifted_equal(held.parts["background"][t], trk.parts["background"][t], (-p[0], -p[1]),
+                       RENDER_ATOL_COUNTS)
+
+
+def test_cloud_moves_at_its_velocity_less_the_followed_target():
+    """Each cloud layer's recorded displacement is ``v_l t + j(t) - p(t)``; the terrain's is ``v_res t + j(t) - p(t)``."""
+    cfg = tracked_small_config(cloud__layer_count_probs=[0.0, 0.0, 1.0])
+    for idx in (0, 1, 2):
+        sc = L.build_scene(cfg, idx)
+        assert sc.tracked and len(sc.layers) == 2
+        t = np.arange(cfg.n_frames)[:, None]
+        for k, lay in enumerate(sc.layers):
+            np.testing.assert_allclose(sc.layer_disp(k), lay.velocity * t + sc.jitter - sc.los, atol=1e-12)
+        np.testing.assert_allclose(sc.terrain_disp, sc.terrain_velocity * t + sc.jitter - sc.los, atol=1e-12)
+
+
+# ---------------------------------------------------------------------------
+# The followed target (spec_0003 D3)
+# ---------------------------------------------------------------------------
+
+def test_followed_target_is_held_at_its_start_and_others_move_with_the_terrain():
+    """The followed target's image position is ``start + v_res t + j(t)``; every other target's is ground plus the whole terrain displacement."""
+    cfg = tracked_small_config(motion__episode_counts=[2])
+    seen = 0
+    for idx in range(8):
+        sc = L.build_scene(cfg, idx)
+        if sc.followed < 0:
+            continue
+        img = sc.target_image
+        k = sc.followed
+        res = sc.residual_disp
+        np.testing.assert_allclose(img[k], sc.followed_anchor + res - res[0], atol=1e-9)
+        np.testing.assert_allclose(img, sc.target_ground + sc.terrain_disp[None], atol=1e-12)
+        seen += 1
+    assert seen >= 4
+
+
+def test_followed_target_centroid_stays_within_drift_and_jitter_of_its_start():
+    """With only the followed target rendered, its brightness centroid stays at its recorded position, which is within the residual of its start.
+
+    One-target scene on a flat floor: the centroid of a Gaussian integrated
+    over pixels is the point's position to about 1e-6 px when the patch is
+    not cut by the frame (exp(-2 pi^2 sigma^2) at sigma 0.85 px); 0.01 px
+    is asserted, as spec_0002's alignment test does. Every scene has two
+    episodes, so frames of large jitter are checked.
+    """
+    cfg = tracked_small_config(motion__episode_counts=[2])
+    checked = 0
+    for idx in (0, 1, 2, 4):
+        sc = _held_scene(cfg, idx)
+        # the target nearest the frame centre, so its patch is not cut by an edge
+        k = int(np.argmin(np.hypot(*(sc.target_image[:, 0] - 32.0).T)))
+        sc = _held_scene(cfg, idx, keep=[k])
+        L.apply_following(sc, 0)
+        r = L.render_scene(sc, POINTS_ONLY, keep_parts=True)
+        tp = r.parts["targets"]
+        rad = fl.patch_radius_px(sc.psf_sigma)
+        res = sc.residual_disp
+        for t in range(cfg.n_frames):
+            y, x = sc.target_image[0, t]
+            if not (rad + 1 <= y <= 62 - rad and rad + 1 <= x <= 62 - rad):
+                continue
+            y0, x0 = int(round(y)), int(round(x))
+            win = tp[t, y0 - rad:y0 + rad + 1, x0 - rad:x0 + rad + 1]
+            yy, xx = np.mgrid[y0 - rad:y0 + rad + 1, x0 - rad:x0 + rad + 1]
+            cy, cx = (win * yy).sum() / win.sum(), (win * xx).sum() / win.sum()
+            assert math.hypot(cy - y, cx - x) < 0.01
+            drift = math.hypot(*(res[t] - res[0]))
+            assert math.hypot(cy - sc.followed_anchor[0], cx - sc.followed_anchor[1]) <= drift + 0.01
+            checked += 1
+    assert checked > 40
+
+
+def test_followed_target_is_drawn_among_targets_with_truth():
+    """The followed target of a target-following present scene has a ground-truth voxel in the target-following scene."""
+    cfg = tracked_small_config()
+    for idx in (0, 1, 2, 4, 5, 6):
+        sc = L.build_scene(cfg, idx)
+        r = L.render_scene(sc)
+        assert not sc.follow_fallback
+        assert np.any(r.truth[:, 3] == sc.followed)
+
+
+# ---------------------------------------------------------------------------
+# Sensor parts do not follow (spec_0003 D3)
+# ---------------------------------------------------------------------------
+
+def test_sensor_part_is_fixed_in_the_frame_and_equals_the_held_scenes():
+    """With hits off, the sensor part of a target-following scene is the same in every frame and equals the ground-stabilized scene's."""
+    cfg = tracked_small_config()
+    sw = L.RenderSwitches(hits=False)
+    for idx in (0, 3):
+        sc = L.build_scene(cfg, idx)
+        assert sc.tracked
+        a = L.render_scene(sc, sw, keep_parts=True).parts["sensor"]
+        b = L.render_scene(_untracked(sc), sw, keep_parts=True).parts["sensor"]
+        np.testing.assert_array_equal(a, np.broadcast_to(a[0], a.shape))
+        np.testing.assert_array_equal(a, b)
+        assert int(np.count_nonzero(a[0])) == sc.hot_pos.shape[0]
+
+
+# ---------------------------------------------------------------------------
+# Label and mode independence (spec_0003 D2, D5)
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("tracked", [False, True])
+def test_absent_scene_is_the_forced_present_scene_without_targets(tracked):
+    """For an absent index, target-following or not, the volume equals the background, sensor and noise parts of the index forced present, and a target-following one has the forced present scene's line of sight."""
+    cfg = tracked_small_config() if tracked else small_config()
+    for idx in (3, 7):
+        assert L.scene_label(cfg, idx) == 0
+        absent_sc = L.build_scene(cfg, idx)
+        forced_sc = L.build_scene(cfg, idx, force_label=1)
+        assert absent_sc.tracked == forced_sc.tracked == tracked
+        absent = L.render_scene(absent_sc)
+        forced = L.render_scene(forced_sc, keep_parts=True)
+        p = forced.parts
+        rebuilt = np.rint(p["background"] + np.zeros_like(p["targets"]) + p["sensor"] + p["noise"])
+        np.testing.assert_array_equal(absent.volume, rebuilt.astype(np.uint16))
+        assert absent.mask.max() == 0 and absent_sc.target_ground.shape[0] == 0
+        np.testing.assert_array_equal(absent_sc.los, forced_sc.los)
+        if tracked:
+            assert absent_sc.followed == -1 and forced_sc.followed >= 0
+            assert np.ptp(absent_sc.los, axis=0).max() > 0
+            np.testing.assert_array_equal(absent_sc.followed_anchor, forced_sc.followed_anchor)
+
+
+def test_mode_rate_is_one_third_for_each_label_and_layer_count():
+    """Over 1200 indices of the shipped config the rate of target-following scenes is within a binomial bound of 1/3 in every label and layer-count subset.
+
+    The mode is the tracking stream's first draw and the layer count the
+    cloud stream's first, so both are read from the streams without
+    rendering; ``build_scene`` is checked to agree on the first few indices
+    of a small config with the same probability. Bound: 4 binomial standard
+    deviations, sqrt(p (1 - p) / n), per subset, so a correct draw fails one
+    of the six subsets with probability under 4e-4.
+    """
+    cfg = load_config(MAIN_YAML)
+    p = cfg.tracking.tracked_probability
+    assert abs(p - 1.0 / 3.0) < 1e-12
+    probs = np.asarray(cfg.cloud.layer_count_probs)
+    groups: dict[tuple[int, int], list[bool]] = {}
+    for idx in range(1200):
+        st = L.scene_streams(cfg.dataset_seed, idx)
+        tracked = bool(st["tracking"].random() < p)
+        layers = int(st["cloud"].choice(len(probs), p=probs))
+        groups.setdefault((L.scene_label(cfg, idx), layers), []).append(tracked)
+    assert len(groups) == 6
+    for key, v in groups.items():
+        n = len(v)
+        assert abs(np.mean(v) - p) <= 4 * math.sqrt(p * (1 - p) / n), (key, n, np.mean(v))
+    small = small_config(tracking__tracked_probability=p, render__field_period_px=TRACKED_SMALL_PERIOD_PX)
+    for idx in range(6):
+        expect = bool(L.scene_streams(small.dataset_seed, idx)["tracking"].random() < p)
+        assert L.build_scene(small, idx).tracked == expect
+
+
+# ---------------------------------------------------------------------------
+# Footprint (spec_0003 D6)
+# ---------------------------------------------------------------------------
+
+def test_a_line_of_sight_past_the_field_period_is_refused():
+    """A scene whose following carries the terrain past the field period is refused, naming the field and the extent.
+
+    No cloud, the steady jitter only, and fast targets: held, the terrain
+    sees 64 + 16 px plus under 2 px of drift and jitter, inside a 96 px
+    period; following a target that covers more than 16 px on an axis
+    carries it past.
+    """
+    over = small_dict(render__field_period_px=96, cloud__layer_count_probs=[1.0, 0.0, 0.0],
+                      motion__episode_counts=[0], targets__mean_speed_px_per_frame=[1.5, 1.5],
+                      tracking__tracked_probability=1.0)
+    cfg = config_from_dict(over)
+    refused = 0
+    for idx in (0, 1, 2, 4, 5):
+        L.build_scene(cfg, idx, force_tracked=False)
+        try:
+            L.build_scene(cfg, idx)
+        except ValueError as exc:
+            msg = str(exc)
+            assert "terrain" in msg and "content would repeat" in msg and "px of the field" in msg
+            refused += 1
+    assert refused >= 1
+
+
+def test_shipped_period_holds_the_worst_tracked_footprint():
+    """The v2 config's field period exceeds what a target-following scene can see of a cloud field.
+
+    Worst case per axis: the frame and both margins, a cloud at its top
+    speed against a followed target at the instantaneous speed cap over all
+    frames, and a jitter range of 12 of the largest jitter sigma (6 each
+    way; beyond 6 sigma has probability 2e-9 per frame and axis).
+    """
+    c = load_config(MAIN_YAML)
+    v = c.cloud.speed_px_per_frame[1] + c.targets.max_speed_px_per_frame
+    jmax = max(c.motion.steady_jitter_sigma_px[1], c.motion.episode_jitter_sigma_px[1])
+    worst = c.image_size[0] + 2 * c.render.margin_px + v * (c.n_frames - 1) + 12 * jmax
+    assert worst < c.render.field_period_px
+
+
+# ---------------------------------------------------------------------------
+# The record and the pointing file (spec_0003 D7)
+# ---------------------------------------------------------------------------
+
+def test_record_and_pointing_file(tmp_path):
+    """The record holds the mode, the followed index, p(t), both displacements and the sensor-frame spans; the pointing file equals p(t)."""
+    cfg = tracked_small_config(tracking__tracked_probability=0.5)
+    modes = set()
+    for idx in range(8):
+        info = L.generate_scene_files(cfg, idx, tmp_path)
+        label = info["label"]
+        rec = L.load_scene_record(L.scene_paths(tmp_path, idx, label)[2])
+        pnt = np.load(L.pointing_path(tmp_path, idx, label))
+        assert pnt.dtype == np.float64 and pnt.shape == (cfg.n_frames, 2)
+        np.testing.assert_array_equal(pnt, rec["los_displacement_px"])
+        mode = str(rec["mode"])
+        modes.add((mode, label))
+        np.testing.assert_allclose(rec["terrain_displacement_px"],
+                                   rec["residual_displacement_px"] - rec["los_displacement_px"], atol=1e-12)
+        k = int(rec["followed_target"])
+        if mode == "ground_stabilized":
+            assert not pnt.any() and k == -1 and np.all(np.isnan(rec["followed_anchor_px"]))
+        else:
+            assert mode == "tracked" and np.ptp(pnt, axis=0).max() > 0 and np.all(np.isfinite(rec["followed_anchor_px"]))
+            assert (k >= 0) == (label == 1)
+        img = rec["target_pos_image"]
+        spans = rec["target_track_span_px"]
+        for i in range(img.shape[0]):
+            assert spans[i, -1] == pytest.approx(track_span_px(img[i]), abs=1e-9)
+        if k >= 0:
+            assert spans[k, -1] < 8.0
+        assert L._scene_complete(cfg, tmp_path, idx)
+    assert {m for m, _ in modes} == {"ground_stabilized", "tracked"}
+
+
+def test_resume_needs_the_pointing_file(tmp_path):
+    """A scene missing its pointing file is not complete, so ``--resume`` writes it again."""
+    cfg = small_config()
+    L.generate_scene_files(cfg, 0, tmp_path)
+    assert L._scene_complete(cfg, tmp_path, 0)
+    L.pointing_path(tmp_path, 0, 1).unlink()
+    assert not L._scene_complete(cfg, tmp_path, 0)
+
+
+# ---------------------------------------------------------------------------
+# Edges (spec_0003 section 7)
+# ---------------------------------------------------------------------------
+
+def test_tracked_scene_with_one_target():
+    """A scene cut to one target follows it, holds it, and its ground truth is that target's."""
+    cfg = tracked_small_config()
+    sc = _held_scene(cfg, 0, keep=[0])
+    cand, fallback = L.follow_candidates(sc)
+    assert list(cand) == [0] and not fallback
+    L.apply_following(sc, 0)
+    r = L.render_scene(sc)
+    assert r.truth.shape[0] > 0 and set(np.unique(r.truth[:, 3])) == {0}
+
+
+def test_followed_target_at_the_frame_edge():
+    """A followed target that starts half a pixel inside the edge stays at the edge and keeps ground truth there."""
+    cfg = tracked_small_config(motion__episode_counts=[0])
+    sc = _held_scene(cfg, 0, keep=[0])
+    g = sc.target_ground[0]
+    sc.target_ground[0] = g - g[0] + np.array([0.4, 30.0]) - sc.residual_disp[0]
+    L.apply_following(sc, 0)
+    img = sc.target_image[0]
+    assert np.all(np.abs(img[:, 0] - 0.4) <= np.abs(sc.residual_disp[:, 0] - sc.residual_disp[0, 0]) + 1e-9)
+    r = L.render_scene(sc)
+    assert np.all(r.truth[:, 1] <= 3)
+
+
+def test_followed_target_under_an_opaque_core_for_part_of_the_scene():
+    """Following changes no target's dimming: the followed target's transmittance equals the ground-stabilized scene's, and frames where a core hides it hold no ground truth of it."""
+    cfg = tracked_small_config(cloud__layer_count_probs=[0.0, 1.0, 0.0])
+    found = False
+    for idx in range(12):
+        sc = _held_scene(cfg, idx)
+        a_held = sc.transmittance_of_tracks(sc.target_image)
+        part = np.nonzero((a_held.min(axis=1) < 1e-3) & (a_held.max(axis=1) > 0.5))[0]
+        if part.size == 0:
+            continue
+        k = int(part[0])
+        held_cloud = L.render_scene(sc, L.RenderSwitches(noise=False))
+        L.apply_following(sc, k)
+        trk = L.render_scene(sc, L.RenderSwitches(noise=False))
+        np.testing.assert_allclose(trk.target_transmittance, held_cloud.target_transmittance, rtol=1e-9, atol=1e-12)
+        hidden = np.nonzero(trk.target_transmittance[k] < 1e-3)[0]
+        own = trk.truth[trk.truth[:, 3] == k]
+        assert not np.isin(own[:, 0], hidden).any()
+        found = True
+        break
+    assert found, "no target passed under a core for part of a scene in 12 indices"
+
+
+@pytest.mark.parametrize("kind", ["reversal", "loop"])
+def test_followed_target_on_a_reversal_and_on_a_loop(kind):
+    """The line of sight follows a reversal or a loop frame by frame, with no lag: p(t) is the path itself."""
+    cfg = tracked_small_config()
+    sc = _held_scene(cfg, 0, keep=[0])
+    rng = np.random.default_rng(5)
+    vel = None
+    while vel is None:
+        vel = path_velocities(rng, kind, 1.0, cfg.n_frames - 1, cfg.targets.path_shapes,
+                              cfg.targets.max_speed_px_per_frame)
+    sc.target_ground[0] = positions_from_velocities(sc.target_ground[0, 0], vel)
+    L.apply_following(sc, 0)
+    np.testing.assert_allclose(np.diff(sc.los, axis=0), vel, atol=1e-12)
+    res = sc.residual_disp
+    np.testing.assert_allclose(sc.target_image[0], sc.followed_anchor + res - res[0], atol=1e-9)
+    if kind == "loop":
+        assert np.ptp(sc.los, axis=0).max() > 1.0
+
+
+def test_another_target_leaves_the_frame_because_the_window_moved():
+    """A target still over the ground near the edge is carried out of the frame by the window, and its ground truth stops there."""
+    cfg = tracked_small_config(motion__episode_counts=[0])
+    sc = _held_scene(cfg, 0, keep=[0, 1])
+    n_t = cfg.n_frames
+    sc.target_ground[0] = np.array([32.0, 32.0]) + _integer_path(n_t, (0, 2))
+    sc.target_ground[1] = np.repeat(np.array([[20.0, 6.0]]), n_t, axis=0)
+    L.apply_following(sc, 0)
+    img = sc.target_image[1]
+    assert img[0, 1] > 0 and img[-1, 1] < -10
+    r = L.render_scene(sc)
+    own = r.truth[r.truth[:, 3] == 1]
+    gone = np.nonzero(img[:, 1] < -3)[0]
+    assert own.shape[0] > 0 and not np.isin(own[:, 0], gone).any()
+
+
+# ---------------------------------------------------------------------------
+# Fail loud (spec_0003 section 7)
+# ---------------------------------------------------------------------------
+
+def test_config_without_tracking_keys_is_refused():
+    """A config without the tracking section, or with an empty one, raises and names it."""
+    d = small_dict()
+    del d["tracking"]
+    with pytest.raises(ConfigError, match="tracking"):
+        config_from_dict(d)
+    d = small_dict()
+    d["tracking"] = {}
+    with pytest.raises(ConfigError, match="tracking.tracked_probability"):
+        config_from_dict(d)
+
+
+@pytest.mark.parametrize("bad", [-0.1, 1.5, "a third", None])
+def test_tracked_probability_outside_zero_one_is_refused(bad):
+    """A ``tracked_probability`` outside [0, 1], or not a number, raises and names the key."""
+    d = copy.deepcopy(small_dict())
+    d["tracking"]["tracked_probability"] = bad
+    with pytest.raises(ConfigError, match="tracking.tracked_probability"):
+        config_from_dict(d)
+
+
+def test_force_tracked_is_checked():
+    """``force_tracked`` other than None, True or False raises; following twice raises."""
+    cfg = tracked_small_config()
+    with pytest.raises(ValueError, match="force_tracked"):
+        L.build_scene(cfg, 0, force_tracked=1)
+    sc = L.build_scene(cfg, 0)
+    with pytest.raises(ValueError, match="already follows"):
+        L.apply_following(sc, 0)

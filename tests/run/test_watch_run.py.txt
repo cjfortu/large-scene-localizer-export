@@ -1,0 +1,167 @@
+"""Tests of scripts/run/watch_run.py: its lines, its three ALERTs, the stale pidfile, and its bounds.
+
+The watcher runs in the foreground here with intervals of a fraction of a
+second, against jobs launched by launch_run.py on the CPU. Every run folder
+is under pytest's tmp_path.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import signal
+import time
+
+from tests.run.conftest import py, runlib, wait_dead, wait_for
+
+
+def _watch(tooling, run, *args: str, timeout: float = 60.0):
+    """Run the watcher on ``run`` to its end and return the completed process."""
+    return tooling.run("watch_run.py", "--run-dir", str(run), *args, timeout=timeout)
+
+
+def _checks(out: str) -> list[str]:
+    """The check lines of a watcher's output (``check <n>/<max>``), not its start or stop line."""
+    return [ln for ln in out.splitlines() if re.search(r" check \d+/\d+ ", ln)]
+
+
+def _alerts(out: str) -> list[str]:
+    """The ALERT lines of a watcher's output."""
+    return [ln for ln in out.splitlines() if " ALERT " in ln]
+
+
+def test_clean_run_prints_lines_and_no_alert(tooling):
+    """A job that logs steadily and writes its output: a line every interval, no ALERT, exit 0."""
+    run = tooling.root / "r"
+    code = ("import time\nfor i in range(10):\n    print('step', i, flush=True); time.sleep(0.1)\n"
+            f"open({str(run / 'out.txt')!r}, 'w').write('x')")
+    assert tooling.launch(run, *py(code)).returncode == 0
+    r = _watch(tooling, run, "--interval-s", "0.2")
+    assert r.returncode == 0, r.stdout
+    assert _alerts(r.stdout) == []
+    checks = _checks(r.stdout)
+    # The job lasts about 1 s and the interval is 0.2 s, so about 5 checks are
+    # due; at least 3 leaves room for interpreter start-up and a loaded host.
+    assert len(checks) >= 3
+    assert "stop: job ended DONE" in r.stdout.splitlines()[-1]
+    assert not (run / runlib.ALERT_FILE).exists()
+
+
+def test_alert_on_silence(tooling):
+    """A job that stops writing its log for longer than the silence limit raises a silence ALERT."""
+    run = tooling.root / "r"
+    code = f"import time; print('one line', flush=True); time.sleep(2); open({str(run / 'out.txt')!r}, 'w').write('x')"
+    assert tooling.launch(run, *py(code)).returncode == 0
+    r = _watch(tooling, run, "--interval-s", "0.2", "--silence-s", "0.5")
+    assert r.returncode == 1
+    silent = [a for a in _alerts(r.stdout) if "silent for" in a]
+    assert silent and "past the limit of 0.5 s" in silent[0]
+    # The ALERT file holds what was printed, so the status command can count it.
+    assert (run / runlib.ALERT_FILE).read_text().splitlines() == _alerts(r.stdout)
+
+
+def test_silence_limit_from_the_launch_record(tooling):
+    """--silence-s given at launch is kept in the record and used by a watcher given none."""
+    run = tooling.root / "r"
+    code = f"import time; print('one line', flush=True); time.sleep(1.5); open({str(run / 'out.txt')!r}, 'w').write('x')"
+    assert tooling.launch(run, *py(code), extra=("--silence-s", "0.4")).returncode == 0
+    r = _watch(tooling, run, "--interval-s", "0.2")
+    assert r.returncode == 1 and any("silent for" in a for a in _alerts(r.stdout))
+
+
+def test_alert_on_end_without_output(tooling):
+    """A job that exits 0 without its expected output raises an ALERT naming the file."""
+    run = tooling.root / "r"
+    assert tooling.launch(run, *py("print('no output written', flush=True)")).returncode == 0
+    r = _watch(tooling, run, "--interval-s", "0.2")
+    assert r.returncode == 1
+    al = _alerts(r.stdout)
+    assert len(al) == 1 and "without its output file" in al[0] and "out.txt" in al[0]
+
+
+def test_alert_past_wall_factor(tooling):
+    """A job running past 1.5 times its stated wall raises one wall ALERT, then the watcher follows it to its end."""
+    run = tooling.root / "r"
+    # Stated wall 0.4 s, so the fail line is 0.6 s; the job runs about 1.5 s and logs every 0.1 s (never silent).
+    wall_h = 0.4 / 3600
+    code = ("import time\nfor i in range(15):\n    print('step', i, flush=True); time.sleep(0.1)\n"
+            f"open({str(run / 'out.txt')!r}, 'w').write('x')")
+    assert tooling.launch(run, *py(code), wall_h=wall_h).returncode == 0
+    r = _watch(tooling, run, "--interval-s", "0.2")
+    assert r.returncode == 1
+    al = _alerts(r.stdout)
+    assert len(al) == 1 and "past 1.5 x the stated wall" in al[0]
+    assert "stop: job ended DONE" in r.stdout
+
+
+def test_alert_on_job_gone_without_exit_file(tooling):
+    """A job killed with SIGKILL (no exit file written) is reported as gone, from the stale pidfile."""
+    run = tooling.root / "r"
+    assert tooling.launch(run, *py("import time; time.sleep(60)")).returncode == 0
+    pid = runlib.read_pid(run / runlib.PID_FILE)
+    os.killpg(pid, signal.SIGKILL)
+    assert wait_dead(pid)
+    r = _watch(tooling, run, "--interval-s", "0.2")
+    assert r.returncode == 1
+    al = _alerts(r.stdout)
+    assert len(al) == 1 and "gone without an exit file" in al[0]
+
+
+def test_bound_by_max_checks(tooling):
+    """With the job still running, the watcher stops after --max-checks checks with a bound ALERT."""
+    run = tooling.root / "r"
+    assert tooling.launch(run, *py("import time; time.sleep(60)")).returncode == 0
+    t0 = time.time()
+    r = _watch(tooling, run, "--interval-s", "0.1", "--max-checks", "3", timeout=30)
+    took = time.time() - t0
+    assert r.returncode == 1
+    assert len(_checks(r.stdout)) == 3
+    assert "3 checks made" in _alerts(r.stdout)[-1]
+    # Three checks 0.1 s apart is 0.2 s of sleep; 15 s covers two interpreter
+    # start-ups on a loaded host and is far below the job's 60 s.
+    assert took < 15
+    assert not (run / runlib.EXIT_FILE).exists()  # the job was not touched
+
+
+def test_bound_by_deadline(tooling):
+    """With bound_grace_h 0 the watcher stops at the fail line (1.5 x the wall) even with checks to spare."""
+    tooling.write_settings(bound_grace_h=0)
+    run = tooling.root / "r"
+    assert tooling.launch(run, *py("import time; time.sleep(60)"), wall_h=0.4 / 3600).returncode == 0
+    r = _watch(tooling, run, "--interval-s", "0.1", timeout=30)
+    assert r.returncode == 1
+    al = _alerts(r.stdout)
+    assert any("past 1.5 x the stated wall" in a for a in al)
+    assert "bound reached" in al[-1] and "past the fail line" in al[-1]
+
+
+def test_bound_waiting_for_record(tooling):
+    """A run folder that never gets a record: the watcher gives up after record_wait_s with an ALERT."""
+    tooling.write_settings(record_wait_s=0.3)
+    run = tooling.root / "empty"
+    run.mkdir()
+    t0 = time.time()
+    r = _watch(tooling, run, "--interval-s", "0.1", timeout=30)
+    assert r.returncode == 1
+    assert "no job_record.json" in _alerts(r.stdout)[0]
+    assert time.time() - t0 < 15  # 0.3 s of waiting plus interpreter start-up; 15 s is a loose ceiling
+
+
+def test_watcher_needs_run_dir(tooling):
+    """The watcher has no default run folder."""
+    r = tooling.run("watch_run.py", "--interval-s", "0.1")
+    assert r.returncode == 2 and "--run-dir" in r.stderr
+
+
+def test_watcher_reports_other_host_from_files(tooling):
+    """A run recorded on another host is watched from its files: its pid is never checked, its end is read."""
+    run = tooling.root / "r"
+    assert tooling.launch(run, *py(f"open({str(run / 'out.txt')!r}, 'w').write('x')")).returncode == 0
+    assert wait_for(run / runlib.DONE_FILE)
+    rec = json.loads((run / runlib.RECORD_FILE).read_text())
+    rec["host"] = "another-workstation"
+    (run / runlib.RECORD_FILE).write_text(json.dumps(rec))
+    r = _watch(tooling, run, "--interval-s", "0.1")
+    assert r.returncode == 0, r.stdout
+    assert "not checked, only its files" in r.stdout and "pid=unchecked" in r.stdout

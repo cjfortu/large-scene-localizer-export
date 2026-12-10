@@ -1,0 +1,30 @@
+{
+  "steps": [
+    300,
+    300,
+    300
+  ],
+  "det_launches_equal_every_step": true,
+  "first_differing_step": null,
+  "steps_differing": 0,
+  "det_vs_default_first_differing_step": null,
+  "seconds_per_step_after_warmup": {
+    "det_1": 1.601439524298933,
+    "det_2": 1.5983888665804573,
+    "default": 1.5105481261063167
+  },
+  "det_cost_fraction": 0.059161351954891916,
+  "loss_step_1": [
+    1.3274180889129639,
+    1.3274180889129639,
+    1.3274180889129639
+  ],
+  "loss_step_300": [
+    0.24244241416454315,
+    0.24244241416454315,
+    0.24244241416454315
+  ],
+  "max_abs_loss_difference_det": 0.0,
+  "setting": "on",
+  "rule": "on if the two deterministic launches agree in every one of 300 step losses (float32 bits) and cost under 15 percent a step against the default launch; else off (spec_0005 D11)"
+}

@@ -1,0 +1,153 @@
+"""Write ``dataset_metadata.json`` for a residual dataset (brief_0013 section 16.3 item 2).
+
+A residual dataset holds, for every scene of a source set, the residuals of
+some front-end method variants (``localizer.gate.residual_dataset``) and a
+small record per scene. Its record file names what a reader needs and cannot
+see in the arrays: the source set, the commit the method variants were frozen
+at and the one that wrote the files, each method variant's frame, the units,
+what a zero voxel means, how the files were checked, and the limitation that
+a residual in reference coordinates is not where the source's ground-truth
+mask is.
+Without it a learned stage would read residuals with no statement of their
+frame or provenance.
+
+The counts (scenes, present and absent, cloud layers, alignment error) are
+read from the scorer's ``per_scene.jsonl`` files of the run that wrote the
+set, and every number is recomputed here, not passed in.
+
+Usage:
+    python scripts/data/build_residual_metadata.py --residual-dir <dataset> --dataset-name <name> \\
+        --source-dir <source set> --per-scene <run>/score_dev/per_scene.jsonl <run>/score_held_out/per_scene.jsonl \\
+        --sha256-list <list> --frozen-commit 45a8aff --writer-commit <commit> --wall-seconds <s>
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import hashlib
+import json
+from pathlib import Path
+
+import numpy as np
+
+from localizer.gate import residual_dataset as rd
+
+ALIGN_GOOD_PX = 0.1   # alignment error bands reported, px (brief_0013 section 5.2, planning's target)
+ALIGN_LOST_PX = 1.0
+
+
+def _sha256(path: Path) -> str:
+    """sha256 of a file, read in 16 MiB blocks."""
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for block in iter(lambda: fh.read(1 << 24), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def build(a: argparse.Namespace) -> dict:
+    """The metadata as a dict; see the module docstring."""
+    scenes: dict[int, dict] = {}
+    for path in a.per_scene:
+        for line in Path(path).read_text().splitlines():
+            try:
+                d = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            scenes[int(d["idx"])] = d
+    idxs = sorted(scenes)
+    sums = [line.split("  ", 1) for line in a.sha256_list.read_text().splitlines() if line.strip()]
+    files = {rel: h for h, rel in sums}
+    arms = sorted({str(x) for x in np.atleast_1d(rd.load_record(a.residual_dir,
+                                                                 f"vid{idxs[0]}_{scenes[idxs[0]]['label']}")["arms"])})
+    first = rd.load_record(a.residual_dir, f"vid{idxs[0]}_{scenes[idxs[0]]['label']}")
+    expected = {f"{d}/vid{i}_{scenes[i]['label']}.{ext}" for i in idxs
+                for d, ext in [(rd.arm_dir(x), "npy") for x in arms] + [(rd.RECORD_DIR, "npz")]}
+    if set(files) != expected:
+        raise SystemExit(f"the sha256 list and the scenes disagree: {len(set(files) - expected)} extra, "
+                         f"{len(expected - set(files))} missing")
+    sizes = {rel: (a.residual_dir / rel).stat().st_size for rel in files}
+    err = np.array([scenes[i]["alignment"]["error_px"]["rms"] for i in idxs])
+    layers = np.array([scenes[i]["n_layers"] for i in idxs])
+    labels = np.array([scenes[i]["label"] for i in idxs])
+    frames = {x: str(first[f"frame_{x.lower()}"]) for x in arms}
+    spot = [i for i in idxs if i % 500 == 0]
+    return {
+        "dataset_name": a.dataset_name,
+        "kind": "residuals of background-removal front ends, derived from a source set",
+        "brief": "Specs/brief_0013_background_removal_without_training.md section 16.3 item 2",
+        "source_dataset": a.source_name or a.source_dir.name,
+        "source_sha256_list_sha256": _sha256(a.source_dir / "SHA256SUMS") if (a.source_dir / "SHA256SUMS").exists() else None,
+        "frozen_commit": a.frozen_commit,
+        "writer_commit": a.writer_commit,
+        "writer": "scripts/data/score_front_ends.py --residual-out (localizer.gate.residual_dataset)",
+        "arms": {x: {"folder": rd.arm_dir(x), "frame": frames[x]} for x in arms},
+        "arm_definitions": "localizer.gate.front_end_arms and configs/gate/front_end_arms.yaml at frozen_commit: "
+                           "A1 cleaned, lined up on the terrain, median over time; A3 cleaned, lined up, "
+                           "predictor fitted to the scene on the frames 1 and 2 away",
+        "frames": {rd.FRAME_SENSOR: "each frame's own coordinates, as the sensor delivered it and as the "
+                                    "source's truth mask is",
+                   rd.FRAME_LINED_UP: "reference coordinates: a point at frame position p sits at p - d_t, "
+                                      "d = shifts_px of the scene's front_end record"},
+        "units": "read noise sigma (residual in counts / read_noise_counts)",
+        "read_noise_counts": float(first["read_noise_counts"]),
+        "dtype": "float16", "shape": [int(x) for x in first["shape"]], "axis_order": "(T, H, W)",
+        "zero_means": "a voxel where the arm has no residual is 0 (the edge margin after lining up; A3's first "
+                      "and last two frames); where an arm has a residual is the valid_<arm> member of the "
+                      "scene's front_end record (numpy.packbits of the flattened (T, H, W) mask), and the frames "
+                      "holding one are has_residual_<arm>",
+        "layout": {**{rd.arm_dir(x): f"<stem>.npy, float16 (T, H, W), arm {x}" for x in arms},
+                   rd.RECORD_DIR: "<stem>.npz, the scene's record (localizer.gate.residual_dataset.scene_record)",
+                   "stem": "the source set's, vid{idx}_{label}; masks and scene records are the source set's "
+                           "and are not copied"},
+        "total_scenes": len(idxs), "indices": [idxs[0], idxs[-1]],
+        "present_absent": {"present": int((labels == 1).sum()), "absent": int((labels == 0).sum())},
+        "counts_by_cloud_layers": {str(k): int((layers == k).sum()) for k in sorted(set(layers.tolist()))},
+        "alignment_error_px_mean_removed": {
+            "how": "per scene, RMS over frames of the measured shifts against the source record's terrain "
+                   "displacement after removing the mean difference (the scorer's alignment.error_px.rms)",
+            f"scenes_under_{ALIGN_GOOD_PX}": int((err < ALIGN_GOOD_PX).sum()),
+            f"scenes_over_{ALIGN_LOST_PX}": int((err > ALIGN_LOST_PX).sum()),
+            "median": float(np.median(err)), "max": float(err.max())},
+        "known_limitations": [
+            "A residual in the lined_up frame is in reference coordinates and the source's truth mask is in each "
+            "frame's own; they differ by the alignment error, which is under 0.1 px on the scenes counted above "
+            "and over 1 px on the others counted there. The measured shifts are in each scene's front_end record.",
+            "Two arms are in different frames (see arms): A1 as the sensor delivered each frame, A3 in reference "
+            "coordinates. Using both as channels of one input needs one of them moved by the record's shifts.",
+            "The arms were frozen after choices made on main indices 0 to 599 (brief_0013 sections 15 and 16); "
+            "those scenes are development scenes of the front end."],
+        "file_count": len(files), "file_bytes": int(sum(sizes.values())),
+        "sha256_list": {"file": "SHA256SUMS", "sha256": _sha256(a.sha256_list), "lines": len(files)},
+        "spot_hashes_sha256": {rel: files[rel] for i in spot for rel in sorted(files)
+                               if rel.split("/")[1].split(".")[0] == f"vid{i}_{scenes[i]['label']}"},
+        "wall_seconds": a.wall_seconds, "notes": a.notes,
+        "builder": "scripts/data/build_residual_metadata.py",
+        "generated_at": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
+    }
+
+
+def main() -> None:
+    """Build the metadata and write it as ``<residual-dir>/dataset_metadata.json`` (or ``--out``)."""
+    p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    p.add_argument("--residual-dir", required=True, type=Path)
+    p.add_argument("--dataset-name", required=True)
+    p.add_argument("--source-dir", required=True, type=Path)
+    p.add_argument("--source-name", default=None)
+    p.add_argument("--per-scene", required=True, nargs="+", type=Path)
+    p.add_argument("--sha256-list", required=True, type=Path, help="sha256sum list of every file, paths relative to the set.")
+    p.add_argument("--frozen-commit", required=True)
+    p.add_argument("--writer-commit", required=True)
+    p.add_argument("--wall-seconds", type=float, default=None)
+    p.add_argument("--notes", default="")
+    p.add_argument("--out", type=Path, default=None)
+    a = p.parse_args()
+    meta = build(a)
+    out = a.out or a.residual_dir / "dataset_metadata.json"
+    out.write_text(json.dumps(meta, indent=1) + "\n")
+    print(out, meta["total_scenes"], meta["file_count"], meta["file_bytes"])
+
+
+if __name__ == "__main__":
+    main()

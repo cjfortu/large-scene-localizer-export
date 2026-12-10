@@ -1,0 +1,112 @@
+# Stage 3 (VolumetricUNet) on the layered chips, run `a3_t10_c2g`: a warm restart of `a3_t10`
+# that starts at a lower rate (spec_0005 Note 9, section 24.2 item 1): 150 more intervals of
+# 225 optimizer steps (33 750 steps, 8.7 epochs of T10; the trainer and its keys call an
+# interval an epoch) on T10 (31 001 chips) from `a3_t10`'s last interval, with the
+# exponential learning-rate decay over 150 intervals from 1e-4 in its interval 1 to 1e-5 in
+# its interval 150, a halving every 44.9 intervals. A 300-interval decay from 1e-3 is at
+# 9.9e-5 in its interval 151, so these are the rates of such a run's second half; it is not
+# that run, since the first run went down to 1e-5 before it. Beside `a3_t10_c2`, which
+# starts from the same file at 1e-3, the starting rate is the one thing that differs.
+# This file differs from chips_a3_t10_c2.yaml only in `lr` and `run_name`, and in comments.
+# The comments below are the first run's and describe the recipe the runs share, except
+# where they name the rate of interval 1.
+# Trainer: localizer.segmenter.chip_train; launcher: scripts/segmenter/train_chips.py.
+
+arm: a3
+
+# Validation data (resolved under $LSL_DATA_ROOT): chips 0 to 599 of the chip and residual
+# sets that also hold the T1 training chips, as every run before; every score is on them
+# (Note 3 item 1). The residual set is read by the a1 and a3 input configurations only.
+chip_dataset: layered_v2_128x128x64
+residual_dataset: layered_v2_residual_128x128x64
+
+# Training data (Note 6 item 2; spec_0006 D1 and Note 1): the training chip sets, resolved
+# under $LSL_DATA_ROOT, read from their own folders. The training chips are T10, [0, 31 001),
+# every row of the whole set's list chip_index.csv at the chip set's root (blocks A and
+# B01 to B12), read when the run starts and again at every resume. train_indices is not
+# set here: the trainer takes it from the list and refuses any other.
+train_chip_dataset: layered_v2_train_128x128x64
+train_residual_dataset: layered_v2_train_residual_128x128x64
+train_index_file: chip_index.csv
+
+# Read noise of the sensor, counts (1 sigma): the input's unit (spec_0002 D14; spec_0005 D3).
+read_noise_counts: 16.0
+
+# Validation split by index, inclusive (the owner's split of 2026-11-27; spec_0005 D5):
+# the validation set 0 to 599 drives checkpoint selection and is never reported as test
+# data. 2400 to 2999 is the test set and is not read by a training run.
+dev_indices: [0, 599]
+
+# The budget is that of the runs with exponential learning-rate decay, in steps, not in
+# passes over the data (Note 3 item 4). Interval e trains on positions [(e - 1) * 1800,
+# e * 1800) of a seeded stream that walks one random permutation of the training set after
+# another: every chip once before any twice, and an interval's chips a function of the seed
+# and the interval alone, so a resume is exact. 1800 chips at batch 8 is the 225 steps of a
+# T1 epoch, so the learning-rate decay, the validation pass, the training-log entry and the
+# checkpoints fall at the same steps as in those runs.
+# 150 intervals are 270 000 training samples seen, 8.7 over T10.
+train_order: permutation_stream
+epoch_chips: 1800
+# Model and start (Note 8 item 2): VolumetricUNet(nfeats=32), its tensors from the first
+# run's last weights below, resolved under $LSL_RUNS_ROOT; the run record holds the file's
+# sha256, read at launch. Seed 1: the stream's permutations and the loader workers' seeds
+# differ from the first run's; the random initialization it also sets is overwritten.
+seed: 1
+init_weights: ws6_p6-2c/arm_a3_t10/models/ep150.pth
+nfeats: 32
+
+# Optimizer as configs/segmenter/default.yaml (D7): AdamW, the only productive setting of
+# this model on record. `lr` is the rate of interval 1: 1e-4 here (Note 9 item 1), where the
+# first run and `a3_t10_c2` start at 1e-3.
+lr: 1.0e-4
+weight_decay: 1.0e-2
+
+# Schedule (spec_0005 Note 2 item 2, approved by the owner 2026-12-01): in interval e,
+# counted from 1 to E = num_epochs, the rate is lr * (lr_end / lr) ** ((e - 1) / (E - 1)),
+# held for the whole interval. In the first run: 1e-3 in interval 1, 1e-5 in interval 150, a
+# factor of 0.9696 an interval, a halving every 22.4 intervals. In this run, with lr 1e-4:
+# 1e-4 in interval 1, 1e-5 in interval 150, a factor of 0.98466 an interval, a halving every
+# 44.9 intervals. The two ends of the first run are what the runs with the
+# `ReduceLROnPlateau` schedule measured: training starts at 1e-3, every halving below it
+# bought something, and nothing moved under about 1.6e-5 (Note 2, section 13.1). A function
+# of the interval alone. The keys of the `ReduceLROnPlateau` schedule (scheduler_factor,
+# scheduler_patience) are not read under it.
+schedule: exponential_anneal
+lr_end: 1.0e-5
+
+# Batch 8 as shipped; 4 loader workers (spec_0005 section 4).
+batch_size: 8
+num_workers: 4
+
+# 150 intervals (33 750 steps) as shipped (D7; Note 2 item 2). This is also E of the
+# decay's formula, so a change here changes every interval's rate.
+num_epochs: 150
+
+# D8: numbered weights every 5 intervals (30 files of 74 MB at 150 intervals), the best
+# validation micro-Dice, and the last interval with its resume state.
+checkpoint_every: 5
+
+# D11: brief_0011 section 2's deterministic settings, on by P6.1's repeatability check
+# (handoff_0019 section 5 item 6): on a GB10 in the Tier 1 env, two 300-step runs of the
+# raw input configuration with the settings agreed in every step's loss to the float32
+# bit, and the settings cost 5.9 percent a step (1.600 s against 1.511 s at the defaults).
+deterministic: true
+
+# A progress line within an interval at least this often, s (conventions 4.3 asks for 300).
+progress_seconds: 60.0
+
+# Probability of the voxel metrics (localizer.common.metrics).
+prob_threshold: 0.5
+
+# Output (resolved under $LSL_RUNS_ROOT).
+run_name: ws6_p6-2c/arm_a3_t10_c2g
+
+# pos_weight is the T1 value below, kept on purpose (Note 3 item 3; Note 6 item 2): T10's
+# class balance is 688.938, 1.075 times it (handoff_0022), and does not replace it.
+# BEGIN pos_weight (written by scripts/segmenter/pos_weight.py; do not edit by hand)
+# spec_0005 D6: class balance of the 1800 training masks, chips 600 to 2399,
+# absent chips included, every voxel. One value for all three arms.
+# truth voxels 2 939 262 of 1 887 436 800;
+# pos_weight = (1 887 436 800 - 2 939 262) / 2 939 262 = 641.146498
+pos_weight: 641.1464979984771
+# END pos_weight

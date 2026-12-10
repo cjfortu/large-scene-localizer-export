@@ -1,0 +1,352 @@
+{
+ "ok": true,
+ "problems": [],
+ "entries": {
+  "extra": [],
+  "missing": [],
+  "stems": [
+   "vid0_1",
+   "vid10_1",
+   "vid11_0",
+   "vid12_1",
+   "vid13_1",
+   "vid14_1",
+   "vid15_0",
+   "vid1_1",
+   "vid2_1",
+   "vid3_0",
+   "vid4_1",
+   "vid5_1",
+   "vid6_1",
+   "vid7_0",
+   "vid8_1",
+   "vid9_1"
+  ],
+  "incomplete": []
+ },
+ "counts": {
+  "scenes": 16,
+  "followed": 8,
+  "not_followed": 8,
+  "present": 12,
+  "absent": 4
+ },
+ "speed_px_per_frame": {
+  "min": 3.001743292029373,
+  "max": 4.994926671903291
+ },
+ "speed_floor_px_per_frame": 2.0,
+ "scenes": [
+  {
+   "stem": "vid0_1",
+   "idx": 0,
+   "label": 1,
+   "mode": "tracked",
+   "followed_target": 8,
+   "n_targets": 14,
+   "shape_thw": [
+    96,
+    512,
+    512
+   ],
+   "los_extent_px": [
+    233.5947942102725,
+    377.1849753476213
+   ],
+   "speed_min": 3.1252021793646785,
+   "speed_max": 4.892981526137248,
+   "turn_max_deg": 1.8474111129762605e-12
+  },
+  {
+   "stem": "vid10_1",
+   "idx": 10,
+   "label": 1,
+   "mode": "ground_stabilized",
+   "followed_target": -1,
+   "n_targets": 16,
+   "shape_thw": [
+    96,
+    512,
+    512
+   ],
+   "los_extent_px": [
+    0.0,
+    0.0
+   ],
+   "speed_min": 3.023556361615048,
+   "speed_max": 4.977701439736126,
+   "turn_max_deg": 1.7337242752546445e-12
+  },
+  {
+   "stem": "vid11_0",
+   "idx": 11,
+   "label": 0,
+   "mode": "tracked",
+   "followed_target": -1,
+   "n_targets": 0,
+   "shape_thw": [
+    96,
+    512,
+    512
+   ],
+   "los_extent_px": [
+    352.06373922003354,
+    179.96219616949497
+   ]
+  },
+  {
+   "stem": "vid12_1",
+   "idx": 12,
+   "label": 1,
+   "mode": "ground_stabilized",
+   "followed_target": -1,
+   "n_targets": 24,
+   "shape_thw": [
+    96,
+    512,
+    512
+   ],
+   "los_extent_px": [
+    0.0,
+    0.0
+   ],
+   "speed_min": 3.1087483746643905,
+   "speed_max": 4.990110483617751,
+   "turn_max_deg": 1.6200374375330284e-12
+  },
+  {
+   "stem": "vid13_1",
+   "idx": 13,
+   "label": 1,
+   "mode": "tracked",
+   "followed_target": 10,
+   "n_targets": 24,
+   "shape_thw": [
+    96,
+    512,
+    512
+   ],
+   "los_extent_px": [
+    133.62108125557435,
+    374.788545168983
+   ],
+   "speed_min": 3.2066164968729884,
+   "speed_max": 4.960089573007064,
+   "turn_max_deg": 1.3642420526593924e-12
+  },
+  {
+   "stem": "vid14_1",
+   "idx": 14,
+   "label": 1,
+   "mode": "tracked",
+   "followed_target": 5,
+   "n_targets": 14,
+   "shape_thw": [
+    96,
+    512,
+    512
+   ],
+   "los_extent_px": [
+    322.96185812954724,
+    318.0552725798125
+   ],
+   "speed_min": 3.4442349609397636,
+   "speed_max": 4.823856695331996,
+   "turn_max_deg": 1.5916157281026244e-12
+  },
+  {
+   "stem": "vid15_0",
+   "idx": 15,
+   "label": 0,
+   "mode": "ground_stabilized",
+   "followed_target": -1,
+   "n_targets": 0,
+   "shape_thw": [
+    96,
+    512,
+    512
+   ],
+   "los_extent_px": [
+    0.0,
+    0.0
+   ]
+  },
+  {
+   "stem": "vid1_1",
+   "idx": 1,
+   "label": 1,
+   "mode": "ground_stabilized",
+   "followed_target": -1,
+   "n_targets": 24,
+   "shape_thw": [
+    96,
+    512,
+    512
+   ],
+   "los_extent_px": [
+    0.0,
+    0.0
+   ],
+   "speed_min": 3.040651605975729,
+   "speed_max": 4.994926671903291,
+   "turn_max_deg": 1.9895196601282805e-12
+  },
+  {
+   "stem": "vid2_1",
+   "idx": 2,
+   "label": 1,
+   "mode": "tracked",
+   "followed_target": 47,
+   "n_targets": 48,
+   "shape_thw": [
+    96,
+    512,
+    512
+   ],
+   "los_extent_px": [
+    267.09482901712107,
+    346.5545487389232
+   ],
+   "speed_min": 3.07615680064194,
+   "speed_max": 4.984095374139424,
+   "turn_max_deg": 1.4495071809506044e-12
+  },
+  {
+   "stem": "vid3_0",
+   "idx": 3,
+   "label": 0,
+   "mode": "ground_stabilized",
+   "followed_target": -1,
+   "n_targets": 0,
+   "shape_thw": [
+    96,
+    512,
+    512
+   ],
+   "los_extent_px": [
+    0.0,
+    0.0
+   ]
+  },
+  {
+   "stem": "vid4_1",
+   "idx": 4,
+   "label": 1,
+   "mode": "tracked",
+   "followed_target": 12,
+   "n_targets": 23,
+   "shape_thw": [
+    96,
+    512,
+    512
+   ],
+   "los_extent_px": [
+    209.4301717169224,
+    288.9092527409591
+   ],
+   "speed_min": 3.029850495118434,
+   "speed_max": 4.922506834408136,
+   "turn_max_deg": 1.1937117960769683e-12
+  },
+  {
+   "stem": "vid5_1",
+   "idx": 5,
+   "label": 1,
+   "mode": "ground_stabilized",
+   "followed_target": -1,
+   "n_targets": 16,
+   "shape_thw": [
+    96,
+    512,
+    512
+   ],
+   "los_extent_px": [
+    0.0,
+    0.0
+   ],
+   "speed_min": 3.1131579566106895,
+   "speed_max": 4.931817408980605,
+   "turn_max_deg": 1.3358203432289883e-12
+  },
+  {
+   "stem": "vid6_1",
+   "idx": 6,
+   "label": 1,
+   "mode": "ground_stabilized",
+   "followed_target": -1,
+   "n_targets": 28,
+   "shape_thw": [
+    96,
+    512,
+    512
+   ],
+   "los_extent_px": [
+    0.0,
+    0.0
+   ],
+   "speed_min": 3.0105471415073324,
+   "speed_max": 4.91822657651331,
+   "turn_max_deg": 1.1368683772161603e-12
+  },
+  {
+   "stem": "vid7_0",
+   "idx": 7,
+   "label": 0,
+   "mode": "tracked",
+   "followed_target": -1,
+   "n_targets": 0,
+   "shape_thw": [
+    96,
+    512,
+    512
+   ],
+   "los_extent_px": [
+    465.62247570446345,
+    2.264359099049841
+   ]
+  },
+  {
+   "stem": "vid8_1",
+   "idx": 8,
+   "label": 1,
+   "mode": "ground_stabilized",
+   "followed_target": -1,
+   "n_targets": 26,
+   "shape_thw": [
+    96,
+    512,
+    512
+   ],
+   "los_extent_px": [
+    0.0,
+    0.0
+   ],
+   "speed_min": 3.001743292029373,
+   "speed_max": 4.8779644032250475,
+   "turn_max_deg": 1.4210854715202004e-12
+  },
+  {
+   "stem": "vid9_1",
+   "idx": 9,
+   "label": 1,
+   "mode": "tracked",
+   "followed_target": 5,
+   "n_targets": 25,
+   "shape_thw": [
+    96,
+    512,
+    512
+   ],
+   "los_extent_px": [
+    66.94425411162291,
+    393.96100417097915
+   ],
+   "speed_min": 3.010951743919134,
+   "speed_max": 4.875093357450225,
+   "turn_max_deg": 1.2221335055073723e-12
+  }
+ ],
+ "dataset": "stand_in_512x512x96",
+ "dataset_seed": 20261214,
+ "config": "stand_in_config.yaml"
+}

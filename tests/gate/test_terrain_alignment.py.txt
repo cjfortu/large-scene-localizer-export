@@ -1,0 +1,341 @@
+"""Registration to the terrain under cloud (``localizer.gate.terrain_alignment``).
+
+brief_0013 section 9: a textured scene shifted by known sub-pixel amounts,
+with noise, is recovered within tolerance; the same with a second pattern
+that attenuates part of the frame and moves across it at another velocity is
+still recovered (the property the component exists for); one small scene from the
+layered generator with cloud, against its record. Shift errors are compared
+after removing their mean over the frames, as the handoff reports them.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+
+import numpy as np
+import pytest
+
+from localizer.gate import registered_median as rgm
+from localizer.gate import terrain_alignment as ta
+from localizer.synth import layered as L
+
+from tests.synth.layered_helpers import REPO, small_config
+
+SIGMA = 16.0   # read noise, counts
+
+
+def _config(**over) -> ta.TerrainAlignmentConfig:
+    """The shipped config, with fields overridden for small test frames."""
+    return dataclasses.replace(ta.load_config(REPO / "configs" / "gate" / "terrain_alignment.yaml"), **over)
+
+
+def _texture(rng: np.random.Generator, n: int, corr_px: float, std: float) -> np.ndarray:
+    """A periodic smooth random field of side ``n``, Gaussian spectrum of width ``1 / corr_px``, given std."""
+    f = np.fft.fftfreq(n)
+    g = np.exp(-0.5 * (np.hypot(f[:, None], f[None, :]) * 2 * np.pi * corr_px) ** 2)
+    field = np.fft.ifft2(np.fft.fft2(rng.standard_normal((n, n))) * g).real
+    return field / field.std() * std
+
+
+def _shifted(field: np.ndarray, d: np.ndarray, out: int) -> np.ndarray:
+    """``field(y - d_row, x - d_col)`` by an exact Fourier phase ramp, cropped to the centre ``out x out``."""
+    n = field.shape[0]
+    f = np.fft.fftfreq(n)
+    ramp = np.exp(-2j * np.pi * (f[:, None] * d[0] + f[None, :] * d[1]))
+    full = np.fft.ifft2(np.fft.fft2(field) * ramp).real
+    o = (n - out) // 2
+    return full[o:o + out, o:o + out]
+
+
+def _err(d: np.ndarray, true: np.ndarray) -> float:
+    """RMS over frames of the vector error after removing its mean, px."""
+    e = d - true
+    e = e - e.mean(axis=0)
+    return float(np.sqrt(np.mean(np.sum(e ** 2, axis=1))))
+
+
+def _scene(cloud: bool, seed: int = 3, n_t: int = 24, size: int = 192, threshold: float = 0.6):
+    """A textured terrain under known shifts, optionally beneath an attenuating cloud of its own velocity.
+
+    Terrain: std 10 sigma, correlation 2 px (about the PSF's scale), mean
+    100 sigma. Shifts: independent uniform in [-1.5, 1.5] px per frame and
+    axis. Cloud: transmittance ``A = exp(-3 max(g - 0.6, 0) / 0.4)`` for a
+    smooth field ``g`` in [0, 1] (in frame 0 at the default ``threshold`` of
+    0.6, 18 percent of the frame passes under half of the terrain's light,
+    the core nearly none; a lower threshold covers more), with its own
+    emission texture of std 20 sigma about 150 sigma, so the cloud is the
+    higher-contrast pattern; it moves 1.5 px a frame along columns on top of
+    the frame's shift.
+    """
+    rng = np.random.default_rng(seed)
+    big = 2 * size
+    terrain = 100 * SIGMA + _texture(rng, big, 2.0, 10 * SIGMA)
+    d = rng.uniform(-1.5, 1.5, size=(n_t, 2))
+    if cloud:
+        g = _texture(rng, big, 10.0, 1.0)
+        g = (g - g.min()) / (g.max() - g.min())
+        emis = 150 * SIGMA + _texture(rng, big, 3.0, 20 * SIGMA)
+    vol = np.empty((n_t, size, size))
+    for t in range(n_t):
+        frame = _shifted(terrain, d[t], size)
+        if cloud:
+            dc = d[t] + np.array([0.0, 1.5 * (t - n_t // 2)])
+            a = np.exp(-3.0 * np.maximum(_shifted(g, dc, size) - threshold, 0.0) / 0.4)
+            frame = frame * a + _shifted(emis, dc, size) * (1.0 - a)
+        vol[t] = frame + rng.normal(0.0, SIGMA, size=(size, size))
+    return vol, d
+
+
+def test_known_subpixel_shifts_recovered():
+    """Terrain and noise only: error under 0.02 px RMS.
+
+    The read-noise limit of a 32 px tile on this texture is about 0.01 px
+    and the consensus averages 36 tiles; 0.02 px leaves room for the cubic
+    spline's interpolation error at the texture's 2 px scale.
+    """
+    vol, d = _scene(cloud=False)
+    res = ta.estimate_terrain_shifts(vol, _config())
+    assert _err(res.shifts, d) < 0.02
+
+
+def test_recovered_under_an_attenuating_pattern_at_another_velocity():
+    """With the brighter cloud moving 1.5 px/frame across the frame: error under 0.05 px RMS.
+
+    The same bound as without cloud, loosened 2.5x for the tiles the cloud
+    takes out of the vote (measured 0.015 px). The whole-frame rule of
+    ``registered_median`` is pulled by the cloud on the same scene (measured
+    0.123 px); the component must do at least twice as well, so the scene does
+    test the property. Under heavier cover of the same construction the
+    component degrades too (0.21 px with 41 percent of the frame under half the
+    light, 1.7 px with 60 percent; handoff, Known limitations).
+    """
+    vol, d = _scene(cloud=True)
+    res = ta.estimate_terrain_shifts(vol, _config())
+    ours = _err(res.shifts, d)
+    rcfg = rgm.load_config(REPO / "configs" / "gate" / "registered_median.yaml")
+    assert ours < 0.05
+    assert ours < 0.5 * _err(rgm.estimate_shifts(vol, rcfg), d)
+
+
+def test_layered_generator_scene_with_cloud_against_its_record():
+    """A 256 x 256 x 32 layered scene with one cloud layer: error against the recorded terrain motion under 0.1 px RMS.
+
+    0.1 px is planning's per-scene target (brief section 5.2). The scene is
+    index 2 of the small test config with one layer forced; its targets,
+    hot pixels and hits are switched off so the test is of the alignment
+    alone.
+    """
+    cfg = small_config(image_size=[256, 256], n_frames=32, render__field_period_px=512,
+                       cloud__layer_count_probs=[0.0, 1.0, 0.0])
+    sc = L.build_scene(cfg, 2)
+    assert len(sc.layers) == 1
+    vol = L.render_scene(sc, L.RenderSwitches(targets=False, hot_pixels=False, hits=False)).volume
+    acfg = _config(read_noise_counts=float(cfg.sensor.read_noise_counts))
+    res = ta.estimate_terrain_shifts(vol, acfg)
+    assert _err(res.shifts, sc.terrain_disp) < 0.1
+
+
+def test_robust_consensus_takes_the_densest_weight_not_the_median():
+    """Seven tiles near (0, 0) and five near (3, 3): unit weights pick (0, 0); weights of 10 on the five pick (3, 3)."""
+    rng = np.random.default_rng(0)
+    est = np.concatenate([rng.normal(0.0, 0.01, (7, 2)), 3.0 + rng.normal(0.0, 0.01, (5, 2))])[None]
+    w = np.ones((1, 12))
+    c, m = ta.robust_consensus(est, w, 0.25)
+    np.testing.assert_allclose(c[0], est[0, :7].mean(axis=0), atol=1e-12)
+    assert m[0, :7].all() and not m[0, 7:].any()
+    w[0, 7:] = 10.0
+    c, _ = ta.robust_consensus(est, w, 0.25)
+    np.testing.assert_allclose(c[0], est[0, 7:].mean(axis=0), atol=1e-12)
+
+
+def test_robust_consensus_frame_without_weight_is_nan():
+    """A frame whose tiles all have zero weight or NaN estimates gets NaN."""
+    est = np.array([[[0.0, 0.0], [np.nan, np.nan]]])
+    c, m = ta.robust_consensus(est, np.array([[0.0, 1.0]]), 0.5)
+    assert np.isnan(c).all() and not m.any()
+
+
+def test_line_up_integer_shift_is_a_copy_and_marks_the_border():
+    """An integer shift (2, -3) with a cubic spline copies pixels exactly (1e-9 counts) inside the valid region.
+
+    Valid: sample rows ``c + 2`` in [4, H - 5] and columns ``c - 3`` in
+    [4, W - 5] (edge margin 4), so rows [2, H - 7] and columns [7, W - 2].
+    """
+    rng = np.random.default_rng(1)
+    v = rng.normal(1000.0, 16.0, (2, 32, 40))
+    d = np.array([[0.0, 0.0], [2.0, -3.0]])
+    al, ok = ta.line_up(v, d, 3, 4)
+    np.testing.assert_allclose(al[1][ok[1]], v[1, 2:32, 0:37][ok[1, :30, 3:]], atol=1e-3)
+    rows = np.nonzero(ok[1].any(axis=1))[0]
+    cols = np.nonzero(ok[1].any(axis=0))[0]
+    assert rows[0] == 2 and rows[-1] == 32 - 7 and cols[0] == 7 and cols[-1] == 40 - 2
+    assert np.isnan(al[1][~ok[1]]).all()
+
+
+def test_config_rejects_bad_values():
+    """Each bad value raises and the message names the field."""
+    for field, bad in (("fine_tile_px", 2), ("taper_fraction", 0.0), ("n_iterations", -1),
+                       ("reference_frame", "first"), ("fine_inlier_radius_px", 0.0)):
+        with pytest.raises(ValueError, match=field):
+            _config(**{field: bad})
+
+
+def test_deterministic():
+    """The same volume twice gives identical shifts."""
+    vol, _ = _scene(cloud=False, n_t=8, size=128)
+    cfg = _config(min_template_frames=4)
+    a = ta.estimate_terrain_shifts(vol, cfg).shifts
+    b = ta.estimate_terrain_shifts(vol, cfg).shifts
+    np.testing.assert_array_equal(a, b)
+
+
+# ---------------------------------------------------------------------------
+# brief_0013 section 15.3, step 2: the motion with the least travel
+# ---------------------------------------------------------------------------
+
+def test_a_layer_over_most_of_the_frame_does_not_take_the_alignment():
+    """A cloud over 70 percent of a 384 px frame, moving 1.5 px/frame: the terrain is kept, under 0.3 px RMS.
+
+    The construction of ``_scene`` with ``threshold=0.3``: in frame 0, 70
+    percent of the frame passes under half of the terrain's light. The
+    a4bcd39 component, which kept the motion most tile weight agrees on, follows
+    the cloud here (measured 2.919 px). This component keeps the motion with the
+    least travel and measures 0.269 px (0.184 px after the seed). The bound
+    is not the 0.05 px of the lighter cloud above (brief_0013 section 15.3
+    asks for it): where a cloud covers a pixel in more than half the frames
+    the median template holds the cloud, and the refinement does not settle
+    below about 0.2 px (handoff_0007, Deviations). 0.3 px is under a third of
+    the 1 px at which brief_0013 section 5.2 calls a scene lost, and under a
+    ninth of the error of following the cloud.
+    """
+    vol, d = _scene(cloud=True, size=384, threshold=0.3)
+    res = ta.estimate_terrain_shifts(vol, _config())
+    assert _err(res.shifts, d) < 0.3
+
+
+def test_two_layer_generator_scene_raw_and_cleaned_give_one_answer():
+    """A 256 x 256 x 32 layered scene with two cloud layers, hot pixels and hits on: one answer.
+
+    Raw and after artifact correction, the error against the recorded terrain motion is
+    under 0.1 px RMS (planning's per-scene target, brief section 5.2;
+    measured 0.018 on both), and the two sets of shifts are within 0.01 px
+    RMS of each other (measured 0.0004): the spike filter takes the hot
+    pixels and hits out of the measurement whether or not the artifact correction did.
+    Index 1 of the small test config with two layers forced. On the first
+    eight such scenes raw and cleaned agree within 0.011 px on every one;
+    at this frame size (16 seed tiles) three of the eight are lost on both
+    and by the a4bcd39 component too (handoff_0007, Known limitations).
+    """
+    from localizer.gate import sensor_artifacts as sa
+
+    # The seed of the retired layered_512.yaml, on which the numbers above were
+    # measured; the v2 config's seed draws another scene at index 1.
+    cfg = small_config(image_size=[256, 256], n_frames=32, render__field_period_px=512,
+                       cloud__layer_count_probs=[0.0, 0.0, 1.0], dataset_seed=20261122)
+    sc = L.build_scene(cfg, 1)
+    assert len(sc.layers) == 2
+    vol = L.render_scene(sc).volume
+    acfg = _config(read_noise_counts=float(cfg.sensor.read_noise_counts))
+    cleaned = sa.clean(vol, sa.load_config(REPO / "configs" / "gate" / "sensor_artifacts.yaml")).cleaned
+    raw = ta.estimate_terrain_shifts(vol, acfg).shifts
+    cln = ta.estimate_terrain_shifts(cleaned, acfg).shifts
+    assert _err(raw, sc.terrain_disp) < 0.1
+    assert _err(cln, sc.terrain_disp) < 0.1
+    assert _err(raw, cln) < 0.01
+
+
+def test_no_second_motion_gives_the_a4bcd39_shifts():
+    """Terrain and noise only: within 0.01 px RMS of the shifts the a4bcd39 component gave on the same scene.
+
+    The fixture holds a4bcd39's shifts for ``_scene(cloud=False)``. Both are
+    about 0.008 px from the ground truth (the first test's bound is 0.02 px) and
+    0.003 px from each other; 0.01 px is three times that. Compared after
+    removing the mean difference, since a4bcd39's shifts did not fix the
+    reference frame's shift at 0.
+    """
+    from pathlib import Path
+
+    vol, d = _scene(cloud=False)
+    old = np.load(Path(__file__).resolve().parents[1] / "data" / "terrain_alignment_a4bcd39_no_cloud_shifts.npy")
+    new = ta.estimate_terrain_shifts(vol, _config()).shifts
+    assert _err(new, old) < 0.01
+    assert new[_config().reference_index(vol.shape[0])].tolist() == [0.0, 0.0]
+
+
+def test_frame_modes_counts_tiles_and_drops_small_clusters():
+    """Seven tiles near (0, 0), five near (3, 3), two near (-4, 2): two modes at 3 tiles, one at 6.
+
+    Tile counts decide which cluster is a candidate, not weights: weights of
+    100 on the five move no tile between clusters. Centres are the weighted
+    means of their members (1e-12 px).
+    """
+    rng = np.random.default_rng(0)
+    est = np.concatenate([rng.normal(0.0, 0.01, (7, 2)), 3.0 + rng.normal(0.0, 0.01, (5, 2)),
+                          np.array([[-4.0, 2.0], [-4.01, 2.01]])])[None]
+    w = np.ones((1, 14))
+    w[0, 7:12] = 100.0
+    c, m = ta.frame_modes(est, w, 0.5, 3)
+    found = c[0][np.isfinite(c[0]).all(axis=1)]
+    assert found.shape == (2, 2)
+    np.testing.assert_allclose(found[0], est[0, :7].mean(axis=0), atol=1e-12)
+    np.testing.assert_allclose(found[1], est[0, 7:12].mean(axis=0), atol=1e-12)
+    assert m[0, 0, :7].all() and m[0, 1, 7:12].all() and not m[0, :, 12:].any()
+    c6, _ = ta.frame_modes(est, w, 0.5, 6)
+    assert np.isfinite(c6[0]).all(axis=1).sum() == 1
+
+
+def test_least_travel_path_follows_the_still_layer_through_jitter():
+    """Two layers share their jitter; one also moves 0.5 px/frame. The path keeps the still one in every frame.
+
+    The slots are shuffled per frame, so the path must follow the tracks,
+    not a slot. An episode of 0.5 px jitter on frames 28 to 34 moves both
+    layers together; the layers cross at frame 20. The still layer's track
+    has the least summed squared step, about 0.4 px^2 a frame in the
+    episode against 0.25 more for the moving one, and no hop between them
+    is cheaper: they are 4 px apart or more in the episode. Where an
+    episode of jitter as large as the layers' separation falls near their
+    crossing, a hop can be cheaper and the path takes it (handoff_0007,
+    Known limitations).
+    """
+    rng = np.random.default_rng(5)
+    n_t = 40
+    jitter = rng.normal(0.0, 0.05, (n_t, 2))
+    jitter[28:35] += rng.normal(0.0, 0.5, (7, 2))
+    still = jitter
+    moving = jitter + np.outer(np.arange(n_t) - n_t // 2, [0.5, 0.0])
+    tracks = np.stack([still, moving], axis=1)
+    order = np.array([rng.permutation(2) for _ in range(n_t)])
+    shuffled = tracks[np.arange(n_t)[:, None], order]
+    pick = ta.least_travel_path(shuffled)
+    np.testing.assert_array_equal(order[np.arange(n_t), pick], np.zeros(n_t, dtype=int))
+
+
+def test_least_travel_consensus_frame_without_candidate_is_nan():
+    """A frame with fewer tiles than the minimum gets NaN; the others their cluster."""
+    est = np.zeros((3, 4, 2))
+    est[1] = np.nan
+    w = np.ones((3, 4))
+    c, m = ta.least_travel_consensus(est, w, 0.5, 3)
+    assert np.isnan(c[1]).all() and not m[1].any()
+    np.testing.assert_allclose(c[[0, 2]], 0.0, atol=1e-12)
+
+
+def test_spike_filter_removes_a_one_pixel_spike_and_commutes_with_integer_shifts():
+    """A 1000 sigma spike on noise is gone after the 3 x 3 median (under 5 sigma left); filtering then shifting equals shifting then filtering away from the edge (exactly)."""
+    rng = np.random.default_rng(2)
+    v = rng.normal(1000.0, SIGMA, (2, 32, 32))
+    v[0, 16, 16] += 1000 * SIGMA
+    f = ta.spike_filtered(v, 3)
+    assert abs(f[0, 16, 16] - 1000.0) < 5 * SIGMA
+    a = ta.spike_filtered(np.roll(v, (3, -2), axis=(1, 2)), 3)[:, 6:26, 6:26]
+    b = np.roll(f, (3, -2), axis=(1, 2))[:, 6:26, 6:26]
+    np.testing.assert_array_equal(a, b)
+    assert ta.spike_filtered(v, 1) is v
+
+
+def test_config_rejects_bad_least_travel_values():
+    """``coarse_min_mode_tiles`` below 1 and an even ``spike_filter_px`` raise, naming the field."""
+    with pytest.raises(ValueError, match="coarse_min_mode_tiles"):
+        _config(coarse_min_mode_tiles=0)
+    with pytest.raises(ValueError, match="spike_filter_px"):
+        _config(spike_filter_px=2)
