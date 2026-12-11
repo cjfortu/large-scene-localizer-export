@@ -2,7 +2,7 @@
 
 Runs the eight methods of brief_0013 section 4 on a folder of layered
 scenes: the three non-learned baselines (R0 the one-frame baseline, R1 the
-median over time with the frames as they come, R2 the median registered by the
+median over time with the frames unregistered, R2 the median registered by the
 baseline's own shifts) with their committed configs, and the five method
 variants A1 to A5 of ``localizer.gate.front_end_arms``. Every method but R0
 is scored through the filter matched to the PSF; candidate detections,
@@ -23,7 +23,7 @@ The methods see only the volume. The ground-truth mask and the scene record are 
 here, to score them; on the breakdown subset each scene is rendered again
 with its parts kept (``localizer.synth.layered``, from the dataset's config),
 the rendered volume is checked byte-equal to the stored one, and three more
-things are measured: how much of a target's own light each method keeps;
+things are measured: how much of a target's own rendered signal each method keeps;
 the false positives each predictor method variant leaves from each part of
 the scene, with the artifact correction's pixels, the shifts and the weights fixed; and
 the method variants that register the frames, run again with the recorded terrain
@@ -290,7 +290,7 @@ def score_scene(job: tuple) -> dict:
         keep_scores["R0"] = (s0, None)
     del s0
 
-    # R1 and R2: the median over time, both ways.
+    # R1 and R2: the median over time, both alignment modes.
     for name, shifts in (("R1", np.zeros((n_t, 2))), ("R2", None)):
         t0 = time.perf_counter()
         res = rgm.registered_median(vol, rcfg, shifts=shifts)
@@ -395,7 +395,7 @@ def _write_residuals(a: argparse.Namespace, idx: int, label: int, n_t: int, h: i
 def _breakdown(idx: int, vol: np.ndarray, rec: dict, tr: dict, a: argparse.Namespace,
                fcfg: fe.FrontEndConfig, pieces: fe.PieceConfigs, arm_out: dict, state: fe.SceneState,
                keep_scores: dict, mf, ocfg: ofc.OneFrameContrastConfig, near_truth: np.ndarray) -> dict:
-    """Brief section 6 item 6 on one scene: render check, kept, false positives by scene component, oracle-alignment runs."""
+    """Brief section 6 item 6 on one scene: render check, signal retention (``kept``), false positives by scene component, oracle-alignment runs."""
     from localizer.synth import layered as L
 
     if a.dataset_config is None:
@@ -415,7 +415,7 @@ def _breakdown(idx: int, vol: np.ndarray, rec: dict, tr: dict, a: argparse.Names
     n_t = vol.shape[0]
     sig = float(rec["read_noise_counts"])
 
-    # Kept: the method's score at the target over the score of the target's light alone.
+    # Signal retention: the method's score at the target over the score of the target's rendered signal alone.
     ty = tr["tpos"][tr["ii"], tr["tt"], 0] if tr["ii"].size else np.zeros(0)
     tx = tr["tpos"][tr["ii"], tr["tt"], 1] if tr["ii"].size else np.zeros(0)
     kept: dict = {}
@@ -700,7 +700,7 @@ def _split_thresholds(scenes: list[dict], get, a: argparse.Namespace) -> dict:
 
 
 def _kept(scenes: list[dict], arm: str, a: argparse.Namespace, exact: bool = False) -> dict:
-    """Kept: median of the method's score over the target light's own score, where that light scores >= kept_sigma."""
+    """Signal retention: median of the method's score over the rendered target signal's own score, where that signal scores >= kept_sigma."""
     ratios, speeds = [], []
     for s in scenes:
         bd = s.get("breakdown", {})
@@ -779,8 +779,8 @@ def reference_rms(scenes: list[dict], pass1_path: Path, a: argparse.Namespace) -
     """R1 and R2's residual RMS beside ``score_layered.py``'s on the same scenes (brief section 10, P3.1 item 4).
 
     ``score_layered.py``'s checkpoint (``pass1.jsonl``) holds, per scene,
-    ``sumsq_away`` and ``n_away`` of its median over time with the frames as
-    they come and registered by the baseline's own shifts. Both are
+    ``sumsq_away`` and ``n_away`` of its median over time with the frames
+    unregistered and registered by the baseline's own shifts. Both are
     micro-averaged over the same subsets as this run's.
 
     Args:
@@ -822,7 +822,7 @@ def reference_rms(scenes: list[dict], pass1_path: Path, a: argparse.Namespace) -
 
 
 def summarize_breakdown(scenes: list[dict], arms: list[str], a: argparse.Namespace) -> dict:
-    """The breakdown JSON: render check, kept, false positives by scene component, oracle-alignment runs, all methods
+    """The breakdown JSON: render check, signal retention, false positives by scene component, oracle-alignment runs, all methods
     aggregated over the subset.
     """
     bd = [s for s in scenes if "breakdown" in s]
@@ -934,9 +934,9 @@ def main() -> None:
     p.add_argument("--truth-guard-px", type=int, default=2,
                    help="Ground truth grown by this many px before the residual RMS is taken away from it (score_layered.py).")
     p.add_argument("--near-px", type=float, default=1.0,
-                   help="A method's and a target light's score at a target is their maximum within this radius, px.")
+                   help="A method's and a rendered target signal's score at a target is their maximum within this radius, px.")
     p.add_argument("--kept-sigma", type=float, default=6.0,
-                   help="Kept is taken over target-frames whose own light scores this or more (brief item 6).")
+                   help="Kept is taken over target-frames whose own rendered signal scores this or more (brief item 6).")
     p.add_argument("--slow-cloud-px-per-frame", type=float, default=0.25,
                    help="Split of cloudy scenes by their slowest layer against the terrain (handoff_0005).")
     p.add_argument("--reference-pass1", default=None,

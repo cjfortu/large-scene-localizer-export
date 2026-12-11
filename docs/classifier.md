@@ -118,14 +118,14 @@ validation_2026_11_05_export.md section 4. -->
 
 ## What is known to be wrong with it
 
-1. **Distribution mismatch (the largest lever in the system).** Trained on
+1. **Distribution mismatch (the intervention with the largest effect on the system).** Trained on
    whole 128² scenes holding a single anomalous mover; deployed on 128²
    crops of 512² scenes, where targets are off-centre, cut by the chip edge,
    sparse within the chip, or clustered. 87% of the system's missed target
    groups are false negatives at the classifier, and the missed groups are mostly
    single-chip groups, consistent with this. The fix is a retrain or
    fine-tune on deployment-style crops (128² crops of 512² scenes, cut on
-   Stage 1's 4 x 4 chip grid). Expect both the near-zero false-detection
+   the cell grid at which Stage 1 proposes chips, 4 x 4 cells of 128 px). Expect both the near-zero false-detection
    rate and the recall to move; the current operating point is not the
    system's ceiling.
 2. **No per-sample validation predictions or confusion matrix were saved**

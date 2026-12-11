@@ -29,7 +29,7 @@ from localizer.gate.metrics import (  # noqa: E402
     DetectionEpochAccumulator,
 )
 
-# 128² field at the 1/8 rung => 16x16 patch (Phase 2 §5 item 7). With a
+# 128² field at the 1/8 step => 16x16 patch (Phase 2 §5 item 7). With a
 # full-field 128 patch the true-positive test passes trivially and tests nothing;
 # 16x16 makes containment meaningful.
 _SHAPE = (1, 8, 128, 128)
@@ -89,7 +89,7 @@ def test_absent_scene_proposals_excluded():
     # Proposals on the target-absent scene counted only in the target-absent totals.
     assert acc.n_absent == 1
     assert acc.proposals_absent_total == 3
-    # Present-side Stage 1 precision unchanged by the absent scene.
+    # Target-present Stage 1 precision unchanged by the absent scene.
     assert acc.proposals_present_total == 3
     assert acc.proposals_hit_total == 2
     assert acc.distinct_targets_hit_total == 2
@@ -98,7 +98,7 @@ def test_absent_scene_proposals_excluded():
 
 
 def test_cluster_recall_two_clusters_one_hit():
-    """Two GRF clusters (separated chip groups), one covered by a
+    """Two GRF clusters (separated sets of sampler grid cells), one covered by a
     proposal and one not -> cluster_recall == 0.5. Uses chip_size 32 on
     the 128 field (4x4 grid of sampler cells, matching the 128² dataset)."""
     acc = DetectionEpochAccumulator(ks=(1, 3, 5), patch_h=_PATCH, patch_w=_PATCH,

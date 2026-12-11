@@ -5,8 +5,8 @@ optimizer / scheduler / loss / checkpointing / sample-saving
 plumbing. Diverges in two places per design §5.2, §7.4, §8.1, §8.2:
 
 1. Train log line is ``loss + lr`` only; train-side Dice/IoU are
-   dropped (the recovered segmenter computed them but they were
-   never the diagnostic signal).
+   dropped (the recovered notebook's segmentation network computed
+   them but they were never the diagnostic signal).
 2. Val pass produces sparsity-aware split Dice/IoU + per-voxel P/R
    on target-present scenes + mean-positive-vox count on
    target-absent scenes, plus the full detection-metrics pipeline
@@ -429,7 +429,7 @@ class Stage1SegTrainConfig:
     #   Forwarded to ``make_dataloaders`` and ``build_segmenter_v0_8``.
     # * ``detection_recall_ks``: K values for ``DetectionEpochAccumulator``
     #   per §7.1 (extends v0.8's hardcoded (1, 3, 5) to include 15 by
-    #   default for v0.9 verdict metrics). Default ``(1, 3, 5)``
+    #   default for v0.9 primary metrics). Default ``(1, 3, 5)``
     #   preserves v0.8 behavior; v0.9 configs pass ``[1, 3, 5, 15]``.
     # * ``secondary_recall_k``: K used for the secondary checkpoint
     #   (``best_recall_at_K``). Default ``3`` preserves v0.8 behavior
@@ -440,27 +440,30 @@ class Stage1SegTrainConfig:
     # Phase 2 (§5 item 7): proposal-patch size in input voxels for the
     # detection metrics. The patch IS the Stage-2 crop; at full scale
     # (1024²) it is genuinely 128×128. To make precision_present at the
-    # cheaper rungs a faithful estimate of the eventual 1024²
+    # cheaper field-size steps a faithful estimate of the eventual 1024²
     # localization precision, the patch is scaled to the SAME fraction
-    # of field (1/8 per axis) at every rung:
+    # of field (1/8 per axis) at every field-size step:
     #   128²->16, 256²->32, 512²->64, 1024²->128.
     # Default 128 preserves the prior full-field behavior bit-identically
     # for any config that does not set it.
     proposal_patch_h: int = 128
     proposal_patch_w: int = 128
-    # Phase 2 Section A: full-res chip size (input voxels) for GRF-cluster-level
+    # Phase 2 Section A: full-res chip size (input voxels) for cluster
     # recall (val_cluster_recall): 32 @128², 128 @512²/1024².
-    # None disables the metric (default: prior behavior unchanged).
+    # None disables the metric (default: prior behavior unchanged). Cluster
+    # recall is the share of GRF clusters (edge-adjacent sampler grid cells, the
+    # chips of ``cluster_chip_size``, occupied in the first frame) with a target
+    # inside one of the top-k proposals (``localizer.gate.metrics``).
     cluster_chip_size: int | None = None
     # Selection of the checkpoint for use as the Stage 1 region-proposal model
     # (fixes the best_recall@K criterion
     # rewarding transient early spikes — e.g. the 512² settling runs saved
     # an ep2 cold-start+1 spike). When gate_settle_min_epoch > 0, a
     # ``best_gate_model.pth`` is saved as the epoch (>= gate_settle_min_epoch)
-    # with the highest cluster_recall *among epochs that hold the absent
-    # side*, i.e. abs_pos_frac <= gate_abs_frac_bar — the actual proposal-model
-    # objective (cover targets without a high false-positive rate on empty
-    # scenes), read on the
+    # with the highest cluster_recall *among epochs that hold up on target-absent
+    # scenes*, i.e. abs_pos_frac <= gate_abs_frac_bar -- the actual proposal-model
+    # objective (cover targets without a high false-positive rate on
+    # target-absent scenes), read on the
     # settled regime not a pre-convergence spike. A ``last_epoch_model.pth``
     # is also always saved as a deploy-the-converged-state fallback. 0
     # disables (default: prior behavior bit-identical except the additive
@@ -1176,16 +1179,32 @@ def _validate(
 
 
 def run_training(cfg: Stage1SegTrainConfig) -> dict:
-    """Train the Stage 1 v0 segmenter end-to-end.
+    """Train a Stage 1 model end to end and return its training history.
 
-    Sets seeds, builds dataloaders, instantiates ``PureConvSegmenter3D``
-    with the configured bottleneck variant, runs ``cfg.num_epochs`` epochs,
-    saves best checkpoint by val loss, writes train-loss and val
-    Dice-present / IoU-present learning curves.
+    Sets the seeds, builds the dataloaders, and builds the model the config
+    names: ``build_segmenter_v0_8`` or ``build_segmenter_v0_7`` by
+    ``cfg.model_factory``, else ``build_segmenter_v0_6`` when ``cfg.arm`` is
+    set, else ``build_segmenter_v0_5`` with the configured temporal and
+    bottleneck variants (the v0 ``PureConvSegmenter3D`` under the baseline
+    temporal variant). It runs up to ``cfg.num_epochs`` epochs and stops
+    early when an early-stop check triggers (the v0.8 checks under the
+    ``best_dice_product`` criterion, the v0.7 checks under any other). Each
+    epoch it validates (with the weight-EMA weights once EMA is active),
+    saves ``last_epoch_model.pth``, the best checkpoint by
+    ``cfg.checkpoint_criterion`` (``best_stage1_seg_model.pth``), the best
+    by validation recall at ``cfg.secondary_recall_k``
+    (``best_stage1_seg_model_by_recall_at_<k>.pth``), and, from
+    ``cfg.gate_settle_min_epoch`` on (0 turns it off), the checkpoint
+    selected for use as the proposal model (``best_gate_model.pth``: the
+    highest validation ``cluster_recall`` with the absent-scene positive
+    fraction at or under ``cfg.gate_abs_frac_bar``), and rewrites
+    ``training_history.json``. At the end it plots the training and
+    validation loss and the validation Dice and IoU on target-present
+    scenes.
 
-    Returns a dict with per-epoch lists for everything in the §7.4
-    log lines so the run's ``training_history.json``
-    fully captures the v0 metric trajectory.
+    Returns a dict with per-epoch lists for everything in the per-epoch
+    log lines (design section 7.4), so the run's ``training_history.json``
+    fully captures the v0 to v0.10 metric trajectory.
     """
     require_path(cfg.data_root, "data_root")
     require_path(cfg.output_root, "output_root")
@@ -1437,8 +1456,8 @@ def run_training(cfg: Stage1SegTrainConfig) -> dict:
     # value on the low-res grid, a coarser fraction).
     full_val_precision_present: list[float] = []
     full_val_redundancy_present: list[float] = []
-    # Phase 2 Section A: full-res GRF-cluster-level recall (the
-    # metric of the cluster-level recall verdict; sourced from full_m).
+    # Phase 2 Section A: full-res cluster recall (the
+    # metric of the cluster recall verdict; sourced from full_m).
     val_cluster_recall: list[float] = []
     grad_norm_max_per_epoch: list[float] = []
     walltimes_per_epoch: list[float] = []
@@ -1625,11 +1644,11 @@ def run_training(cfg: Stage1SegTrainConfig) -> dict:
         # with >= tie-break so sustained-plateau trajectories save the
         # latest weights at the plateau. Independent of the primary;
         # the §8 success criteria don't depend on either checkpoint
-        # choice (they're operational metrics). On v2 1024² runs (H1,
+        # selection (they're operational metrics). On v2 1024^2 runs (H1,
         # H2, M2) recall@3 is the cluster-centroid hit per §6.3 — the
         # caveat applies to the saved secondary checkpoint too but
-        # the trajectory is still cleaner than dp*da when absent-side
-        # noise is high.
+        # the trajectory is still cleaner than dp*da when the noise on
+        # target-absent scenes is high.
         candidate_r3 = float(full_m.get(secondary_recall_key, 0.0))
         if candidate_r3 >= best_recall_at_3_value:
             best_recall_at_3_value = candidate_r3

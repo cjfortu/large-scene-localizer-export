@@ -11,8 +11,8 @@
 (spec `multi_target_swarm_1024x1024x64_dataset_spec.md (originating repository; not shipped)`,
 commit `db104ee`; handoff `multi_target_swarm_1024_dataset_handoff.md (originating repository; not shipped)`,
 commit `7a854ff`). The v1 dataset (3000 scenes, 50% target-absent,
-chip-aware uniform-without-replacement chip selection,
-1–10 targets/chip uniform) is to be **discarded** on regeneration
+`chip_aware` uniform-without-replacement grid-cell selection,
+1–10 targets per grid cell, uniform) is to be **discarded** on regeneration
 under this v2 spec; the v1 spec, code (the `chip_aware` sampler),
 handoff narrative, and tests remain in the repo for historical
 record. See §1.1 for the supersession rationale.
@@ -35,10 +35,10 @@ sampler**:
   kernel; production setting `[ℓ_y, ℓ_x] = [1.5, 1.5]` chips
   (isotropic). The GRF + threshold mechanism gives contiguous
   "urban" patches whose shape varies scene-to-scene.
-- **Per-chip target count derived from the GRF field value**
+- **Per-grid-cell target count derived from the GRF field value**
   (linear-by-field-value mapping into `[1, 10]` plus Gaussian
   noise σ=1, rounded and clipped), so cluster cores carry more
-  targets than cluster edges. Per-chip count is no longer uniform
+  targets than cluster edges. Per-grid-cell count is no longer uniform
   across non-empty grid cells.
 
 **Why:** the v1 sampler produced scenes that, at the per-scene grid-cell
@@ -63,9 +63,9 @@ false-positive control signal that the v1 50/50 parity provided.
 **Related artifacts (same as v1; reproduced here for the v2 spec's
 self-containment):**
 
-- v0.5/v0.6 segmenter trainer (eventual consumer):
-  `src/localizer/training/stage1_seg_train.py`.
-- v0.5/v0.6 segmenter dataloader (eventual consumer, format-defining):
+- v0.5/v0.6 Stage 1 model trainer (eventual consumer):
+  `src/localizer/gate/train.py`.
+- v0.5/v0.6 Stage 1 model dataloader (eventual consumer, format-defining):
   `src/localizer/common/data.py` (`MoverDataset`,
   `make_dataloaders`). **The v2 dataset's per-file shapes and naming
   remain byte-compatible with this loader**; the consumer's API
@@ -341,7 +341,7 @@ chips, **varies sharply scene-to-scene**:
 - **The non-empty grid cells form contiguous spatial clusters**
   ("urban patches") via a Gaussian random field over the 8×8 sampler
   grid, rather than the v1 uniform-without-replacement scatter.
-- **Per-chip target count varies with the GRF field value**:
+- **Per-grid-cell target count varies with the GRF field value**:
   chips at cluster cores carry more targets (up to 10); chips at
   cluster edges carry fewer (down to 1). The range `[1, 10]` is
   preserved from v1 but the *distribution* within that range is
@@ -547,7 +547,7 @@ Running the same `start_idx` with different `batch_size` (so the
 scene starts from a different RNG state) produces different bytes
 even though `idx` is the same. This is identical to v1's behavior;
 the v2 spec does not change this property. Whoever implements the
-chip-aware backward-compat fixture (§4.3 Step 0) and the §6.6(b)
+`chip_aware` backward-compat fixture (§4.3 Step 0) and the §6.6(b)
 regression test must use the same `(start_idx, batch_size,
 num_workers)` configuration in both — the §4.3 fixture-prep
 command's `--batch_size 2 --num_workers 1` overrides exist to
@@ -561,7 +561,7 @@ branches.
 
 #### 3.2.2 Per-scene realized target count `N` — expected statistics
 
-With `p ~ Beta(2,5)` scaled to `[1/10, 2/3]` and per-chip count
+With `p ~ Beta(2,5)` scaled to `[1/10, 2/3]` and per-grid-cell count
 distributed by the GRF-driven linear-by-field-value mapping with
 small Gaussian noise, the expected per-scene target count over
 target-present scenes is approximately:
@@ -577,7 +577,7 @@ E[N | present]    ≈ E[k] · E[m_c] ≈ 17 · 4 ≈ 68 targets per present scen
 ```
 
 This is a **~2.6× drop from v1's E[N | present] ≈ 176**. The σ on
-`N` derives from the law of total variance for a sum of `k` per-chip
+`N` derives from the law of total variance for a sum of `k` per-grid-cell
 counts: `Var[N] = E[k]·Var[m_c] + Var[k]·E[m_c]²`. With σ[k] ≈ 5.5,
 σ[m_c | chip] ≈ 1.5, E[m_c] ≈ 4, this gives σ[N | present] ≈ 24,
 i.e., a typical N range of roughly `[20, 120]` (±2σ) on target-present
@@ -658,7 +658,7 @@ path).
 The v2 extension is **additive to the v1 extension**: when
 `target_sampler="single"` or `target_sampler="chip_aware"`, every
 existing code path runs unchanged (single-target preserved
-bit-identical to pre-v1 reference; chip-aware preserved
+bit-identical to pre-v1 reference; `chip_aware` preserved
 bit-identical to v1 reference). The new `target_sampler="grf_cluster"`
 branch is dispatched from `_generate_video` based on
 `self.target_sampler` alongside the existing dispatch.
@@ -1005,12 +1005,12 @@ def _sample_multi_target_velocities(
 ```
 
 **Critical RNG-equivalence note.** This refactor preserves v1
-chip-aware bit-identity *only* because the new helpers draw RNG
+`chip_aware` bit-identity *only* because the new helpers draw RNG
 in the same order as v1's monolithic `_sample_multi_target_velocities`:
 bg_dir → bg_spd → per-target (tgt_dir → tgt_spd). The §6.6(b)
 regression test in §4.3 / §6.6 verifies this. If an implementation
 of the refactor inadvertently changes the draw order (e.g., draws
-bg_spd before bg_dir), v1 chip-aware bit-identity breaks. The implementer must
+bg_spd before bg_dir), v1 `chip_aware` bit-identity breaks. The implementer must
 preserve the v1 order verbatim.
 
 **Change 6: `_assemble_frames_multi` — REUSED FROM v1, NO CHANGES.**
@@ -1041,7 +1041,7 @@ def _generate_video_grf_cluster(
     bg_vel, bg_dir, bg_spd = self._sample_bg_velocity(rng)
 
     if self.has_mover:
-        # Steps 3-5: Beta + GRF + per-chip count noise + per-target placement.
+        # Steps 3-5: Beta + GRF + per-grid-cell count noise + per-target placement.
         m_centers_arr = self._sample_grf_cluster_targets(rng)
         N = int(m_centers_arr.shape[0])
         # Step 6: per-target velocity draws (N times).
@@ -1101,7 +1101,7 @@ error (carries forward from v1).
 #   - per-scene non-empty grid-cell fraction: Beta(2,5) scaled to [1/10, 2/3]
 #     (was uniform on [24/64, 40/64])
 #   - spatial clustering of non-empty grid cells via 2D GRF (was uniform-without-replacement)
-#   - per-chip target count derived from GRF field value (was uniform[1,10])
+#   - target count per sampler grid cell derived from GRF field value (was uniform[1,10])
 #   - parity rule: idx % 4 == 3 → absent (was idx % 2 ≠ 0)
 #
 # Unchanged from v1: image_size, n_frames, n_circles, speeds, samedir,
@@ -1134,7 +1134,7 @@ grf_fraction_beta: [2.0, 5.0]          # Beta(2, 5) — right-skewed toward spar
 grf_corr_length: [1.5, 1.5]
 grf_jitter: 0.000001                   # diagonal jitter for Cholesky stability
 
-# Per-chip target count: linear-by-field-value mapping into [1, 10], plus
+# Target count per sampler grid cell: linear-by-field-value mapping into [1, 10], plus
 # Gaussian noise σ_count, clipped and rounded.
 grf_count_range: [1, 10]
 grf_count_noise_sigma: 1.0
@@ -1167,12 +1167,12 @@ the pre-v1 reference fixture at `tests/data/swarm_compat_ref/`.
 This is the same regression test v1 introduced; v2 must also pass
 it (per §6.6).
 
-**(b) Chip-aware path bit-identical to v1 reference.** Running
+**(b) `chip_aware` path bit-identical to v1 reference.** Running
 the v1 `multi_target_swarm_1024.yaml` config (with
 `target_sampler="chip_aware"`) through the post-v2 generator on
 a fixed seed produces bit-identical `.npy` output to a v1-era
-chip-aware reference fixture. The v1 spec did not introduce a
-chip-aware backward-compat fixture (the v1 spec was its own
+`chip_aware` reference fixture. The v1 spec did not introduce a
+`chip_aware` backward-compat fixture (the v1 spec was its own
 implementation point); the v2 spec introduces one.
 
 **v2 fixture creation procedure.** Before any of the §4.1 Changes
@@ -1182,8 +1182,8 @@ land, the implementer of v2 performs Step 0:
   `tests/data/swarm_compat_ref/` was committed during v1
   fixture-prep. No new action; the existing fixture serves the
   single-target regression.
-- *Pre-v2 chip-aware fixture (new):* on the pre-v2 `HEAD` (i.e.,
-  current `main` at v2-start time), generate 2 chip-aware scenes
+- *Pre-v2 `chip_aware` fixture (new):* on the pre-v2 `HEAD` (i.e.,
+  current `main` at v2-start time), generate 2 `chip_aware` scenes
   via:
   ```bash
   python scripts/data/generate.py \
@@ -1218,7 +1218,7 @@ land, the implementer of v2 performs Step 0:
   }
   ```
 
-  Commit only the hashes (a tiny JSON file). The v2 chip-aware
+  Commit only the hashes (a tiny JSON file). The v2 `chip_aware`
   regression test (§6.6(b)) regenerates the same 2 scenes with the
   post-v2 generator on the same seed and compares SHA256 hashes
   to the committed JSON; no large fixture data lives in the repo.
@@ -1227,7 +1227,7 @@ The same hash-only approach could in principle be used for the
 single-target fixture; v1 already committed the four ~10 KiB
 single-target NPYs into `tests/data/swarm_compat_ref/` (small
 enough at 128²) and that fixture is retained as-is for backward-
-compat continuity. The chip-aware case is large enough that
+compat continuity. The `chip_aware` case is large enough that
 hashes-only is the only practical option.
 
 **Acceptance criterion (must-have).** Both regression tests pass
@@ -1243,7 +1243,7 @@ failure indicates a real bug.
 ### 5.1 Order of operations
 
 0. **Pre-change fixture creation** (per §4.3). On the pre-v2 `HEAD`,
-   generate the 4-file chip-aware reference set via the v1 YAML,
+   generate the 4-file `chip_aware` reference set via the v1 YAML,
    compute SHA256 hashes, commit
    `tests/data/swarm_chip_aware_compat_ref_hashes.json` as a
    fixture-prep commit. **Must precede Step 2.**
@@ -1281,7 +1281,7 @@ failure indicates a real bug.
    per §4.2.
 4. **Implement the test suite per §6** (six required tests: five
    new GRF-specific tests + one backward-compat regression set —
-   two regression checks, single and chip-aware). Run with
+   two regression checks, single and `chip_aware`). Run with
    `pytest tests/`. All tests must pass.
 5. **Smoke run on node 1: ~20 scenes** (indices 0-19), `save_gifs=true`,
    to a temp directory
@@ -1369,7 +1369,7 @@ realized exactly, not just in expectation.
 
 Six tests gate acceptance. All must pass before the smoke run
 (§5 step 5) launches. The test set covers: five new GRF-specific
-tests + two regression tests (single-target and chip-aware) under
+tests + two regression tests (single-target and `chip_aware`) under
 a combined §6.6.
 
 ### 6.1 Test: `test_swarm_grf_n_distribution`
@@ -1386,7 +1386,7 @@ doesn't actually save files). For 200 fixed seeds, construct
 - `k_realized` = number of non-empty grid cells (recoverable from the
   test by mirroring the Steps A-C logic: same `rng.beta` then
   same `rng.standard_normal(64)` would re-derive k; alternatively,
-  count distinct chip indices in the returned `target_positions`
+  count distinct grid-cell indices in the returned `target_positions`
   array via `chip_idx = (cy // chip_size) * 8 + (cx // chip_size)`).
   Assert `k_realized ∈ [6, 43]` for every run
   (= `[round(0.1·64), round(0.6667·64)]`).
@@ -1474,7 +1474,7 @@ that thresholds white noise instead of the smooth field).
 
 ### 6.4 Test: `test_swarm_grf_count_gradient`
 
-The per-chip count is supposed to correlate with the GRF field
+The per-grid-cell count is supposed to correlate with the GRF field
 value: cluster cores get more, edges get fewer.
 
 Setup: same as §6.1 (DataGenerator with production grf params,
@@ -1486,12 +1486,12 @@ then `z ~ rng.standard_normal(64)`, then compute `f = L @ z` using
 the same precomputed Cholesky `L` from `generator._grf_chol_L`.
 Then call `generator._sample_grf_cluster_targets(rng_copy)` on a
 *fresh* copy of the same seed to get the actual targets. The
-per-chip counts `m_c` are recovered by binning the returned
-`target_positions` into chip indices and counting.
+per-grid-cell counts `m_c` are recovered by binning the returned
+`target_positions` into grid-cell indices and counting.
 
 For each scene with k ≥ 4 non-empty grid cells, compute the rank
 correlation (Spearman's ρ) between `f_c` (the mirrored field
-value at chip c) and `m_c` (the empirical per-chip count).
+value at grid cell c) and `m_c` (the empirical per-grid-cell count).
 Assertion: **median rank correlation across the 200 scenes ≥ 0.5**
 (positive monotonic — high field values give high counts — but
 loose tolerance for the σ=1 noise term). 1000-trial Monte Carlo
@@ -1554,13 +1554,13 @@ four resulting `.npy` files are byte-identical to
 `tests/data/swarm_compat_ref/` (the v1-era committed fixture).
 This is the v1 §6.5 regression, carried forward unchanged.
 
-*(b) Chip-aware regression.* Run the v1 `multi_target_swarm_1024.yaml`
+*(b) `chip_aware` regression.* Run the v1 `multi_target_swarm_1024.yaml`
 config through the post-v2 generator with `--total_scenes 2` and
 the same RNG seed used in the v2-era fixture-prep (§4.3 Step 0).
 Compute SHA256 hashes of the four resulting `.npy` files and assert
 they match the hashes committed in
 `tests/data/swarm_chip_aware_compat_ref_hashes.json`. This is the
-v2-new regression for chip-aware-path invariance.
+v2-new regression for `chip_aware`-path invariance.
 
 If either sub-check fails, do not silently fall back; investigate
 the regression. The §4.1 Change 1-8 design is structured to keep
@@ -1601,8 +1601,8 @@ scene-index ranges, no inter-training node coordination during generation.
 (commit `7a854ff`), per-node wall was 4.44–4.48 h for 1000 scenes
 at 8 workers / batch_size=50. v2 per-scene generation work is
 **identical** in dominant cost terms (same swarm rendering, same
-`N`-target rendering math) — the new sampler stages (Beta, GRF
-Cholesky multiply, threshold, per-chip noisy count) add O(64)
+`N`-target rendering math) — the new sampler steps (Beta, GRF
+Cholesky multiply, threshold, per-grid-cell noisy count) add O(64)
 work per scene, negligible against the 1.92M-circle render. v2
 wall should be within ±10% of v1's 4.5 h per training node.
 
@@ -1760,7 +1760,7 @@ v2 spec's self-containment:
 - **Textured background, cloud layers, sensor noise.** Deferred;
   pixels still binary {0, 255}.
 - **Grouped / clustered target structures *within* a chip.**
-  Per-chip targets are placed independently within the chip's
+  Per-grid-cell targets are placed independently within the grid cell's
   pixel extent. Inter-target clustering at sub-chip scale is
   a separate axis.
 - **Inter-target collision physics.** Targets and swarm members
@@ -1776,9 +1776,9 @@ v2 spec's self-containment:
 
 v2-specific out-of-scope items:
 
-- **Per-chip target count dependence on cluster-center distance
+- **Per-grid-cell target count dependence on cluster-center distance
   via a separate field.** v2 uses the same GRF that determines
-  chip presence to also determine per-chip counts (via the
+  grid-cell presence to also determine per-grid-cell counts (via the
   field-value rank); a separate field for counts is rejected as
   unnecessary complexity.
 - **Anisotropic correlation in production.** Production uses
@@ -1832,7 +1832,7 @@ v2-specific out-of-scope items:
   (`_sample_bg_velocity` and `_sample_target_velocities`) with a
   thin wrapper preserving the v1 signature (per §4.1 Change 5).
   If the refactor inadvertently reorders any RNG draw on the
-  chip_aware path, the §6.6(b) chip-aware regression fails.
+  chip_aware path, the §6.6(b) `chip_aware` regression fails.
   Mitigation: §4.3's fixture-prep step 0 captures the v1
   chip_aware hashes before any v2 code lands, so regression is
   detected at test time, not at generation time.
@@ -1848,7 +1848,7 @@ choices that produced the §3.2 sampler:
 - Per-scene fraction distribution = Beta(2,5) scaled to [1/10, 2/3].
 - Spatial clustering = GRF via direct covariance, anisotropic-capable
   kernel, isotropic [1.5, 1.5] in production.
-- Per-chip count = linear-by-field-value mapping into [1, 10] with
+- Per-grid-cell count = linear-by-field-value mapping into [1, 10] with
   σ=1 additive Gaussian noise, clipped.
 - Sampler name = `grf_cluster`.
 - RNG draw order = per §3.2.1; target-absent scenes skip Beta/GRF

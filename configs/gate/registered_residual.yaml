@@ -15,7 +15,7 @@ method:
 
   # A canvas pixel seen in fewer frames is not scored. A 2 px target at the
   # slowest relative speed, 0.25 px/frame, covers one background pixel for at
-  # most 8 consecutive frames, so 9 sightings include one without it
+  # most 8 consecutive frames, so 9 observations include one without it
   # (brief 5.4).
   min_valid_frames: 9
 

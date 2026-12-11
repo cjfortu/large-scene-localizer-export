@@ -12,8 +12,8 @@ a value); the scale is measured, not assumed (white, smoothed, scaled and
 frame-correlated noise all give a path a unit null spread); what is returned is
 consistent; the same input gives the same bytes; and the edges (no candidate detection, a path
 that starts in the first valid frame, one that leaves the frame, two points
-that cross). The beside-a-track reading of the scorer is in
-``test_track_integration_scorer.py``.
+that cross). The scorer's track-aware matching, which sets apart false
+positives beside a track, is in ``test_track_integration_scorer.py``.
 
 Configs are built here, not loaded, so the volumes stay small: a largest speed
 of 1 px/frame, windows of 5 and 9 frames (17 only where B is set against it),
@@ -147,7 +147,7 @@ def test_point_on_a_straight_path_is_summed_along_it(straight_scene, name):
     radius (2.0 px, the distance at which a candidate detection is called on a target) of
     the point's position in that frame. The bank's step is set by the longest
     configured window, so a short window searches many velocities whose paths
-    keep nearly all of the point's light, and noise picks among them; the
+    keep nearly all of the point's rendered signal, and noise picks among them; the
     candidate detection itself sits up to a pixel off the point. Measured: at most 1.32 px
     over 8 seeds (100 to 107), both windows and 3 frames, where the share was
     at least 0.821.
@@ -904,7 +904,7 @@ def test_pick_gives_a3_to_a_strong_leftover_on_under_a_tenth_of_each_frame():
     15.3). Its pairs a frame were 1330 to 1870 over four seeds while making
     this test, against a limit of 100: the margin is over ten times. With a
     pointing path the residual clutter moves in the sensor's frame and is read at the
-    same ground position; the two readings agree within 5 percent (measured
+    same ground position; the two pairs-a-frame statistics agree within 5 percent (measured
     within 1 percent over those seeds).
     """
     cfg = _shipped_cfg()
@@ -953,7 +953,7 @@ def test_pick_counts_a_leftover_by_its_area_whatever_its_share():
     both hold the same voxels of the residual clutter; pairs agree within 10 percent
     (noise pairs outside are about 0; the median and the scale move a
     little). In the large frame the frame ratio stays under its limit, so the
-    pairs reading alone sends the scene to A3.
+    residual-clutter-pairs statistic alone sends the scene to A3.
     """
     cfg = _shipped_cfg()
     big = 2 * PICK_HW
@@ -971,7 +971,7 @@ def test_pick_counts_a_leftover_by_its_area_whatever_its_share():
 
 
 def test_pick_gives_a3_to_a_weak_leftover_spread_over_the_frame():
-    """Weak residual clutter over the whole frame passes the frame ratio's limit and makes few pairs: A3 by the first reading.
+    """Weak residual clutter over the whole frame passes the frame ratio's limit and makes few pairs: A3 by the first statistic.
 
     The residual clutter is half of a smooth field (Gaussian 6 px, unit standard
     deviation) over the ground, with a pointing path; in the matched score it
@@ -1007,7 +1007,7 @@ def test_leftover_pairs_by_hand():
 
 
 def test_pick_arm_limits_and_unreadable_scenes():
-    """A1 at or under both limits; A3 over either, and when a reading is NaN or missing.
+    """A1 at or under both limits; A3 over either, and when a statistic is NaN or missing.
 
     Exact comparisons on the config's limits (0.72 and 100 in the test config).
     """
@@ -1022,7 +1022,7 @@ def test_pick_arm_limits_and_unreadable_scenes():
 
 
 def test_pick_statistics_edges():
-    """A frame with too few scored voxels, or whose difference with its neighbour has too few, is left out; a scene with none has NaN readings and takes A3; bad input is refused.
+    """A frame with too few scored voxels, or whose difference with its neighbour has too few, is left out; a scene with none has NaN statistics and takes A3; bad input is refused.
 
     Frame 2 keeps 32 voxels, under 64: it is left out, and so is frame 1,
     whose difference is taken with frame 2; frames 0, 3, 4 and 5 are read.
@@ -1048,7 +1048,7 @@ def test_pick_statistics_edges():
 
 
 def test_pick_statistics_same_input_same_output():
-    """The same input twice gives the same readings, to the bit."""
+    """The same input twice gives the same statistics, to the bit."""
     cfg = _shipped_cfg()
     s = ti.matched_score(_noise(510, (PICK_T, 96, 96)), np.ones((PICK_T, 96, 96), bool), 2.0, 3)
     a, b = ti.pick_statistics(s, _pointing().astype(float), cfg), ti.pick_statistics(s, _pointing().astype(float), cfg)

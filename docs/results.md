@@ -47,11 +47,11 @@ project where it could not ship.
 4. **87% of the remaining false negatives are at the classifier**, which
    predicts negative on true-target chips. It was trained on whole 128² scenes and is evaluated on 128² crops
    of 512² scenes. This distribution mismatch is load-bearing: the near-zero
-   false-detection rate and the recall loss are two faces of the same
+   false-detection rate and the missed targets are two faces of the same
    conservative shift, and a retrain on deployment-style crops would move
    both. The current operating point is not the system's ceiling.
 5. **Stage 1's high false-positive rate is absorbed by the classifier.**
-   Stage 1 predicts positive about 40% of cells on the average empty scene,
+   Stage 1 predicts positive about 40% of cells on the average target-absent scene,
    but the classifier rejects 98.8% of Stage 1's non-target chips, giving
    about zero false detections per scene. Stage 1 precision matters little to
    the system *today*; it would
@@ -65,7 +65,7 @@ project where it could not ship.
 | Group-level recall, any-chip rule | **0.9486** (3930 / 4143) | 0.9124 (3780 / 4143) |
 | Group-level recall, centroid-chip rule | 0.9172 (3800 / 4143) | 0.8767 |
 | Missed groups | 213 | 363 |
-| ... missed at Stage 1 (no proposal) | 27 (12.7% of false negatives; 0.65% of groups) | 167 (46%) |
+| ... missed at Stage 1 (no chip of the group proposed) | 27 (12.7% of false negatives; 0.65% of groups) | 167 (46%) |
 | ... missed at the classifier (predicted negative) | 186 (87.3% of false negatives) | 196 (54%) |
 | False detections per absent scene, mean / p95 / max | 0.00 / 0 / 0 | 0.00 / 0 / 0 |
 | False detections per present scene, mean / p95 / max | 0.08 / 1 / 2 | 0.15 / 1 / 3 |
@@ -98,10 +98,12 @@ is predicted positive if any Stage 1 voxel in it is positive):
 |---|---|---|---|---|
 | **A, epoch 42 (shipped)** | 0.9485 | 5.2% | 40.2% / 0% / 100% | 1.000 |
 | B1 (EMA), epoch 33 | 0.8489 | 15.1% | 31.7% / 0% / 93.8% | 0.995 |
-| B2 (EMA + LR floor), epoch 33 | 0.7594 | 24.1% | 23.9% / 0% / 92.0% | 0.968 |
+| B2 (EMA + scheduler factor 0.25), epoch 33 | 0.7594 | 24.1% | 23.9% / 0% / 92.0% | 0.968 |
 
 Sweeps over k = 2, 4, 8 and the false-positive cells per target-present scene are in
-`docs/gate.md`. Weight EMA (B1) and weight EMA with a learning-rate floor (B2)
+`docs/gate.md`. Weight EMA (B1) and weight EMA with the scheduler cutting the
+learning rate by a factor of 0.25 at each reduction where A and B1 use 0.5
+(B2; the v0.10 spec's "LR floor", with `min_lr` at 0)
 buy fewer false positives at the cost of recall; at the system level, where the classifier absorbs false positives, the
 lowest-miss Stage 1 model (A) wins.
 
@@ -156,9 +158,11 @@ the perimeter; the stride-1 stem collapses after about epoch 3 and never
 yields a qualifying Stage 1 checkpoint (L2 and L3 are scored at their early peaks); the cell-focal
 loss (L3, `configs/gate/ladder_L3.yaml`) gives the best-balanced point and is
 the recipe named for the next decoder round; L0 and A share a config and
-converged to two distinct solutions (seed or kernel non-determinism, trigger
-unidentified). Caveat: L2 trained without the fused `causal_conv1d` kernel
-(non-fused convolution path), unlike the other runs.
+converged to two distinct solutions (both runs used seed 0; two identical
+runs first differ in the step-1 backward pass, section 7.2; how often each
+solution is reached has not been measured). Caveat: L2 trained without the
+fused `causal_conv1d` kernel (non-fused convolution path), unlike the other
+runs.
 
 <!-- Sources: analysis/stage1_gate_ladder_512/rescore_L0_L1_border.json
 results.{L0,L1}.per_k["1"] (per_cell_recall_strict 0.71617 / 0.89814;
@@ -289,11 +293,11 @@ workstation's CPU (FP32) give logits that differ in the last digits, so
 counts at a threshold can differ by a voxel or a detection where a value
 sits on the edge:
 
-- The voxel pass of the T1 and T4 runs on the CPU against the GB10's record:
+- The voxel-level scoring pass of the T1 and T4 runs on the CPU against the GB10's record:
   for `raw_p`, 811 211 false-positive voxels at probability 0.5 over the 600
   validation chips against 811 330 recorded, with true positives within 1,
   and the weights still identified as the right file among every saved
-  checkpoint; every run passed the rule written before the pass
+  checkpoint; every run passed the rule written before the voxel-level scoring pass
   (`docs/results_data/stage3/handoff_0025_ws6-p6-2d_four-panel-and-thresholds/check_half.json`,
   `runs.raw_p.c3.pass_counts` and `scorer_counts`).
 - M itself, reloaded from its promoted file and scored on the CPU on
@@ -347,7 +351,7 @@ three per-layer tables and the alignment table).
   cloud layers, against 0, 1 and 3;
   `docs/results_data/front_end/handoff_0011_ws3-p3-3_front-end-on-tracked-scenes/tables.md`,
   alignment table).
-- **What A3 keeps of a target**: 0.259 to 0.383 of its light by subset, and 0.107 to 0.128 for
+- **A3's signal retention**: 0.259 to 0.383 of its rendered signal by subset, and 0.107 to 0.128 for
   targets slower than 0.5 px/frame, against 0.960 to 0.983 for A1 (validation scenes 0 to
   119; `docs/results_data/front_end/handoff_0012_ws3-p3-4_residual-sets/tables.md`, "Kept").
 - **The followed target** (in a target-following scene, the target the line of sight
@@ -522,8 +526,9 @@ the difference in micro-averaged recall. Data:
 ### Macro-averaged recall over chips, each at its per-chip `T_1`
 
 The statistic the checkpoints were selected by: each chip's recall at its
-per-chip `T_1` (its fourth-highest off-target candidate detection, which is
-coarse), averaged over the chips that hold a counted visible target-frame.
+per-chip `T_1` (set just over its fifth-highest false-positive candidate
+detection, which is coarse), averaged over the chips that hold a counted
+visible target-frame.
 
 | Row | All | No cloud | 1 layer | 2 layers |
 |---|---|---|---|---|

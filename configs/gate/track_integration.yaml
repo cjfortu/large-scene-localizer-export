@@ -56,12 +56,12 @@ sample_seed: 20261127
 # unless A1's matched-filter score shows a cloud's residual clutter, and A3's when it does.
 # Residual clutter stays at the same place over the ground from one frame to the next and is
 # wider than one point of light; read noise does neither, and a target is one point. Two
-# readings, each against the spread of the frame-to-frame difference at the same ground
+# statistics, each against the spread of the frame-to-frame difference at the same ground
 # position, in which persisting residual clutter cancels (track_integration.pick_statistics). A
 # scene takes A3 when either passes its limit. The values tried on the validation scenes,
 # indices 0 to 599, and the scenes on each side at each are in the WS5 P5.1a handoff.
 
-# First reading: the frame's own spread over the spread of its difference with the next frame,
+# First statistic: the frame's own spread over the spread of its difference with the next frame,
 # median over frames. Independent noise gives 1 / sqrt(2) = 0.7071; residual clutter over a large
 # share of the frame raises it. On indices 0 to 599 it read 0.7027 to 0.7063 on the 110 scenes
 # with no cloud and 0.7316 or more on the 490 with cloud. Every limit tried inside that gap (0.71,
@@ -72,9 +72,9 @@ sample_seed: 20261127
 # no-cloud value and needs the limit chosen again.
 pick_frame_ratio_max: 0.72
 
-# Second reading: residual-clutter pairs a frame, mean over frames. It counts residual clutter
+# Second statistic: residual-clutter pairs a frame, mean over frames. It counts residual clutter
 # by its area, so strong residual clutter on a small share of the frame, which the first
-# reading cannot see, is counted in full. On indices 0 to 599 the scenes with no cloud read at
+# statistic cannot see, is counted in full. On indices 0 to 599 the scenes with no cloud read at
 # most 8.34 (bright targets near one another) and every scene with cloud on which A1 alone has
 # per-scene T_1 over 20 read 1702 or more. 100 is the value tried nearest the middle of that
 # gap on a ratio scale (119): twelve times the most a scene with no cloud made, and a

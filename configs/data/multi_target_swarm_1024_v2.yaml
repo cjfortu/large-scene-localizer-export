@@ -9,7 +9,7 @@
 #     (was uniform on [24/64, 40/64])
 #   - spatial clustering of non-empty sampler grid cells via 2D GRF
 #     (was uniform-without-replacement)
-#   - per-grid-cell target count derived from GRF field value (was uniform[1,10])
+#   - target count per sampler grid cell derived from GRF field value (was uniform[1,10])
 #   - parity rule: idx % 4 == 3 -> absent (was idx % 2 != 0)
 #
 # Unchanged from v1: image_size, n_frames, n_circles, speeds, samedir,
@@ -42,7 +42,7 @@ grf_fraction_beta: [2.0, 5.0]                       # Beta(2, 5) -- right-skewed
 grf_corr_length: [1.5, 1.5]
 grf_jitter: 0.000001                   # diagonal jitter for Cholesky stability
 
-# Per-chip target count: linear-by-field-value mapping into [1, 10], plus
+# Target count per sampler grid cell: linear-by-field-value mapping into [1, 10], plus
 # Gaussian noise sigma_count, clipped and rounded.
 grf_count_range: [1, 10]
 grf_count_noise_sigma: 1.0

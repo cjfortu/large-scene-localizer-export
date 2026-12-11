@@ -35,16 +35,16 @@ about building the first stage; the section after it is what came after.
 | Day 0 - 0.6 (May) | Hand-built motion features, then optical flow, then a per-pixel signal check, all at 256² | **Negative.** Best was 0.170 of empty area discarded at 0.964 recall (needed 0.75 at 0.95); per-pixel signal weak. A learned 3D model is needed. |
 | Day 1 | Learned 3D stem, then temporal collapse to a 2D ConvNeXt | **Retired.** Held-out AUC peaked at 0.652 at epoch 2 and fell to 0.349 by epoch 20; judged unlikely to work on this task. |
 | Day 2 | 3D CNN + Swin vs the Day 1 network at 128² | Null result; not merged. |
-| v0 | Reproduce the recovered pure-convolution 3D segmenter as a Stage 1 model, four bottleneck variants, 128² | **Learns** (trajectory Dice up to 0.906), but val-loss checkpoint selection saved weak epochs. Checkpoint criterion changed to Dice from here on. |
+| v0 | Reproduce the recovered pure-convolution 3D network, trained with a per-voxel loss, as a Stage 1 model, four bottleneck variants, 128² | **Learns** (trajectory Dice up to 0.906), but val-loss checkpoint selection saved weak epochs. Checkpoint criterion changed to Dice from here on. |
 | v0.5 | Temporal-axis variants (wide kernels, delayed pooling, dilation), 128² | Isotropic 3x3x3 baseline won (Dice 0.849). |
 | v0.6 | CNN + Mamba hybrid vs pure Mamba, full-res vs low-res head, 128² | **Family settled: CNN + Mamba hybrid** (low-res condition Dice 0.903). Pure Mamba unstable (gradient explosions). |
 | v0.7 - v0.8 | Pure-Mamba rescue attempts; the hybrid at 1024² (stride-2 stem added to fit memory: 111 GiB -> 31.8 GiB) | Pure Mamba failed to learn spatial discrimination at 1024². The 1024² hybrid was stable but weak; a low false-positive rate on target-absent scenes identified as the missing property. |
 | v0.9 | Controlled isolation on a new multi-target 128² set | Hybrid passes (Dice 0.868); pure Mamba fails both ways. Pure Mamba deferred as a research line. |
-| Collapse diagnostic | Which knob causes absent-side collapse at scale | Scale-intrinsic, not a config knob; present-side loss traced to the stride-2 stem. |
+| Collapse diagnostic | Which knob causes the collapse on target-absent scenes at scale | Scale-intrinsic, not a config knob; the drop in Dice on target-present scenes traced to the stride-2 stem. |
 | 512² Stage 1 diagnostic | Move to 512² as the working scale | A low false-positive rate on target-absent scenes is attainable at 512² (pos_weight about 180). 512² becomes the measurement scale. |
-| v0.10 | Condition A (neither weight EMA nor a learning-rate floor), B1 (+EMA), B2 (+EMA + LR floor) at 512² | Initially framed as "stabilize the absent side; EMA passes". **Framing retired** by the system verdict below. |
+| v0.10 | Condition A (no weight EMA; the scheduler cuts the learning rate by a factor of 0.5 at each reduction), B1 (+EMA), B2 (+EMA, and a factor of 0.25 where A and B1 use 0.5: the spec's "LR floor", with `min_lr` at 0) at 512² | Initially framed as "stabilize the absent side; EMA passes". **Framing retired** by the system verdict below. |
 | System verdict | Score the Stage 1 models per cell, then run Stage 1 -> classifier end to end | **Condition A is Stage 1.** Group-level recall 0.949 at about 0 false detections per scene; the classifier absorbs Stage 1's high false-positive rate; 87% of the remaining false negatives are at the classifier. EMA cut recall to fix a high false-positive rate the system already absorbs. No more Stage 1 stabilization; no architecture pivot. |
-| Precision ladder (closed end of June) | Cheap Stage 1 precision levers at 512²: replicate padding, stride-1 stem, cell-focal loss | None reached both goals. Cell-focal loss (L3) is the best-balanced lever and the recipe named for the next decoder round; stride-1 collapses after about epoch 3; same-config seeds converge to two distinct solutions. |
+| Precision ladder (closed end of June) | Cheap Stage 1 precision levers at 512²: replicate padding, stride-1 stem, cell-focal loss | None reached both goals. Cell-focal loss (L3) is the best-balanced lever and the recipe named for the next decoder round; stride-1 collapses after about epoch 3; runs of the same config converge to one of two distinct solutions. |
 
 <!-- Sources (originating repository, Results-Handoffs/history/):
 stage1_phase_a_retired_handoff.md ("0.5454 (ep 200)", "F1 > 0.80",
@@ -89,8 +89,8 @@ the test part is read once. The training chips were then enlarged twice,
 the second time with new scenes cut only as chips. `docs/data.md`.
 
 **The front end.** Before anything was trained on the layered scenes, a non-learned
-front end was built and scored beside the non-learned baselines: clean
-the one-pixel artifacts, line the frames up on the ground (the motion with
+front end was built and scored beside the non-learned baselines: correct
+the one-pixel artifacts, register the frames to the ground (the motion with
 the least travel over a scene, after the pointing path is undone), and
 subtract a median over time (A1) or a predictor fitted to each scene (A3 to
 A5). Without cloud, A1 detected nearly every visible target-frame at one false
@@ -105,7 +105,7 @@ cloud, and it set a number a learned stage on the same scenes has to beat.
 Stage 3 does not use it. `docs/track_integration.md`.
 
 **Stage 3 on chips.** The same volumetric U-Net was trained on 128 x 128 x 64
-chips of the layered scenes with one input at a time (the raw chip, the A1
+chips of the layered scenes as a single-channel model on each input in turn (the raw chip, the A1
 residual, the A3 residual), each scored beside a non-learned baseline on its own
 input. Checkpoints were chosen on recall over the validation chips, not on
 validation loss, and each model's threshold was frozen there. More training
@@ -133,7 +133,7 @@ without residuals, and run tooling for long jobs. `docs/external_scenes.md`,
 - **Do not reopen pure Mamba, early temporal collapse, or hand-built motion
   features** without new evidence; each failed for a recorded reason.
 - **Do not judge Stage 1 in isolation.** Stage 1-only metrics looked alarming
-  (40% of empty cells predicted positive) until the system measurement showed the
+  (40% of the cells of target-absent scenes predicted positive) until the system measurement showed the
   classifier absorbs them. Measure changes end to end.
 - **Checkpoint selection failed twice on validation loss**: it saved weak
   epochs in v0, and it is why the earlier segmenter's saved weights,

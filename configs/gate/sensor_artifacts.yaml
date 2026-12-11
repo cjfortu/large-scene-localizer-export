@@ -1,4 +1,4 @@
-# Hot-pixel and single-frame-hit cleaner (no training, sensor facts only).
+# Hot-pixel and single-frame-hit artifact correction (no training, sensor facts only).
 # Code: src/localizer/gate/sensor_artifacts.py.
 #
 # Every value here is argued from sensor facts only: the PSF width (FWHM
@@ -31,7 +31,7 @@ ring_inner_radius_px: 2.0
 # little noise and lets the background's curvature into the estimate.
 ring_outer_radius_px: 3.0
 
-# Brightness test, read-noise sigma: a flagged pixel exceeds the ring median
+# Brightness test, read-noise sigma: a pixel classified as an artifact exceeds the ring median
 # by at least 5 sigma. A 5 sigma one-sided Gaussian tail is 2.9e-7 per pixel
 # (7.4e-7 with the ring median's own noise), about 12 per 64x512x512 volume
 # from this test alone before the shape test cuts it further.
@@ -45,14 +45,14 @@ shape_z: 5.0
 
 # Ratio threshold as a fraction of rho_min: c = 0.5 * rho_min, halfway
 # between a spike's neighbour ratio (0) and the lowest ratio light can have
-# (rho_min). A single-frame spike is flagged at 50 percent when
+# (rho_min). A single-frame spike is classified as an artifact at 50 percent when
 # c A = shape_z sigma_s, A = 11.2 sigma; a higher fraction lowers that limit
 # but shrinks the margin light keeps from the threshold.
 ratio_fraction: 0.5
 
-# A pixel flagged in at least half the frames is a hot pixel. A hit lasts
+# A pixel classified as an artifact in at least half the frames is a hot pixel. A hit lasts
 # one frame, and a fixed sensor pixel bright enough to clear the single-frame
-# test at 50 percent is flagged in half the frames or more.
+# test at 50 percent is classified as an artifact in half the frames or more.
 hot_frame_fraction: 0.5
 
 # Cell of the scene's own spread of the shape statistic, px. Light that fills the ring

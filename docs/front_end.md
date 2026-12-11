@@ -40,12 +40,12 @@ frame) and a cosmic-ray hit (one pixel bright in one frame) are added after the 
 pixel wide. Light that came through the optics never is: for a Gaussian PSF of FWHM 2.0 px
 integrated over the pixel, a point of light leaves on its four edge neighbours a mean of
 at least 0.5391 of what it leaves on its brightest pixel, wherever it sits inside the
-pixel. A pixel is flagged when it stands at least 5 sigma over the median of a ring of
+pixel. A pixel is classified as an artifact when it stands at least 5 sigma over the median of a ring of
 radius 2 to 3 px around it and its edge neighbours fall clearly below that ratio (a shape
 statistic below -5 of its own sigma, against a ratio threshold of half the PSF's
-minimum). A pixel flagged in at least half the frames is a hot pixel; the rest are cosmic-ray hits.
-Each flagged pixel is replaced by the mean of its unflagged neighbours in that frame.
-Artifact correction runs on the frames as they arrive, before any shift, because a hot pixel is
+minimum). A pixel classified as an artifact in at least half the frames is a hot pixel; the rest are cosmic-ray hits.
+Each pixel classified as an artifact is replaced by the mean of its neighbours not so classified in that frame.
+Artifact correction runs on the unregistered frames, before any shift, because a hot pixel is
 fixed on the sensor and resampling would spread it.
 
 **2. Terrain alignment, translation only** (`terrain_alignment.estimate_terrain_shifts`,
@@ -77,7 +77,7 @@ saw the ground.
 | Variant | Frames it works on | Removal |
 |---|---|---|
 | A1 | artifact-corrected, then registered | median over time |
-| A2 | as they come | predictor on the frames 1 and 2 away |
+| A2 | uncorrected and unregistered | predictor on the frames 1 and 2 away |
 | A3 | artifact-corrected, then registered | predictor on the frames 1 and 2 away |
 | A4 | artifact-corrected, then registered | predictor on the frames 2 and 4 away |
 | A5 | artifact-corrected, then registered | predictor on the frames 4 and 8 away |
@@ -95,7 +95,7 @@ out at 1 (`front_end_arms.matched_filter_score`).
 pointing; the record's "tracked" or "followed" scene), whose line of sight follows a target
 (the followed target), arrives with every scene content displaced by `-p(t)`, the
 pointing path (`docs/external_scenes.md` section 4 gives the file and its sign). The
-least-travel premise fails on such frames as they arrive and holds again once the path is
+least-travel premise fails on such unregistered frames and holds again once the path is
 undone. `measure_shifts` rounds the path's shift `-(p(t) - p(T // 2))` to whole pixels,
 cuts every frame to the ground that all frames share after those whole-pixel shifts (pure
 indexing, no resampling), and runs the alignment on the cut frames, which measures what
@@ -194,7 +194,7 @@ within 12 px of the frame's edge are not counted. A scene's per-scene T_1 (the r
 "own T_1") is the score at or above which that scene has one false positive per frame, and
 its recall is the share of its counted visible target-frames detected at that score. A lower
 per-scene T_1 means the background is held closer to the noise; A1 on scenes with no cloud, whose
-residual is the noise (pooled RMS 1.00 sigma), reads 4.5. A visible target-frame where a
+residual is the noise (RMS 1.00 sigma over the voxels of all scenes of a subset taken together), reads 4.5. A visible target-frame where a
 method variant has no residual is counted apart, never as a miss. The scorer reads the ground-truth mask and the scene record; the method
 does not. The scenes are `layered_v2_512x512x64` (`docs/data.md`), split by index: 0 to 599
 the validation set, 600 to 2999 the test set (the front end's test range covers what later
@@ -248,10 +248,10 @@ against 6.7 with one layer, ground-stabilized, and 8.0 against 12.1 with two (`F
 ground-stabilized scenes and 38 of the 773 target-following ones, all with cloud (`FE-held`,
 alignment table); there both residuals leave terrain in.
 
-**What A3 keeps of a target.** On validation scenes 0 to 119, the median of A3's score
-over the score of the target's own light alone is 0.259 to 0.383 by subset, against 0.960 to
+**A3's signal retention.** On validation scenes 0 to 119, the median of A3's score
+over the score of the target's own rendered signal alone is 0.259 to 0.383 by subset, against 0.960 to
 0.983 for A1 and 0.578 to 0.724 for A4; for targets slower than 0.5 px/frame over the
-ground A3 keeps 0.107 to 0.128 (`FE-held`, "Kept"). A slow target is partly predicted from
+ground A3's signal retention is 0.107 to 0.128 (`FE-held`, "Kept"). A slow target is partly predicted from
 the frames beside it.
 
 **The followed target** is detected as the others are. Over the target-present,
@@ -265,7 +265,7 @@ A3 has none in its first and last two frames and in a band at the frame's edge l
 carry back to the sensor's frame.
 
 **The artifact correction**, validation scenes against the record (`FE-dev`): of 9627 recorded hot
-pixels on ground-stabilized scenes 9524 found and 103 missed, with 9541 flagged; of 19028
+pixels on ground-stabilized scenes 9524 found and 103 missed, with 9541 classified as hot pixels; of 19028
 cosmic-ray hits 18396 found. On target-following scenes 5182 of 5184 hot pixels and 8881 of
 9186 cosmic-ray hits. Visible
 target-frames with a replaced pixel within 1 px: 0.0004 and 0.0006.
@@ -302,12 +302,12 @@ the end-to-end run does not write) and wrote the rest (`walk_512x512x64_fast/fro
   0.61 of target-following scenes, at 10 px/frame nearly all. A refused scene has no A1 or A3
   residual, so an input configuration that reads them loses it. A front end that registers frames over a
   moving window of them would not have this limit; none exists.
-- **Under cloud it dims the targets.** A3 keeps about a third of a target's light, and a
+- **Under cloud it dims the targets.** A3 retains about a third of a target's rendered signal, and a
   tenth of a slow one's. With two layers about half the scenes are left well above the
   noise. The alignment is over 1 px on 62 of 1627 test-set ground-stabilized scenes and 38
   of 773 target-following ones (`FE-held`).
 - **A3 is not white noise.** Its residual is resampled twice, so its noise is smoothed:
-  pooled RMS away from ground truth 0.92 sigma ground-stabilized and 0.87 target-following with no cloud,
+  RMS away from ground truth, over the voxels of all scenes of a subset taken together, 0.92 sigma ground-stabilized and 0.87 target-following with no cloud,
   against A1's 1.00 (`FE-held`). A predictor residual in one frame also holds the noise of
   the frames it was predicted from, so neighbouring frames are correlated
   (`docs/track_integration.md` gives the measured correlations).

@@ -9,7 +9,7 @@
 # replace them for a set of another size.
 generator_config: configs/data/layered_512_v2.yaml
 
-# The chip grid (cells_per_side, chip_px): the one-chip-a-scene cutter's config.
+# The cell grid (cells_per_side, chip_px): the one-chip-a-scene cutter's config.
 # localizer.synth.layered_chips.check_grid refuses a scene whose side is not
 # cells_per_side * chip_px.
 chip_config: configs/data/layered_128_v2.yaml
@@ -68,8 +68,8 @@ model_divisor: 16
 # Largest distance, px, from a ground-truth voxel to its target's recorded position in that
 # frame (target_pos_image[k, t] against (truth_y, truth_x)). Measured: at most 2.41 px
 # over every ground-truth voxel of the 225 present scenes among scenes 0 to 299 of
-# layered_v2_512x512x64 (PSF FWHM 2.0 px, ground truth where one target's own light is at
-# least 1 read-noise sigma). 4.0 px leaves room for brighter targets, and a position
+# layered_v2_512x512x64 (PSF FWHM 2.0 px, ground truth where one target's own rendered signal is
+# at least 1 read-noise sigma). 4.0 px leaves room for brighter targets, and a position
 # written as (col, row) or in another frame lands farther than that from its ground truth in
 # every frame where the target is off the diagonal. The chip scorer matches a detection
 # to a target within 2.0 px of the recorded position, so a position that is not where

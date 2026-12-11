@@ -136,7 +136,7 @@ def test_rr_chip_flags_equal_the_methods():
 
 
 def test_rr_grid_mismatch_raises():
-    """A scene whose chip grid is not the evaluation's is refused with both shapes named."""
+    """A scene whose cell grid is not the evaluation's is refused with both shapes named."""
     vol, _ = _scene_512(1, [])
     propose = make_chip_proposer("registered_residual", n_chip=8, chip_px=128, rr_config=CFG)
     with pytest.raises(ValueError, match=r"\(4, 4\).*\(8, 8\)"):

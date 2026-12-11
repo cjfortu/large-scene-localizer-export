@@ -9,7 +9,7 @@ median over time of ``registered_median``:
 | Variant | Frames it works on | Removal |
 |---|---|---|
 | A1 | artifact-corrected, then registered | median over time |
-| A2 | as they come | predictor on the frames 1 and 2 away |
+| A2 | uncorrected and unregistered | predictor on the frames 1 and 2 away |
 | A3 | artifact-corrected, then registered | predictor on the frames 1 and 2 away |
 | A4 | artifact-corrected, then registered | predictor on the frames 2 and 4 away |
 | A5 | artifact-corrected, then registered | predictor on the frames 4 and 8 away |
@@ -330,8 +330,8 @@ def run_arms(volume: np.ndarray, arms: tuple[ArmSpec, ...], pieces: PieceConfigs
         arms: The method variants to run.
         pieces: The components' configs.
         shifts: ``(T, 2)`` px to register with instead of measuring (the
-            "exact" runs pass the recorded terrain displacement); default
-            None measures them.
+            oracle-alignment ("exact") runs pass the recorded terrain
+            displacement); default None measures them.
         cleaning: The artifact correction of this same volume from an earlier
             call, to reuse instead of repeating it (it depends on the volume and
             the artifact-correction config only); default None corrects artifacts.

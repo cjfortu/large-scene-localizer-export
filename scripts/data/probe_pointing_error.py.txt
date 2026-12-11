@@ -1,7 +1,7 @@
 """Run the front end's terrain alignment with the pointing path exact, absent and in error (brief_0019 section 4.3).
 
 A scene whose line of sight follows a target slides its terrain through the
-frames, and the front end lines the frames up only when it is given the
+frames, and the front end registers the frames only when it is given the
 pointing path, ``p(t)``, which a provided set has to make from a real
 line-of-sight record that will not be exact to the pixel as the generator's
 is. This diagnostic run shows, on a handful of scenes, what the alignment does with
@@ -10,9 +10,9 @@ sizes each (``configs/data/stand_in_pointing_error.yaml``): a constant
 offset, a drift that grows linearly over the scene, and jitter drawn anew
 each frame. It is a report of what was seen, not a tolerance.
 
-Each scene is cleaned once (``sensor_artifacts.clean``, as the front end
+Each scene is artifact-corrected once (``sensor_artifacts.clean``, as the front end
 does before it aligns), and the alignment (``pointed_front_end.measure_shifts``
-with ``configs/gate/terrain_alignment.yaml``) is run on the cleaned frames
+with ``configs/gate/terrain_alignment.yaml``) is run on the artifact-corrected frames
 with each path. Its shifts are scored against the record's terrain
 displacement by ``score_front_ends._shift_error``, the measure the front
 end's residual writer logs; ``rms`` (mean removed) under

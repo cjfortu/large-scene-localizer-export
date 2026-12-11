@@ -30,7 +30,7 @@ path above. ``registered_residual`` takes them from
 the target groups, and the breakdown of missed targets by stage are unchanged. The keys of
 that breakdown keep their names so the two runs read side by side: with that
 region-proposal method,
-``gate_miss`` counts groups none of whose chips was proposed (no proposal),
+``gate_miss`` counts groups none of whose chips was proposed (missed at the proposal step),
 and ``stage2_reject`` counts groups with a proposed chip that the classifier
 scored negative on every proposed chip. ``meta.proposer`` and ``meta.loss_classes``
 record this.

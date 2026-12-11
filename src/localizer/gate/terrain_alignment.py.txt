@@ -30,10 +30,10 @@ Two steps:
 All shifts are measured on the frames passed through a 3 x 3 median per
 frame (``spike_filtered``): a hot pixel is fixed on the sensor and would
 otherwise be a pattern of no travel at all, and the shifts then come out the
-same whether or not the frames were cleaned first.
+same whether or not the frames were artifact-corrected first.
 
-1. Seed. The first template is the median over time of the frames as they
-   come, with no shift: the image of the hypothesis that nothing travels.
+1. Seed. The first template is the median over time of the unregistered
+   frames, with no shift: the image of the hypothesis that nothing travels.
    The terrain, which travels least, is the sharpest pattern in it, and a
    cloud that moves is smeared. Each coarse tile of each frame is compared
    with the same tile of the template by coherence-weighted phase
@@ -265,7 +265,7 @@ def spike_filtered(volume: np.ndarray, size_px: int) -> np.ndarray:
     PSF. The same filter on every frame does not move a texture, so the
     shifts measured on the filtered frames are the frames' own; and the
     filter makes them the same on frames whether or not their spikes were
-    cleaned first (brief_0013 section 15.3, step 2).
+    artifact-corrected first (brief_0013 section 15.3, step 2).
 
     Args:
         volume: Frames ``(T, H, W)``, counts, float64.
@@ -674,8 +674,8 @@ def seed_shifts(volume: np.ndarray, config: TerrainAlignmentConfig,
     Against the reference frame, tiles near the reference in time that show
     a cloud see the same cloud in the reference, and under a bright cloud
     the terrain shows in no tile. Against a template in which moving cloud
-    is smeared or taken out (the median over time of the frames as they
-    come, or registered by a first seed), the terrain correlates in every
+    is smeared or taken out (the median over time of the frames, unregistered
+    or registered by a first seed), the terrain correlates in every
     frame. Of the motions each frame's tiles show, the one on the scene's
     track of least travel is kept (``least_travel_consensus``).
 
@@ -846,8 +846,8 @@ def estimate_terrain_shifts(volume: np.ndarray, config: TerrainAlignmentConfig) 
     """One sub-pixel shift per frame that follows the terrain under cloud.
 
     The shifts are measured on ``spike_filtered`` frames. Step 1
-    (``seed_shifts`` by least travel against the median of the frames as
-    they come, then against the median of the frames registered by that first
+    (``seed_shifts`` by least travel against the median of the unregistered
+    frames, then against the median of the frames registered by that first
     seed), then ``config.n_iterations`` refinement passes (module
     docstring). Each pass registers the frames at the current shifts, forms
     the median template, measures every fine tile's remaining shift by

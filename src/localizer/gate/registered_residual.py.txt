@@ -20,7 +20,7 @@ Steps, for a binary scene volume of axis order ``(T, H, W)``:
    a canvas in background coordinates without interpolation.
 3. The background estimate at a canvas pixel is the minimum (logical AND) of
    the frames that saw it. Frames are ``background OR movers``, so the AND can
-   be too lit (a mover sat on the pixel in every sighting) but never too dark.
+   be too lit (a mover sat on the pixel in every observation) but never too dark.
 4. A voxel is a background-subtracted voxel if it is lit, its canvas pixel is dark in the estimate,
    and the canvas pixel was seen in at least ``min_valid_frames`` frames.
 
@@ -59,7 +59,7 @@ class RegisteredResidualConfig:
             each axis, in pixels per frame. The search covers
             ``(2 * max_shift_px + 1) ** 2`` integer candidates.
         min_valid_frames: A canvas pixel seen in fewer frames than this is
-            not scored and produces no residual, in frames.
+            not scored and produces no background-subtracted voxel, in frames.
         tie_margin: A frame pair is near-tied when the second-best candidate's
             mismatch fraction is within this margin of the best one. A
             fraction of the overlap area in ``[0, 1)``; 0 flags exact ties
@@ -425,8 +425,8 @@ def background_estimate(frames: np.ndarray, origins: np.ndarray,
 
     Returns:
         ``(background_lit, n_observed)``: ``(Hc, Wc)`` bool, lit where every
-        sighting was lit (also True where nothing saw the pixel), and
-        ``(Hc, Wc)`` int64 count of sightings.
+        observation was lit (also True where nothing saw the pixel), and
+        ``(Hc, Wc)`` int64 count of observations.
     """
     t, h, w = frames.shape
     hc, wc = canvas_hw
@@ -455,7 +455,7 @@ def registered_residual(volume: np.ndarray, config: RegisteredResidualConfig) ->
     cum = cumulative_shifts(pair.shifts)
     origins, canvas_hw = canvas_origins(cum, h, w)
     bg_lit, n_obs = background_estimate(frames, origins, canvas_hw)
-    # Gather the background estimate and the sighting count back to scene
+    # Gather the background estimate and the observation count back to scene
     # coordinates: voxel (t, y, x) reads canvas pixel origin[t] + (y, x).
     _, rows, cols = _canvas_index(origins, h, w)
     scored = n_obs[rows, cols] >= config.min_valid_frames      # (T, H, W)
@@ -612,7 +612,7 @@ def aggregate_scenes(scenes: list[dict], k_sweep: tuple[int, ...]) -> dict:
     ``scripts/gate/rescore_percell.py``: scene-level recall (present scenes with a
     cell both ground-truth positive and predicted positive), per-cell recall over present
     scenes, predicted-positive cells on absent scenes, and predicted-positive
-    non-target cells on present scenes.
+    unoccupied scoring cells on present scenes.
 
     Args:
         scenes: Records from ``score_scene``, in val-split order.

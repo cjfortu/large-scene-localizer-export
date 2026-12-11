@@ -105,7 +105,7 @@ sensor. The followed target is drawn among the targets that reach the ground-tru
 target-absent scene is target-following at the same rate, following a target drawn and then left out, so
 moving terrain does not mean "a target is here".
 
-**Ground truth and label.** A voxel is ground truth (255 in the mask) where one target's own light, after
+**Ground truth and label.** A voxel is ground truth (255 in the mask) where one target's own rendered signal, after
 cloud, PSF and pixel and before noise, is at least 1.0 read-noise sigma. A scene is absent
 (label 0, no targets) when `idx % 4 == 3`.
 
@@ -361,7 +361,7 @@ different speed. The ground-truth mask marks target pixels in every frame (255 o
 Target placement (`target_sampler: grf_cluster`, the multi-target sets):
 
 1. Scene `idx` is target-absent iff `idx % 4 == 3` (`grf_absent_modulo: 4`),
-   so 25% of scenes are empty.
+   so 25% of scenes are target-absent.
 2. The scene is cut into sampler cells of `chip_size` px (the config calls them chips;
    they are not the chips of the layered sets). A per-scene fraction
    `u ~ Beta(2, 5)`, rescaled to `[1/10, 2/3]`, sets how many sampler cells `k`

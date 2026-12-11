@@ -2,8 +2,8 @@
 
 Words this page uses in a project sense (stage, chip, target and group, target-present
 and target-absent, smoke test) are defined where first used and collected in
-[the glossary](glossary.md). A cell on this page is a cell of the grid Stage 1 is scored on
-(below), not the cell of the chip grid the glossary describes. A stage is one model or
+[the glossary](glossary.md). A cell on this page is a 64 px scoring cell of the 8 x 8 grid Stage 1 is scored on
+(below), not the 128 px cell of the cell grid the glossary describes. A stage is one model or
 non-learned step of the detection cascade;
 Stage 1 is its region-proposal model (the record's "gate"), and the package
 `localizer.gate` keeps that name. A target on this page is a group: a 3D connected
@@ -41,7 +41,10 @@ stem and one bidirectional temporal Mamba block, ending in a 1x1x1 head that
 outputs one logit per 2 frames x 4 x 4 px. Thresholded at 0.5, its output
 decides which 128 x 128 px chips go to the classifier. Shapes and the chip
 rule are in `docs/architecture.md`. Internally this is "v0.10 Arm A", the
-recipe without weight EMA or a learning-rate floor.
+recipe without weight EMA, whose scheduler cuts the learning rate by a
+factor of 0.5 at each reduction. B1 adds weight EMA; B2 adds weight EMA and
+cuts the learning rate by a factor of 0.25 at each reduction (the v0.10
+spec's "LR floor"; `min_lr` stays 0, so no floor is set).
 
 ## What it was trained on
 
@@ -78,15 +81,15 @@ All on the 300-scene val split of `multi_target_swarm_512x512x64`, threshold
 0.5, scored on the 8 x 8 grid of 64 x 64 px cells (time-collapsed). A cell is
 predicted positive when at least k Stage 1 voxels in it are positive.
 
-| k | per-cell recall (target cells predicted positive) | absent scenes: cells predicted positive of 64, mean / p50 / p95 | present scenes: non-target cells predicted positive, mean | scene-level recall (the record's "caught rate": present scenes with >= 1 target cell predicted positive) |
+| k | per-cell recall (occupied scoring cells predicted positive) | absent scenes: cells predicted positive of 64, mean / p50 / p95 | present scenes: unoccupied scoring cells predicted positive, mean | scene-level recall (the record's "caught rate": present scenes with >= 1 occupied scoring cell predicted positive) |
 |---|---|---|---|---|
 | 1 | 0.9485 | 25.76 (40.2%) / 0 / 64 | 20.27 | 1.000 |
 | 2 | 0.9456 | 25.68 (40.1%) / 0 / 64 | 20.18 | 0.995 |
 | 4 | 0.9413 | 25.33 (39.6%) / 0 / 64 | 19.84 | 0.995 |
 | 8 | 0.9250 | 25.02 (39.1%) / 0 / 64 | 19.48 | 0.995 |
 
-Read this as: Stage 1 detects target cells (about 95%), but its false
-positives are **bimodal per scene**: on more than half of empty scenes it
+Read this as: Stage 1 detects occupied scoring cells (about 95%), but its false
+positives are **bimodal per scene**: on more than half of target-absent scenes it
 predicts no cell positive, and on the worst ones it predicts the whole grid
 positive. Raising k barely changes either axis, so a high false-positive rate
 on a scene is solid in time, not scattered single voxels.
@@ -140,7 +143,7 @@ documents/notes/validation_2026_11_05_export.md section 2. -->
 ## What is known to be wrong with it
 
 1. **Weak per-cell precision.** About 40% of cells predicted positive on the
-   average empty scene (p95: all 64). Harmless at the system level today because the
+   average target-absent scene (p95: all 64). Harmless at the system level today because the
    classifier rejects it, but it means Stage 1 does little filtering on bad
    scenes and the classifier carries the precision.
 2. **Border-ring false positives.** About 45% of the absent-scene false
@@ -148,13 +151,21 @@ documents/notes/validation_2026_11_05_export.md section 2. -->
    fix it in a controlled test (it raised the positive rate; see `docs/history.md`,
    precision ladder). An optional fix, low priority while the classifier
    absorbs it.
-3. **Seed-dependent convergence to two distinct solutions.** The same config,
+3. **Convergence to one of two distinct solutions.** The same config,
    node and software environment (internally "L0") converged to the other
    solution: per-cell miss rate 28.4%
    with absent cells predicted positive 15.3%, against this checkpoint's 5.2% / 40.2%.
-   The trigger is seed or GPU (Mamba kernel) non-determinism; it is
-   unidentified. A retrain of this config is not guaranteed to land where
-   this checkpoint did. Multi-seed any retrain on hard (binary) labels.
+   Both runs used seed 0 and, by the record, started from the same
+   initial weights with the same sample order, so the seed is not the
+   cause. Stage 1 training on the GPU is not bit-reproducible: two
+   identical runs first differ in the step-1 backward pass. With torch's
+   deterministic settings on, the source that remains is the Mamba
+   selective-scan backward kernel; this was measured over the first 300
+   steps, on one node (`docs/results.md`, section 7.2). How often each of
+   the two solutions is reached has not been measured, and no run has
+   shown that this drift is what separates them. A retrain of this config
+   is not guaranteed to land where this checkpoint did. Multi-seed any
+   retrain on hard (binary) labels.
 4. **The validation metrics in the training log are loose.** `cluster_recall` and
    `recall@K` credit a proposal landing near a target among the top K, which
    is near-trivial once Stage 1 predicts positive at all, and `abs_pos_frac` is a voxel
@@ -207,7 +218,7 @@ lsl-train-gate --config configs/gate/A_stem2_bs1.yaml 2>&1 | tee gate_train.log
   recall 1.0 (rescore); group-level recall 0.9486 (3930 / 4143), Stage 1 misses 27,
   with the classifier. Logged at selection: `cluster_recall` 0.851,
   `abs_pos_frac` 0.1346.
-- Seed-dependent convergence (item 3 above): train at least 3 seeds (`--seed`) and select
+- Convergence to one of two distinct solutions (item 3 above): train at least 3 seeds (`--seed`) and select
   on per-target recall with the classifier. `models/best_gate_model.pth` is
   written only from epoch 30 on, when the absent-scene criterion is met.
 - Score your checkpoint:

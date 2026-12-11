@@ -106,8 +106,8 @@ def written(scene, tmp_path_factory):
 
 
 def test_pointing_only_runs_the_pointing_way_alone(written):
-    """No measured, frozen, lined or exact variant in the scene's record; the non-learned baselines and the two
-    variants are there."""
+    """No measured, frozen, ``A*_lined`` (suffix ``_lined``), or oracle-alignment variant in the scene's record; the non-learned
+    baselines and the two variants are there."""
     r, _, _ = written
     assert r["mode"] == "tracked"
     assert set(r["arms"]) == {"R0", "R1", "R2", "R2p", "A1", "A3"}

@@ -862,7 +862,7 @@ def _set_seeds(seed: int) -> None:
 
 @dataclass
 class RunParts:
-    """The pieces of a run, built once: model, loss weight, optimizer, scheduler, datasets, device.
+    """The parts of a run, built once: model, loss weight, optimizer, scheduler, datasets, device.
 
     ``scheduler`` is None under the exponential decay, whose rate
     ``set_epoch_rate`` writes from the interval alone. ``draws`` is the stream's draw list under

@@ -1,4 +1,4 @@
-"""Tests for the hot-pixel and cosmic-ray hit cleaner (localizer.gate.sensor_artifacts).
+"""Tests for the artifact correction of hot pixels and cosmic-ray hits (localizer.gate.sensor_artifacts).
 
 Scenes are small and built here from sensor facts only: white read noise, a
 flat level, single-pixel spikes, points through the pixel-integrated PSF, and
@@ -256,7 +256,7 @@ def test_white_noise_flag_rate_at_lowered_thresholds() -> None:
 
 
 def test_white_noise_flag_rate_shipped_config() -> None:
-    """Pure white noise is flagged at or below the excess test's one-sided tail.
+    """Pure white noise is classified as an artifact at or below the excess test's one-sided tail.
 
     Either test alone bounds the joint rate. The excess test is a 5 sigma
     cut on E, whose sigma is sqrt(1 + pi / 40) = 1.039 read-noise sigma, so
@@ -293,7 +293,7 @@ def test_fast_path_matches_full_test() -> None:
 
 
 # ---------------------------------------------------------------------------
-# Light is not flagged
+# Light is not classified as an artifact
 # ---------------------------------------------------------------------------
 
 _OFFSETS = np.linspace(-0.5, 0.5, 11)
@@ -311,7 +311,7 @@ def _point_stack(h: int, w: int) -> np.ndarray:
 
 
 def test_psf_point_never_flagged_noise_free() -> None:
-    """A noise-free PSF point is never flagged, at any offset and peak.
+    """A noise-free PSF point is never classified as an artifact, at any offset and peak.
 
     Peaks from 3 to 1e4 read-noise sigma, 11 x 11 offsets over the pixel.
     Before noise S >= 0.23 E at every pixel for an isolated point, so the
@@ -321,7 +321,7 @@ def test_psf_point_never_flagged_noise_free() -> None:
 
 
 def test_psf_point_near_edges_never_flagged_noise_free() -> None:
-    """Points near and beyond the frame edges are not flagged outside the corner blocks.
+    """Points near and beyond the frame edges are not classified as artifacts outside the corner blocks.
 
     Points of peak 1e4 sigma placed from 3 px outside to 4 px inside an edge,
     along rows and columns, on a 24 x 24 frame. The edge rule (neighbours
@@ -342,7 +342,7 @@ def test_psf_point_near_edges_never_flagged_noise_free() -> None:
 
 
 def test_psf_point_on_textured_background_with_noise() -> None:
-    """PSF points on a light texture with read noise are flagged at noise rates only.
+    """PSF points on a light texture with read noise are classified as artifacts at noise rates only.
 
     Each of the 605 frames (5 peaks x 11 x 11 offsets, 64 x 64 px) has its own
     texture (std 4 read-noise sigma) plus white noise. Allowed: at most 2
@@ -471,10 +471,10 @@ def test_faint_hot_pixel_found_in_time_mean() -> None:
 
 
 def test_edge_and_corner_spikes() -> None:
-    """Spikes on every edge and in every corner are flagged and do not raise.
+    """Spikes on every edge and in every corner are classified as artifacts and do not raise.
 
     One 40-sigma spike per position in a 64 x 64 frame of noise; each is the
-    only spike in its frame. Exact: all 8 are flagged and nothing else.
+    only spike in its frame. Exact: all 8 are classified as artifacts and nothing else.
     """
     rng = np.random.default_rng(61)
     spots = [(0, 30), (63, 10), (20, 0), (45, 63), (0, 0), (0, 63), (63, 0), (63, 63)]
@@ -601,7 +601,7 @@ def test_still_sharp_texture_gives_no_false_hot_pixels() -> None:
     sigma, the sharpest light ``_texture`` makes) plus noise. The plain
     test on the time mean passes over a hundred texture pixels for hot
     pixels (measured 159), which shows the scene tests the property; the
-    cleaner, whose time-mean test is floored at the image's own spread of
+    artifact correction, whose time-mean test is floored at the image's own spread of
     the shape statistic, passes none. The price, on this texture, is that a
     hot pixel of 6 read-noise sigma a frame is no longer found in the time
     mean (handoff, Known limitations); bright ones are still found frame by
@@ -622,7 +622,7 @@ def test_scene_spread_only_raises_the_bar() -> None:
     On a sharp texture of 8 sigma with two spikes the pixels classified with the
     floor are a subset of those classified without it. On flat noise the
     spread equals the read-noise value to within the MAD's sampling error,
-    so a 30 sigma hot pixel and a 40 sigma hit are flagged by both.
+    so a 30 sigma hot pixel and a 40 sigma hit are classified as artifacts by both.
     """
     rng = np.random.default_rng(71)
     v = LEVEL + _texture(rng, (96, 96), 8 * SIGMA)[None] + rng.normal(0.0, SIGMA, (4, 96, 96))

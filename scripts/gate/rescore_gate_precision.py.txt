@@ -14,7 +14,7 @@ Reports, native and full-res:
   mean_proposals_present, recall@<secondary_k>.
 
 Use at patch=128 to reproduce a run's logged (patch-128) metrics
-(plumbing regression guard); at patch=16 (128² rung) to read the
+(plumbing regression guard); at patch=16 (128² step) to read the
 1/8-of-field precision of Stage 1 the Phase 2 verdict anchors on (the full-res
 column is the faithful 1/8 estimate).
 """

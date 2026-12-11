@@ -1,4 +1,4 @@
-"""The stand-in end-to-end run's own pieces (``scripts/data/walk_stand_in.py``, brief_0019 section 4.3).
+"""The stand-in end-to-end run's own parts (``scripts/data/walk_stand_in.py``, brief_0019 section 4.3).
 
 The end-to-end run executes real scripts on real scenes, which the CPU
 suite cannot do in seconds; these tests hold what the end-to-end run

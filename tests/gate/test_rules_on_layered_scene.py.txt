@@ -7,7 +7,7 @@ switched off, so that spec section 6's "the median over time returns a
 zero-mean residual both ways, and the lined-up way recovers the recorded
 terrain displacement within a stated tolerance, episodes included" is shown
 on the dataset's own renderer, with the recorded terrain motion as the
-known shifts. "Both ways" is with the frames as they come (no shift) and
+known shifts. "Both ways" is with the frames unregistered (no shift) and
 with each frame registered by the measured global sub-pixel shift.
 """
 

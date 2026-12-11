@@ -54,7 +54,7 @@ def test_items_input_truth_valid_aligned(tmp_path):
         if arm == "raw":
             np.testing.assert_array_equal(it["input"][0], cd.raw_input(counts, 16.0))
             assert it["valid"].all()
-        # Ground-truth voxels sit where the fixture put the target's light: the input is
+        # Ground-truth voxels sit where the fixture put the target's signal: the input is
         # brighter there by construction, so a shifted ground truth would fail this.
         on = it["input"][0][(mask > 0) & it["valid"][0]]
         off = it["input"][0][(mask == 0) & it["valid"][0]]

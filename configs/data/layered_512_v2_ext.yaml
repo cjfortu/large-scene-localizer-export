@@ -79,9 +79,9 @@ sensor:
   psf_fwhm_choices_px: [2.0]
 
 # What is left of the terrain's motion (spec R1, D5, section 4; the third
-# preview, approved by the owner 2026-11-23). The sensor carries truth about
-# its own state, so frames arrive corrected for most of the motion over the
-# ground; the drift, the steady jitter and the episodes are what remains.
+# preview, approved by the owner 2026-11-23). The sensor has its own navigation
+# data, exact in these scenes, so frames arrive corrected for most of the motion
+# over the ground; the drift, the steady jitter and the episodes are what remains.
 # Terrain and cloud share the jitter.
 motion:
   # Constant drift of the terrain, U per scene, uniform direction, px/frame.

@@ -1,4 +1,4 @@
-"""The beside-a-track reading of the track-before-detect (track integration) scorer (spec_0004 section 7 item 1 and section 10).
+"""Track-aware matching in the track-before-detect (track integration) scorer (spec_0004 section 7 item 1 and section 10).
 
 A false positive is beside a track when its own path, in some other frame
 its sum used, passes within the match radius of a target's recorded position
@@ -8,7 +8,7 @@ score whose candidate detections and paths are placed by hand, through
 ``mark_scoring.score_marks``'s ``set_apart`` and the scorer's own
 ``_set_apart_fn`` and ``_score_result``; and the histogram arithmetic
 (``subtract_histograms``) and ``score_marks`` without ``set_apart`` (WS3's
-reading, unchanged).
+matching rule, unchanged).
 
 Every expected count is worked out in the docstring beside it; detection
 scores sit 0.05 inside their bins of 0.1 so that no expectation depends on how 0.1
@@ -120,7 +120,7 @@ def test_beside_a_track_is_set_apart_under_track_aware_and_counted_under_strict(
 
 
 def test_scorer_record_holds_both_readings():
-    """``_score_result`` on the hand-made case writes the strict and set-apart histograms; ``_reading_hist`` gives each reading.
+    """``_score_result`` on the hand-made case writes the strict and set-apart histograms; ``_reading_hist`` gives each matching rule's histogram.
 
     Pooled over kinds: strict bins 10, 20, 30 (one each); track-aware 10
     and 20. Four candidate detections, the target-frame counted and valued 6.05, no
@@ -146,7 +146,7 @@ def test_scorer_record_holds_both_readings():
 
 
 def test_no_sum_sets_nothing_apart():
-    """For N each candidate detection's path is its own voxel, so no other frame is used and the two readings are equal (section 7 item 1)."""
+    """For N each candidate detection's path is its own voxel, so no other frame is used and the two matching rules give equal results (section 7 item 1)."""
     res = ti.no_sum(_hand_made().score, FLOOR, PEAK_R)
     m = _marks(res, set_apart=_scorer()._set_apart_fn(res, _near()))
     assert all(m.hist_set_apart[k][0].size == 0 for k in ms.MARK_KINDS)
@@ -229,13 +229,13 @@ def test_score_marks_without_set_apart_is_ws3s():
 
 
 def test_pick_in_the_scorer_follows_the_stage_rule():
-    """``get_record`` of ``pick`` takes A1's record when neither reading passes its limit and A3's otherwise;
+    """``get_record`` of ``pick`` takes A1's record when neither statistic passes its limit and A3's otherwise;
     the input-selection table's limits and keys.
 
     Hand-made scene records holding only what ``get_record`` reads. The
     limits tried are the config's pair, each tried value with the config's
     other limit, and each alone (the other set to ``PICK_OFF``), with no
-    repeat; a reading set aside is keyed ``off``.
+    repeat; a statistic set aside is keyed ``off``.
     """
     sti = _scorer()
     cfg = ti.load_config(REPO / "configs" / "gate" / "track_integration.yaml")

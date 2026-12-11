@@ -105,7 +105,7 @@ in several places, the scene set itself again.
   The one-chip cutter's default source folder is `<data_root>/<source_dataset>`, so the
   folder is named as the dataset.
 - **One size for the set.** Every scene has the same `T`, `H`, `W`: a batch stacks chips,
-  and the chip grid and the model are set once per run.
+  and the cell grid and the model are set once per run.
 - `dataset_metadata.json` and `SHA256SUMS`, which the generated layered sets carry, are
   read by no step of the path. A set may leave them out.
 
@@ -195,7 +195,7 @@ is not zero and its `followed_target` is -1.
 | `pointing.record` | equal, element for element, to the record's `los_displacement_px` | raises (`score_pointed_front_ends.py:139`) |
 | `pointing.reach` | after the whole-pixel shifts, every frame shares at least one seed tile of ground, `coarse_tile_px` = 64 px on each side | raises (`common_ground`, `terrain_alignment.tile_grid`) |
 | `pointing.mode` | zero in a `ground_stabilized` scene, moving in a `tracked` one | not checked: the front end uses the path whatever `mode` says (the checker warns) |
-| sign, units, axes | as above | relied on: a path of the wrong sign, in other units, or with its columns swapped runs and lines the frames up wrongly |
+| sign, units, axes | as above | relied on: a path of the wrong sign, in other units, or with its columns swapped runs and registers the frames wrongly |
 
 **A worked example.** `T = 4`, the line of sight follows a target that moves down one
 row a frame over the ground:
@@ -282,7 +282,7 @@ cosmic-ray hits (one pixel bright in one frame, a sensor artifact). Positions ar
 | `config_json` | unicode scalar, a JSON object with `dataset` (str) and `image_size` (`[H, W]`) | `layered_chips.cut_chip` and `cut_training_chips._scene_dataset` (`dataset`, raise on a mismatch); `score_chips.scene_shape_of` (`image_size`) | fails without `dataset`. Without `image_size` the scorer assumes a 512 x 512 scene (`--scene-px`), which misplaces its edge margin on a scene of another size (`record.image_size`) |
 | `read_noise_counts` | float scalar, counts | `score_chips._chip_head`: raises unless equal to `configs/gate/front_end_arms.yaml` | the sensor's read noise (section 6.4) |
 | `target_pos_image` | float `(N, T, 2)` px | `layered_chips.chip_record`; scorer (`score_front_ends._truth`) | essential: the scorer counts a detection as a true positive only within `--match-radius-px` 2.0 px of it. A ground-truth voxel must lie within 4.0 px of its target's position (`record.truth_position`; the generator's largest is 2.41 px over the 225 target-present scenes among scenes 0 to 299 of `layered_v2_512x512x64`, a measurement stated in the comment of `configs/data/scene_contract.yaml` and kept in no result file) |
-| `truth_t`, `truth_y`, `truth_x`, `truth_target` | int `(M,)` each | `layered_chips.followed_target_cell` and `chip_record`; scorer (`_truth`: a target-frame is visible when the list holds it) | essential. One entry per (target, voxel) where that target's own light reaches the ground-truth threshold; a voxel two targets share is listed for each. Their union must be the mask's nonzero voxels (`mask.truth_list`), inside the scene (`record.truth`), empty exactly when the label is 0 (`record.label`) |
+| `truth_t`, `truth_y`, `truth_x`, `truth_target` | int `(M,)` each | `layered_chips.followed_target_cell` and `chip_record`; scorer (`_truth`: a target-frame is visible when the list holds it) | essential. One entry per (target, voxel) where that target's own rendered signal reaches the ground-truth threshold; a voxel two targets share is listed for each. Their union must be the mask's nonzero voxels (`mask.truth_list`), inside the scene (`record.truth`), empty exactly when the label is 0 (`record.label`) |
 | `target_peak_sigma` | float `(N,)`, read-noise sigma | scorer (`_truth`: a target-frame's peak signal is peak x transmittance) | the peak-signal breakdown only. Unknown: NaN, which falls in no peak-signal bin (`record.light`, a warning) |
 | `target_transmittance` | float `(N, T)`, 0 to 1 | scorer, as above | the peak-signal breakdown only. Unknown: 1.0 |
 | `target_mean_speed` | float `(N,)` px/frame | read by `score_front_ends._truth`; the chip scorer does not use it | nothing on this path. Write the injected speed |
@@ -307,7 +307,7 @@ should equal the file name's (`record.name`, a warning only).
 - **T >= 16.** `min_template_frames: 16` in `configs/gate/terrain_alignment.yaml` raises
   below it (`terrain_alignment.py:867`); `min_valid_frames: 16` in
   `configs/gate/registered_median.yaml` leaves method variant A1 without a residual below it.
-- **The scene is square and the chip grid tiles it.** `cells_per_side * chip_px` must
+- **The scene is square and the cell grid tiles it.** `cells_per_side * chip_px` must
   equal `H` and `W`: checked, `layered_chips.check_grid` raises.
 - **H and W hold one alignment seed tile**, `coarse_tile_px: 64`: checked,
   `terrain_alignment.tile_grid` raises.
@@ -332,7 +332,7 @@ should equal the file name's (`record.name`, a warning only).
 
 - uint8, 0 or 255, the volume's shape: relied on, any nonzero value is ground truth (section 3).
 - It must agree with the record's ground-truth list: relied on (section 3, `mask.truth_list`).
-- In the generator a voxel is ground truth where one target's own light, after cloud, PSF and
+- In the generator a voxel is ground truth where one target's own rendered signal, after cloud, PSF and
   pixel and before noise, is at least `truth_threshold_sigma: 1.0` read-noise sigma
   (`configs/data/layered_512_v2.yaml`). An injection decides its own rule; it is what the
   model learns to detect.
@@ -471,7 +471,7 @@ python scripts/data/check_scene_set.py --data-dir <data_root>/<set> [--indices 0
 
 The checker reads the contract's values from the configs the path reads, as
 `configs/data/scene_contract.yaml` names them: `T` and `H x W` from the generator config,
-the chip grid from `configs/data/layered_128_v2.yaml`, the seed tile, the fewest frames
+the cell grid from `configs/data/layered_128_v2.yaml`, the seed tile, the fewest frames
 and the reference frame from the alignment and median configs, and the read noise from
 `configs/gate/front_end_arms.yaml`. Each flag replaces one. It opens every file
 read-only, reads `.npy` headers through a memory map, loads records and pointing files
@@ -485,7 +485,7 @@ anything a later step raises on or reads into a wrong number; a `WARN` loses a b
 or a diagnostic, or departs from a convention no step reads. The exit status is 1 when
 anything fails, else 0. Set-level checks: the layout and names, the indices, the
 dataset name, whether the contract's own size can pass the model, the alignment and the
-chip grid (`set.frames`, `set.size`), and whether every config of section 6.4 holds the
+cell grid (`set.frames`, `set.size`), and whether every config of section 6.4 holds the
 contract's read noise (`set.read_noise_configs`).
 
 On scenes 0 to 99 of `layered_v2_512x512x64` it reported 100 scenes clean, exit 0, in

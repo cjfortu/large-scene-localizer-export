@@ -25,7 +25,7 @@ Two levels:
 What the contract holds is read from the configs the path itself reads
 (``configs/data/scene_contract.yaml`` names them), so the checker and the
 path cannot drift apart: the frame count and scene size from the generator
-config, the chip grid from the chip config, the alignment's tile and
+config, the cell grid from the chip config, the alignment's tile and
 reference frame, the median's fewest frames, and the read noise from the
 front end's config. Each can be replaced on the command line.
 
@@ -106,7 +106,7 @@ ITEMS: dict[str, str] = {
     "set.orphan": "every file belongs to a scene that has a record",
     "set.dataset": "one dataset name for the set",
     "set.frames": "the frame count T",
-    "set.size": "the scene size H x W and the chip grid",
+    "set.size": "the scene size H x W and the cell grid",
     "set.read_noise_configs": "one read noise in every config",
     "file.volume": "the volume file data_all/vid{idx}_{label}.npy",
     "file.mask": "the mask file label_msk/vid{idx}_{label}_mask.npy",
@@ -393,7 +393,7 @@ def check_contract_config(c: Contract) -> list[dict]:
                                                 f"registered_median's min_valid_frames {c.min_valid_frames}"))
     side = c.cells_per_side * c.chip_px
     if c.height != c.width or c.height != side:
-        out.append(finding(FAIL, "set.size", f"scene {c.height} x {c.width} px is not the chip grid's "
+        out.append(finding(FAIL, "set.size", f"scene {c.height} x {c.width} px is not the cell grid's "
                                               f"{c.cells_per_side} x {c.chip_px} = {side} px square "
                                               f"(layered_chips.check_grid raises); pass a chip config whose grid "
                                               f"tiles the scene"))

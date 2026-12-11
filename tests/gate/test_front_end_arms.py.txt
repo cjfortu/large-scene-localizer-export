@@ -56,7 +56,7 @@ def _parts(seed: int = 0, n_t: int = 20, size: int = 96) -> tuple[np.ndarray, np
 
 
 def test_shipped_arm_table_is_the_briefs():
-    """A1 artifact-corrected, registered, median; A2 as the frames come, predictor 1/2; A3 to A5
+    """A1 artifact-corrected, registered, median; A2 uncorrected and unregistered, predictor 1/2; A3 to A5
     artifact-corrected, registered, predictor 1/2, 2/4, 4/8."""
     c = fe.load_config(CFG / "front_end_arms.yaml")
     rows = {a.name: (a.clean, a.line_up, a.removal, a.gaps) for a in c.arms}

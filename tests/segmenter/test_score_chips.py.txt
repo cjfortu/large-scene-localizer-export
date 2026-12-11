@@ -671,7 +671,7 @@ def _region_line(idx, label, s, tpos, qi, qt, src, kind, regions, arm=None, voxe
 
 
 def test_summarize_and_lead_tables_over_the_named_regions():
-    """A model and its baseline over ``ref_N_A3``, the model over ``a1_and_a3``; the lead order and the mean.
+    """A model and its baseline over ``ref_N_A3``, the model over ``a1_and_a3``; the order of the ``_lead.md`` tables and the mean.
 
     Two present chips, one source each run. Chip 0 is the hand chip (per-chip
     T_1 7.1, its target's 8.0 and 6.0: recall 1/2); chip 1 is ``_two_chips``'s

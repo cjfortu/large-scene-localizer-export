@@ -586,7 +586,7 @@ python scripts/segmenter/evaluate.py --config configs/segmenter/default.yaml \
 
 The defaults are the shipped checkpoints and `multi_target_swarm_512x512x64`; override
 with `--gate-ckpt LABEL=FILE` (repeatable), `--classifier-ckpt FILE`, `--dataset NAME`.
-The pipeline code assumes 512x512 scenes (a fixed 4 x 4 chip grid). The tolerances for
+The pipeline code assumes 512x512 scenes (a fixed 4 x 4 cell grid). The tolerances for
 "reproduced" are in `docs/results.md`, section 7. The last two checks need
 `swarm_128x128x64`, regenerated as `docs/data.md` describes (the segmenter check reads
 only indices 0 to 2499, the classifier check a 3,000-scene validation split drawn from
@@ -624,7 +624,7 @@ section 7):
 
 Before you train, know that:
 
-- **Stage 1:** the shipped recipe converges, by seed, to one of two distinct solutions; a
+- **Stage 1:** the shipped recipe converges to one of two distinct solutions; a
   retrain can land in the high-false-negative solution (high miss rate). Run at least 3
   seeds (`--seed`) and select on end-to-end recall (Stage 1 -> classifier),
   not the logged `cluster_recall` (`docs/limitations.md`, "Carried from the earlier package").

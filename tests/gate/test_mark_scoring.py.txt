@@ -107,7 +107,7 @@ def test_threshold_in_an_empty_stretch_and_pooling():
     """Bins 0 (3 false positives) and 20 (1 false positive) over 1 frame at k = 1: the lowest edge
     with at most one false positive at or above is bin 1.
 
-    Aggregating two histograms adds counts bin by bin.
+    Pooling two histograms adds counts bin by bin.
     """
     b, c = ms.pool_histograms([(np.array([0, 20]), np.array([2, 1])), (np.array([0]), np.array([1]))])
     np.testing.assert_array_equal(b, [0, 20])

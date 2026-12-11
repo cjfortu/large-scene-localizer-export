@@ -222,7 +222,7 @@ def test_two_layer_generator_scene_raw_and_cleaned_give_one_answer():
     RMS of each other (measured 0.0004): the spike filter takes the hot
     pixels and hits out of the measurement whether or not the artifact correction did.
     Index 1 of the small test config with two layers forced. On the first
-    eight such scenes raw and cleaned agree within 0.011 px on every one;
+    eight such scenes raw and artifact-corrected agree within 0.011 px on every one;
     at this frame size (16 seed tiles) three of the eight are lost on both
     and by the a4bcd39 component too (handoff_0007, Known limitations).
     """

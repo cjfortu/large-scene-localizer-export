@@ -2,8 +2,8 @@
 
 Runs ``localizer.gate.registered_residual`` over the val scenes of a dataset and
 writes the same ``per_k`` fields as ``scripts/gate/rescore_percell.py``
-(scene-level recall, per-cell recall, absent-scene and present non-target cells
-predicted positive, on an 8 x 8 grid of 64 px cells for a 512 x 512 scene), plus the
+(scene-level recall, per-cell recall, absent-scene and present unoccupied scoring
+cells predicted positive, on an 8 x 8 grid of 64 px cells for a 512 x 512 scene), plus the
 reading of the generator it tests: per-pair shifts and ties, absent-scene
 residual, voxel precision and recall, the share of ground-truth target groups with at
 least one voxel in the residual (``group_show_rate``), and the fractions
@@ -213,7 +213,7 @@ def main(argv: list[str] | None = None) -> int:
     k1 = agg["per_k"][str(pc.k_sweep[0])]
     print(f"sceneRecall={k1['caught_rate']:.4f} cellRecall={k1['per_cell_recall_strict']:.4f} "
           f"absentFlag mean={k1['absent_cells_flagged']['mean']:.3f} "
-          f"ground-truth cells={agg['present_truth_cells_total']} wall={wall:.1f} s", flush=True)
+          f"occupied cells={agg['present_truth_cells_total']} wall={wall:.1f} s", flush=True)
     return 0
 
 

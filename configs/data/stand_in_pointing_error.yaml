@@ -33,7 +33,7 @@ errors:
   # Jitter drawn anew each frame, independent normal per axis with this std: p(t) + e(t).
   jitter: [0.5, 2.0]      # px: within the refinement's reach; frame steps of several px
 
-# A scene's alignment lines the terrain up when the RMS of its error against the
+# A scene's alignment registers the terrain when the RMS of its error against the
 # recorded terrain displacement, mean removed (score_front_ends._shift_error "rms"),
 # is under this, px: the line between aligned and failed of the front end's record,
 # where a target-following scene "over 1 px" is a failure

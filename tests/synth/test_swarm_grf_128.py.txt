@@ -101,7 +101,7 @@ def _make_end_to_end_gen(out_root: Path) -> DataGenerator:
 
 
 def _chip_indices_for_positions(positions: np.ndarray) -> List[int]:
-    """Map (N, 2) [cx, cy] positions -> list of chip indices (row*N + col)."""
+    """Map (N, 2) [cx, cy] positions -> list of sampler grid cell indices (row*N + col)."""
     indices: List[int] = []
     for cx, cy in positions:
         chip_row = int(cy) // _CHIP_SIZE
@@ -117,7 +117,7 @@ def _chip_indices_for_positions(positions: np.ndarray) -> List[int]:
 def test_swarm_grf_128_n_distribution(tmp_path: Path) -> None:
     """Spec §6.1: 300-trial sweep. Verify realized N percentiles fall
     in the predicted ranges, every present scene has N >= 1, and
-    per-chip count stays in [1, 3]."""
+    per-grid-cell count stays in [1, 3]."""
     gen = _make_sampler_gen(tmp_path)
     n_trials = 300
 
@@ -135,7 +135,7 @@ def test_swarm_grf_128_n_distribution(tmp_path: Path) -> None:
         chip_indices = _chip_indices_for_positions(positions)
         _, counts = np.unique(chip_indices, return_counts=True)
         for m_c in counts:
-            # Targets in the same chip may overlap in pixel coordinates
+            # Targets in the same sampler grid cell may overlap in pixel coordinates
             # (§3.2.5); chip_indices counts distinct draws, which is what
             # we care about for the [lo, hi] clip check.
             assert 1 <= m_c <= 3, f"seed={seed}: per-chip count {m_c} out of [1, 3]"
@@ -206,10 +206,10 @@ def test_swarm_grf_128_field_contiguity(tmp_path: Path) -> None:
     """Spec §6.3: at 4x4 with typical k=3-4, the GRF contiguity signal
     is weaker than at v2's 8x8 with typical k=17. Test that the GRF
     sampler produces MORE contiguous chip occupancy than uniform-without-
-    replacement random chip selection at the same k (Mann-Whitney U).
+    replacement random sampler grid cell selection at the same k (Mann-Whitney U).
 
     Contiguity metric: number of 4-connected components of non-empty
-    chips in the 4x4 grid. Lower component count -> more contiguous.
+    sampler grid cells in the 4x4 grid. Lower component count -> more contiguous.
     Note: the metric is bounded below by 1 (when k >= 1) and is
     typically 1-3 on a 4x4 grid with k=3-4, so the test compares
     distributions rather than asserting an absolute threshold.
@@ -273,13 +273,13 @@ def test_swarm_grf_128_field_contiguity(tmp_path: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
-# 6.4 -- per-chip count vs GRF field value (gradient preservation)
+# 6.4 -- per-grid-cell count vs GRF field value (gradient preservation)
 # ---------------------------------------------------------------------------
 
 def test_swarm_grf_128_count_gradient(tmp_path: Path) -> None:
-    """Spec §6.4: per-chip target count tracks the GRF field value
+    """Spec §6.4: per-grid-cell target count tracks the GRF field value
     (linear-by-field-value mapping in _sample_grf_cluster_targets step D).
-    Spearman rho across all non-empty sampler grid cells aggregated across 300 scenes is
+    Spearman rho across all non-empty sampler grid cells, with the cells of all 300 scenes taken together, is
     positive and significant (rho > 0.3, p < 0.001).
 
     Reduced threshold vs v2 (rho > 0.5): count range [1, 3] gives less
@@ -346,7 +346,7 @@ def test_swarm_grf_128_mask_and_absent_parity(tmp_path: Path) -> None:
 
     The spec §6.5 calls out the exact-4-pixel-per-component property
     for the no-overlap case, but §3.2.5 explicitly allows independent
-    per-chip draws to overlap in pixel coordinates at frame 0. Partial
+    per-grid-cell draws to overlap in pixel coordinates at frame 0. Partial
     overlaps produce merged components of arbitrary pixel count, so
     the test asserts the overall pixel-count envelope rather than a
     per-component divisibility property -- mirroring v2 §6.5's
@@ -473,7 +473,7 @@ def test_swarm_backward_compat_v1_chip_aware(tmp_path: Path) -> None:
     """Spec §6.6(b): re-generate the v1 chip_aware 2-scene reference via
     the CLI and assert SHA256 hashes match the committed fixture at
     tests/data/swarm_chip_aware_compat_ref_hashes.json. Mirror of v2 §6.6
-    chip-aware sub-check -- the §4.1 zero-code-change invariant must
+    chip_aware sub-check -- the §4.1 zero-code-change invariant must
     hold for the chip_aware sampler too."""
     fixture_hashes_path = (
         _REPO_ROOT / "tests" / "data" / "swarm_chip_aware_compat_ref_hashes.json"

@@ -1,4 +1,4 @@
-"""Tests for the multi-target chip-aware swarm generator (spec §6).
+"""Tests for the multi-target swarm generator's chip_aware sampler (spec §6).
 
 Covers the five required tests from
 Specs/history/multi_target_swarm_1024x1024x64_dataset_spec.md §6:
@@ -29,7 +29,7 @@ from localizer.synth.swarm import DataGenerator, worker  # noqa: E402
 # ---------------------------------------------------------------------------
 
 def _make_test_gen(tmp_path: Path, n_circles: int = 2000) -> DataGenerator:
-    """Reduced-size chip-aware gen for fast tests (256², chip=64, 16 chips)."""
+    """Reduced-size chip_aware gen for fast tests (256^2, chip_size=64, 16 sampler grid cells)."""
     return DataGenerator(
         n_frames=64,
         n_circles=n_circles,
@@ -120,7 +120,7 @@ def test_swarm_chip_aware_n_distribution(tmp_path: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
-# 6.2 — Empty-chip fraction
+# 6.2 -- Fraction of empty sampler grid cells
 # ---------------------------------------------------------------------------
 
 def test_swarm_chip_aware_empty_fraction(tmp_path: Path) -> None:
@@ -140,7 +140,7 @@ def test_swarm_chip_aware_empty_fraction(tmp_path: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
-# 6.3 — Mask union (single small chip-aware scene)
+# 6.3 — Mask union (single small chip_aware scene)
 # ---------------------------------------------------------------------------
 
 def test_swarm_multi_target_mask_union(tmp_path: Path) -> None:

@@ -73,7 +73,7 @@ target-frames, per target, and is not affected.
 **Unmeasured.** Every pipeline number is at 512x512. The Stage 1 architecture runs at
 1024x1024 and was trained there in earlier rounds, but the shipped Stage 1 model was
 never evaluated end to end at that size, its inference memory and time there are unmeasured,
-the pipeline fixes the 512x512 chip grid (`NCHIP = 4`), and training the shipped Stage 1
+the pipeline fixes the cell grid of a 512x512 scene (`NCHIP = 4`), and training the shipped Stage 1
 architecture at 1024x1024 took 31.82 GiB of GPU memory in its one measurement (file in
 the originating project). Treat 1024x1024 as a system question: end-to-end recall with a
 classifier matched to the crops, and any Stage 1 model selected on end-to-end recall (Stage 1 -> classifier).
@@ -85,7 +85,7 @@ not bring Stage 1's per-cell miss rate under 1 percent with fewer than 25 percen
 absent cells predicted positive; the best was a 2.2 percent miss rate at 41.5 percent
 predicted positive (per-cell rescore of the ladder's runs L2 and L3, file in the
 originating project). The
-indicated lever is a full-resolution U-Net decoder carrying the cell-focal max-pool loss
+indicated intervention is a full-resolution U-Net decoder carrying the cell-focal max-pool loss
 and the head's bias initialization of `configs/gate/ladder_L3.yaml`. The stride-1 stem
 collapses after about epoch 3, for a reason not understood, so use early stopping. Stage 1
 training does not repeat itself from run to run ("Carried from the earlier package" below), so judge an
@@ -102,7 +102,7 @@ scene, the target the line of sight follows) to what the swarm sets hold. `docs/
 
 Stage 3's weak spots on the synthetic scenes are targets under two cloud layers, faint
 targets, and followed targets ("Stage 3's weak spots" below has what is known, what each
-lever gave, and what was not tried). The synthetic test chips (the record's "reserved"
+intervention gave, and what was not tried). The synthetic test chips (the record's "reserved"
 chips, indices 2400 to 2999) have been used for the
 shipped Stage 3 model: they were read once, with its weights and threshold frozen. Any further work on these weak spots
 starts with a new test set, generated with a seed or index range no model has seen,
@@ -316,16 +316,21 @@ has to do about it. In short:
 
 ## Carried from the earlier package, still true
 
-- **Stage 1 training converges to one of two distinct solutions, by seed.** Two runs of
+- **Stage 1 training converges to one of two distinct solutions.** Two runs of
   the shipped Stage 1 config on the same node and software converged to different ones: the shipped Stage 1 model misses 5.2
   percent of cells (per-cell recall 0.9485) and predicts positive 40.2 percent of absent
   cells (`percell_rescore_k1` in `checkpoints/gate_A_stem2_bs1_ep42.json`); its repeat run
   missed 28.4 percent and predicted positive 15.3 percent (file in the originating
-  project). The trigger, seed or GPU non-determinism in the Mamba kernels, is
-  unidentified. Run at least three seeds an experimental condition; the cell-focal loss
-  of L3 is less exposed.
+  project). Both runs used seed 0 and, by the record, started from the same initial
+  weights with the same sample order, so the seed is not the cause. Stage 1 training on
+  the GPU is not bit-reproducible: two identical runs first differ in the step-1 backward
+  pass. With torch's deterministic settings on, the source that remains is the Mamba
+  selective-scan backward kernel; this was measured over the first 300 steps, on one node
+  (`docs/results.md`, section 7.2). How often each of the two solutions is reached has
+  not been measured, and no run has shown that this drift is what separates them. Run at
+  least three seeds an experimental condition; the cell-focal loss of L3 is less exposed.
 - **Stage 1's false-positive rate is high on the border ring.** About 45 percent of the
-  shipped Stage 1 model's false-positive cells on empty scenes are the outer ring of its
+  shipped Stage 1 model's false-positive cells on target-absent scenes are the outer ring of its
   8 x 8 grid, an effect of zero padding and the stride-2 stem (file in the originating
   project). Replicate padding made it predict positive more, not less. A fix is optional while the
   classifier absorbs those false positives.

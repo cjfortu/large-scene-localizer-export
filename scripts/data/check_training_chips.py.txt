@@ -340,7 +340,7 @@ def counts_of(rows: list[dict]) -> dict:
     """The counts spec_0006 asks for (D7 check 6, exit criterion 3), from rows of ``chip_index.csv``.
 
     Returns:
-        Chips by block (A, and B whole and by sub-block), by label, by the
+        Chips by block (A, and B whole and by sub-range), by label, by the
         cell rule's branch (an empty chip of a present scene or of an absent
         one), by mode and by cloud-layer count, each split by label; the
         share of present chips of target-following scenes that hold the

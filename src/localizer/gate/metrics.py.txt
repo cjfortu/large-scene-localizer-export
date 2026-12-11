@@ -13,9 +13,9 @@ Owns:
   ``voxel_pr_present_scene`` / ``predicted_positive_count`` helpers.
 
 The Dice/IoU computations in ``SplitSegmentationAccumulator`` call
-the recovered segmenter's ``get_dice_batch_sum`` /
+the recovered notebook's segmentation network's ``get_dice_batch_sum`` /
 ``get_iou_batch_sum`` on single-scene tensors to keep the math
-bit-for-bit consistent with the segmenter; splitting by target
+bit-for-bit consistent with that network; splitting by target
 presence is the only new behavior.
 """
 
@@ -323,16 +323,19 @@ class DetectionEpochAccumulator:
     threshold: float = 0.5
     patch_h: int = 128
     patch_w: int = 128
-    # Phase 2 Section A: GRF-cluster-level recall. When
-    # ``cluster_chip_size`` is set (full-res chip size in input voxels:
+    # Phase 2 Section A: cluster recall. When
+    # ``cluster_chip_size`` is set (full-res sampler grid cell size in input voxels:
     # 32 at 128², 128 at 512²/1024²), each present scene's frame-0
-    # chip-occupancy mask is 4-connectivity-labeled into GRF clusters,
+    # occupancy mask of sampler grid cells is 4-connectivity-labeled into GRF clusters,
     # and a cluster counts as "covered" if any top-``cluster_recall_k``
     # proposal contains a target belonging to it (the dataset-spec CC
-    # test). This is the metric of the cluster-level recall verdict -- robust to the
-    # sub-chip-crop artifact that depresses per-component recall@K at the
-    # tight 1/8 rung (see the K1 @patch-16 characterization). ``None``
-    # disables it (native low-res accumulator, where the full-res chip
+    # test). This is the metric of the cluster recall verdict. One of a
+    # cluster's targets inside one of those proposals covers the whole cluster, so
+    # the metric does not drop when a proposal's patch crops a cluster and
+    # leaves some of its targets outside: the sub-chip-crop artifact that
+    # depresses per-component recall@K at the tight 1/8 patch-size step (see
+    # the K1 @patch-16 characterization). ``None``
+    # disables it (native low-res accumulator, where the full-res sampler
     # grid is degenerate).
     cluster_chip_size: int | None = None
 
@@ -356,15 +359,15 @@ class DetectionEpochAccumulator:
         # ``proposals_hit_total`` counts proposals that contain >=1 true
         # target (each proposal once, regardless of how many targets it
         # covers); ``distinct_targets_hit_total`` counts true targets covered
-        # by >=1 proposal. These give a multi-target-safe present-side
-        # precision that the slot-denominator ``precision@K`` cannot
+        # by >=1 proposal. These give a multi-target-safe precision on
+        # target-present scenes that the slot-denominator ``precision@K`` cannot
         # (numerator counts detected targets, one per target, denominator
         # counts proposal slots — they no longer cancel for N>1).
         self.proposals_hit_total: int = 0
         self.distinct_targets_hit_total: int = 0
-        # Phase 2 Section A cluster-level recall counters (present scenes,
+        # Phase 2 Section A cluster recall counters (present scenes,
         # only when cluster_chip_size is set). cluster_recall_k = max(ks)
-        # so the cluster-level recall check uses the same top-K horizon as the
+        # so the cluster recall check uses the same top-K horizon as the
         # secondary recall@K (e.g. 15).
         self.clusters_total: int = 0
         self.clusters_hit_total: int = 0
@@ -422,10 +425,12 @@ class DetectionEpochAccumulator:
             1 for tgt_hw in target_centroids
             if any(_proposal_contains_target(p, tgt_hw) for p in proposals)
         )
-        # Phase 2 Section A: GRF-cluster-level recall. A cluster
+        # Phase 2 Section A: cluster recall. A cluster
         # (4-conn group of occupied frame-0 chips) is covered if any of
         # the top-cluster_recall_k proposals contains a target assigned to
-        # it. Robust to the sub-chip-crop artifact in per-component recall.
+        # it. One covered target covers its cluster, so this count does not
+        # drop when a patch crops a cluster (the sub-chip-crop artifact that
+        # lowers per-component recall).
         if self.cluster_chip_size is not None:
             mnp = mask.detach().cpu().numpy()
             while mnp.ndim > 3:
@@ -530,8 +535,8 @@ class DetectionEpochAccumulator:
             self.proposals_present_total / self.distinct_targets_hit_total
             if self.distinct_targets_hit_total > 0 else float("nan")
         )
-        # Phase 2 Section A: GRF-cluster-level recall (the metric of the
-        # cluster-level recall verdict). NaN when cluster_chip_size disabled or no
+        # Phase 2 Section A: cluster recall (the metric of the
+        # cluster recall verdict). NaN when cluster_chip_size disabled or no
         # present clusters accumulated.
         out["cluster_recall"] = (
             self.clusters_hit_total / self.clusters_total
@@ -600,9 +605,9 @@ class SplitSegmentationAccumulator:
     Tracks per-target-presence Dice and IoU plus per-voxel precision
     and recall on target-present scenes and mean predicted-positive
     voxel count on target-absent scenes. The Dice/IoU computations
-    call the recovered segmenter's ``get_dice_batch_sum`` /
+    call the recovered notebook's segmentation network's ``get_dice_batch_sum`` /
     ``get_iou_batch_sum`` on single-scene tensors so the math stays
-    bit-for-bit consistent with the segmenter; the only new behavior
+    bit-for-bit consistent with that network; the only new behavior
     is the split-by-target-presence aggregation.
 
     Build one per epoch (train or val); call ``update`` once per

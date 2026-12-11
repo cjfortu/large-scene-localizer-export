@@ -90,7 +90,7 @@ in TF32. The logits differ slightly: [target-frame](glossary.md) logits by at mo
 
 The reference Mamba has the same parameter names and shapes as `mamba_ssm`'s
 `Mamba`, so every checkpoint loads in every tier. On the shipped Stage 1 model it
-gives the same [cell](glossary.md), chip and [group](glossary.md) decisions as the fused kernels (voxel
+gives the same 64 px [scoring-cell](glossary.md) (8 x 8 to a 512x512 scene; `docs/gate.md`), chip and [group](glossary.md) decisions as the fused kernels (voxel
 logits differ by at most 0.18 on logits up to about 1795). It is slower,
 and for training it needs far more GPU memory.
 

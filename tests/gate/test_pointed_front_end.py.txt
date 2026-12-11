@@ -60,7 +60,7 @@ def _travelling_scene(cloud: bool, seed: int = 5, n_t: int = 24, size: int = 256
     The pointing path is ``p(t) = (1.7 t, 25 sin(pi t / (T - 1)))`` px, so
     the terrain travels 39 px down and 25 px across and back over 24 frames,
     and each frame's content sits at ``D_t = -p(t) + j(t)`` with ``j``
-    uniform in [-1.5, 1.5] px per axis: the residual of the following,
+    uniform in [-1.5, 1.5] px per axis: the residual of the target-following pointing,
     which only the alignment can measure. Terrain and cloud are
     ``test_terrain_alignment._scene``'s (std 10 sigma at 2 px; the cloud an
     attenuating pattern with its own brighter texture, 18 percent of the
@@ -135,7 +135,7 @@ def test_path_in_front_holds_where_a_cloud_travels_less_than_the_terrain():
 
     0.05 px is ``test_terrain_alignment``'s bound under a cloud (measured
     here 0.013 px). Without the path, the frozen alignment keeps the motion
-    with the least travel in the frames as they arrive, which is the
+    with the least travel in the unregistered frames, which is the
     cloud's, and is off by more than 1 px (measured 10.1 px): the scene
     tests what the path is for.
     """

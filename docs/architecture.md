@@ -151,7 +151,7 @@ in it is fitted to training data. Its components, each with its config under
 
 1. **Artifact correction** (`sensor_artifacts`): hot pixels and single-frame cosmic-ray hits, each
    one pixel wide and so sharper than any light through the optics, are
-   found and replaced on the frames as they come.
+   found and replaced on the unregistered frames.
 2. **Alignment** (`terrain_alignment`): the frames are registered on the
    ground. In a scene whose line of sight follows a target (a target-following
    scene), the pointing path is undone first (`pointed_front_end`), so the alignment again finds
@@ -205,9 +205,9 @@ local maximum of the logit within 2 px in its frame, at or over the
 threshold, and a target-frame (one target in one frame) is a true positive
 when a detection lies within 2 px of the target's recorded position. The threshold
 frozen for the shipped weights is held in their manifest and belongs to
-those weights alone. The same model trains on one
-input of one channel (input configurations `raw`, `a1`, `a3`) or on `raw_a3` (3
-channels); the `raw` input configuration needs no front end and no pointing path.
+those weights alone. The same model trains on a
+single-channel input (input configurations `raw`, `a1`, `a3`) or on `raw_a3` (3
+channels, early fusion); the `raw` input configuration needs no front end and no pointing path.
 
 **Not integrated.** No code in `localizer.pipeline` calls Stage 3. Stage 1
 and the classifier were trained and measured on swarm scenes, Stage 3 on layered
@@ -233,7 +233,7 @@ track-before-detect and Stage 3 numbers count target-frames.
 | **target-frame** (layered scenes) | One target in one frame, at the position the scene record holds. It is **counted** when it is visible and lies at least 12 px inside the *scene's* edge (the scorer's default `--edge-px`); recall in Stage 3 is the share of counted visible target-frames that a detection lies within 2 px of. |
 | **false positive** (layered scenes; the record's "off-target mark") | A detection more than 2 px from every target's position in its frame. Thresholds are set by the rate of these: `T_1` is the score at or above which a subset of chips has one false positive per 16 chip-frames. |
 
-<!-- Sources: chip grid, thresholds and target definition:
+<!-- Sources: cell grid, thresholds and target definition:
 src/localizer/pipeline/system_eval.py (NCHIP 4, CHIP_IN 128, CHIP_LR 32, THR 0.5)
 and src/localizer/pipeline/per_target_recall.py (target_components: 3D label of
 mask_full, centroid chip); originating run artifact

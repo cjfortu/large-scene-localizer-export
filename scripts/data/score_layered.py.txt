@@ -5,17 +5,17 @@ one-frame baseline (``localizer.gate.one_frame_contrast``) and the median over
 time (``localizer.gate.registered_median``) on every scene and writes one
 JSON with the numbers of spec_0002 section 5, P2.1a step 6, extended by
 spec_0003 section 5, P4.1 step 6. The baselines see only the volume (and, for the
-fourth way of the median, the pointing file, which is what a method is
+fourth alignment mode of the median, the pointing file, which is what a method is
 given); the ground-truth mask and the scene record are read here, to score them.
 
-The median over time is run in up to four ways (spec_0003 D10). Every scene:
+The median over time is run in up to four alignment modes (the code's ``way``; spec_0003 D10). Every scene:
 
 1. ``as_frames_come``: no shift.
 2. ``lined_up``: each frame first registered by the global sub-pixel shift the
    baseline measures from the pixels.
 
 Target-following scenes (mode ``tracked``) only, since in a ground-stabilized
-scene the pointing path is zero and the fourth way would repeat the first:
+scene the pointing path is zero and the fourth alignment mode would repeat the first:
 
 3. ``exact``: shifts are the recorded whole terrain displacement about the
    reference frame, ``d(t) - d(ref)`` with ``d`` the record's
@@ -48,14 +48,14 @@ included, is one of the "others"):
   counted under the first of hot pixel, single-frame cosmic-ray hit (in that frame)
   within the same radius, else under neither. Recall is given for
   the followed target and the others apart as well.
-- Median over time, each way, residual in read-noise sigma. RMS over valid
+- Median over time, each alignment mode, residual in read-noise sigma. RMS over valid
   voxels away from ground truth (outside the ground-truth mask grown by
   ``truth_guard_px``); the same away from ground truth, hot pixels and cosmic-ray hits; the
   share of 64 px cells of target-absent scenes holding a valid voxel over 5 sigma;
   the share of visible target-frames with a voxel over 5 sigma within 1 px
   of the target, for all targets, for the followed target and for the
   others. "Over 5 sigma" is ``residual > +5``; the counts for
-  ``|residual| > 5`` are given beside. Each way's shifts against the
+  ``|residual| > 5`` are given beside. Each alignment mode's shifts against the
   recorded whole terrain displacement, px RMS per scene, as quantiles and as
   the share of scenes over 1 px (for ``lined_up`` this is the error of the
   baseline's own shifts; for ``as_frames_come`` the recorded displacement's own
@@ -135,9 +135,9 @@ SHIFT_QUANTILES = (0, 5, 10, 25, 50, 75, 90, 95, 100)
 the quartiles, so a share of scenes with a large error shows at the 90th and
 95th even when the median is near zero."""
 MEDIAN_WAYS = ("as_frames_come", "lined_up")
-"""The two ways of spec_0002 D13, run on every scene: no shift, and the baseline's own measured shifts."""
+"""The two alignment modes of spec_0002 D13, run on every scene: no shift, and the baseline's own measured shifts."""
 TRACKED_WAYS = ("exact", "pointing")
-"""The two ways spec_0003 D10 adds for target-following scenes: the recorded terrain displacement, and the
+"""The two alignment modes spec_0003 D10 adds for target-following scenes: the recorded terrain displacement, and the
 pointing path."""
 ALL_WAYS = MEDIAN_WAYS + TRACKED_WAYS
 TARGET_PARTS = ("followed", "others")
@@ -171,7 +171,7 @@ def _load(data_dir: Path, idx: int, label: int) -> tuple[np.ndarray, np.ndarray,
 
     The pointing file is what a method is given and the record is ground truth; they
     are written from the same array, so a mismatch means the folder is not
-    what the generator wrote, and the fourth way of the median would be
+    what the generator wrote, and the fourth alignment mode of the median would be
     scored on a path the record does not describe.
 
     Args:
@@ -405,14 +405,14 @@ def _slowest_layer_vs_terrain(rec: dict) -> float | None:
 def _score_median(vol: np.ndarray, msk: np.ndarray, rec: dict, rcfg: rgm.RegisteredMedianConfig,
                   shifts: np.ndarray | None, sig: float, guard: int, artifact_near: np.ndarray,
                   tgt: tuple, is_followed: np.ndarray) -> dict:
-    """Score one way of the median over time on one scene.
+    """Score one alignment mode of the median over time on one scene.
 
     Args:
         vol: uint16 ``(T, H, W)`` counts.
         msk: uint8 ``(T, H, W)`` ground truth.
         rec: The scene record.
         rcfg: The baseline's config.
-        shifts: ``(T, 2)`` px to use (zeros: as the frames come), or None to
+        shifts: ``(T, 2)`` px to use (zeros: unregistered), or None to
             measure them (registered).
         sig: Read noise, counts.
         guard: Ground truth grown by this many px before the RMS is taken.
@@ -469,7 +469,7 @@ def _score_median(vol: np.ndarray, msk: np.ndarray, rec: dict, rcfg: rgm.Registe
 def score_scene_pass1(args: tuple) -> dict:
     """Everything of one scene except the one-frame baseline's detections, which need the subset's threshold.
 
-    The two extra ways of the median run only on target-following scenes,
+    The two extra alignment modes of the median run only on target-following scenes,
     inside this one pass, so each scene's files are read once.
 
     Args:
@@ -478,7 +478,7 @@ def score_scene_pass1(args: tuple) -> dict:
 
     Returns:
         The scene's mode, followed target's index, counts, per-point scores,
-        per-way median sums, statistics and realized values (see the module
+        median sums per alignment mode, statistics and realized values (see the module
         docstring).
     """
     data_dir, idx, label, ofc_path, rgm_path, match_r, guard = args
@@ -724,17 +724,17 @@ def _share(num: int, den: int) -> float | None:
 
 
 def _summarize_median(scenes: list[dict], way: str) -> dict | None:
-    """A subset's numbers of one way of the median over time.
+    """A subset's numbers of one alignment mode of the median over time.
 
-    Only the scenes on which the way was run count: every scene for the
-    first two ways, the target-following scenes for ``exact`` and ``pointing``.
+    Only the scenes on which the alignment mode was run count: every scene for the
+    first two alignment modes, the target-following scenes for ``exact`` and ``pointing``.
 
     Args:
         scenes: Pass-1 results of the subset's scenes.
         way: One of ``ALL_WAYS``.
 
     Returns:
-        The way's block, or None when no scene of the subset ran it.
+        The alignment mode's block, or None when no scene of the subset ran it.
     """
     sc = [s for s in scenes if way in s["median"]]
     if not sc:
@@ -967,7 +967,7 @@ def cloudy_by_slowest_layer(pass1: list[dict], slow: float) -> dict:
     Returns:
         For all scenes with cloud and for each layer count: under ``slow``
         and at or above it, the scene, target-frame and visible
-        target-frame counts, the slowest layer's speed, and every way of
+        target-frame counts, the slowest layer's speed, and every alignment mode of
         the median over time as ``_summarize_median`` gives them.
     """
     cloudy = [s for s in pass1 if s["n_layers"] > 0]
@@ -1211,7 +1211,7 @@ def main() -> None:
     Path(a.out).write_text(json.dumps(result, indent=1, sort_keys=False))
 
     def brief(v: dict) -> dict:
-        """Threshold and each way's residual RMS away from ground truth, for the log."""
+        """Threshold and each alignment mode's residual RMS away from ground truth, for the log."""
         mo = v["median_over_time"]
         return {"thr": v["one_frame"]["threshold_sigma"],
                 **{f"rms_{w}": mo[w]["residual_rms_away_from_truth_sigma"] if mo[w] else None for w in ALL_WAYS}}

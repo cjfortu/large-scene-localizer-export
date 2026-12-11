@@ -67,7 +67,7 @@ def _make_prod_sampler_gen(tmp_path: Path) -> DataGenerator:
 def _chip_indices_for_positions(
     positions: np.ndarray, chip_size: int, n_chips_per_side: int,
 ) -> List[int]:
-    """Map (N, 2) [cx, cy] positions -> list of chip indices (row*n + col)."""
+    """Map (N, 2) [cx, cy] positions -> list of sampler grid cell indices (row*n + col)."""
     indices: List[int] = []
     for cx, cy in positions:
         chip_row = int(cy) // chip_size
@@ -82,7 +82,7 @@ def _chip_indices_for_positions(
 
 def test_swarm_grf_n_distribution(tmp_path: Path) -> None:
     """Spec §6.1: 200-trial sweep of the grf_cluster sampler. Verify per-scene
-    k in [6, 43], per-chip count in [1, 10], N in [6, 430], and the empirical
+    k in [6, 43], per-grid-cell count in [1, 10], N in [6, 430], and the empirical
     means are in the §3.2.2 predicted range with ±30% tolerance."""
     gen = _make_prod_sampler_gen(tmp_path)
     n_chips_per_side = 8
@@ -150,7 +150,7 @@ def test_swarm_grf_fraction_distribution_shape(tmp_path: Path) -> None:
 
 def test_swarm_grf_field_contiguity(tmp_path: Path) -> None:
     """Spec §6.3: 50-scene sweep. Empirical mean connected-component
-    count ≤ 4 (4-connectivity on 8x8 chip mask); at least 30/50 scenes
+    count ≤ 4 (4-connectivity on 8x8 grid-cell mask); at least 30/50 scenes
     have ≤3 components. Fails clearly if the GRF mechanism collapses
     to salt-shaker scatter."""
     try:
@@ -188,11 +188,11 @@ def test_swarm_grf_field_contiguity(tmp_path: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
-# 6.4 -- per-chip count correlates with GRF field value
+# 6.4 -- per-grid-cell count correlates with GRF field value
 # ---------------------------------------------------------------------------
 
 def test_swarm_grf_count_gradient(tmp_path: Path) -> None:
-    """Spec §6.4: 200-scene Spearman rho between field value and per-chip
+    """Spec section 6.4: 200-scene Spearman rho between field value and per-grid-cell
     count, median >= 0.5. Top vs bottom quartile mean m_c ratio >= 1.5."""
     try:
         from scipy.stats import spearmanr
@@ -260,7 +260,7 @@ def test_swarm_grf_count_gradient(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 
 def test_swarm_grf_mask_and_absent_parity(tmp_path: Path) -> None:
-    """Spec §6.5: reduced-size end-to-end test (256x256, chip=64, 4x4 chips).
+    """Spec section 6.5: reduced-size end-to-end test (256x256, sampler grid cells of 64 px, 4x4 of them).
     Verify mask shapes, presence/absence parity, frame-0 voxel counts, and
     per-scene determinism on the absent branch."""
 
@@ -334,7 +334,7 @@ def test_swarm_grf_mask_and_absent_parity(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 
 def test_swarm_backward_compat_chip_aware(tmp_path: Path) -> None:
-    """Spec §6.6(b): regenerate the 2-scene chip-aware fixture and assert
+    """Spec §6.6(b): regenerate the 2-scene chip_aware fixture and assert
     SHA256 hashes match the committed reference. Single-target half
     (§6.6(a)) is covered by test_swarm_multi_target_1024.py::test_swarm_backward_compat_v0_5_v0_6.
     """

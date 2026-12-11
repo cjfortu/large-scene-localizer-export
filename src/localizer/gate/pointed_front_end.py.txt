@@ -12,7 +12,7 @@ properties added (``Specs/brief_0014_front_end_on_tracked_scenes.md``
 section 4):
 
 1. **The pointing path in front of the alignment.** Artifact correction runs
-   on the frames as they arrive (a hot pixel is fixed in the sensor). The alignment
+   on the unregistered frames (a hot pixel is fixed in the sensor). The alignment
    then measures what is left once the pointing path is undone, and the
    frames are registered by the sum of the two: each frame is resampled once.
    The pointing path is undone by a whole-pixel shift of each frame and a
@@ -97,8 +97,8 @@ def pointing_shifts(pointing: np.ndarray, reference_index: int) -> np.ndarray:
 
     Content appears displaced by ``-p(t)``, so frame ``t`` shows the
     reference frame's content displaced by ``-(p(t) - p(ref))``. It leaves
-    the residual drift and jitter of the following, which the alignment
-    measures.
+    the residual drift and jitter of the target-following pointing, which the
+    alignment measures.
 
     Args:
         pointing: ``p(t)``, ``(T, 2)`` px.
@@ -167,7 +167,7 @@ class PointedAlignment:
 
 def measure_shifts(frames: np.ndarray, pointing: np.ndarray,
                    config: ta.TerrainAlignmentConfig) -> PointedAlignment:
-    """Line the frames up on the terrain with the pointing path in front.
+    """Register the frames on the terrain with the pointing path in front.
 
     Each frame is cut to the ground that every frame sees once it is moved by
     the pointing path's shift rounded to whole pixels, ``k_t``: frame ``t``
@@ -183,7 +183,7 @@ def measure_shifts(frames: np.ndarray, pointing: np.ndarray,
     ``frame_t(y) ~= frame_ref(y - k_t - r_t)`` and the shift is the sum
     ``d_t = k_t + r_t``.
 
-    With a zero path (a ground-stabilized scene, or the "measured" way of a
+    With a zero path (a ground-stabilized scene, or the "measured" alignment mode of a
     target-following one) the window is the whole frame and the shifts are the frozen
     alignment's on the same frames, bit for bit.
 
@@ -432,7 +432,7 @@ def run_pointed_arms(volume: np.ndarray, pointing: np.ndarray, arms: tuple[fe.Ar
     """Run variants on one scene with its pointing path, each shared component once, every residual
     in the sensor's frame.
 
-    Artifact correction runs on the frames as they arrive. The shifts are
+    Artifact correction runs on the unregistered frames. The shifts are
     measured on the artifact-corrected frames with the pointing path in front (``measure_shifts``)
     unless given. A median variant is ``registered_median`` with those shifts,
     whose canvas already holds every frame and whose residual is already in
@@ -443,7 +443,7 @@ def run_pointed_arms(volume: np.ndarray, pointing: np.ndarray, arms: tuple[fe.Ar
     (``to_sensor_frame``). A variant that does not register the frames works on them
     as they are, which is already the sensor's frame.
 
-    Passing a zero pointing path runs the "measured" way: the frozen
+    Passing a zero pointing path runs the "measured" alignment mode: the frozen
     alignment on the whole frames.
 
     Args:
@@ -452,8 +452,8 @@ def run_pointed_arms(volume: np.ndarray, pointing: np.ndarray, arms: tuple[fe.Ar
         arms: The variants to run (``front_end_arms.ArmSpec``).
         pieces: The components' configs.
         shifts: ``(T, 2)`` px to register with instead of measuring (the
-            "exact" runs pass the recorded terrain displacement); default
-            None measures them.
+            oracle-alignment ("exact") runs pass the recorded terrain
+            displacement); default None measures them.
         cleaning: The artifact correction of this same volume from an earlier
             call, to reuse; default None runs the correction.
         keep_lined: Also return the residual of each predictor variant that

@@ -6,7 +6,8 @@ identical encoder, decoder (except for ``up4`` in-channels), and output
 head; they differ only in the bottleneck block:
 
 * Variant A — ``DoubleConv3D(256, 512)`` (canonical 3D U-Net bottleneck).
-* Variant B — ``Conv3d(256, 512, kernel=1)`` only (minimal delta from recovered).
+* Variant B -- ``Conv3d(256, 512, kernel=1)`` only (minimal delta from the
+  recovered notebook's segmentation network).
 * Variant C — ``Conv3d(256, 512, 1)`` + ``DoubleConv3D(512, 512)`` (hybrid).
 * Variant D — identity (no bottleneck block; channel widths max at 256).
 
@@ -76,7 +77,7 @@ _VALID_VARIANTS = ("A", "B", "C", "D")
 
 
 class PureConvSegmenter3D(nn.Module):
-    """Pure-conv 3D segmenter with four selectable bottleneck variants.
+    """Pure-conv 3D Stage 1 model with four selectable bottleneck variants.
 
     Args:
         bottleneck_variant: One of ``"A"``, ``"B"``, ``"C"``, ``"D"``.
@@ -85,7 +86,7 @@ class PureConvSegmenter3D(nn.Module):
         nfeats: Number of initial encoder channels (output of stage 1).
             Subsequent encoder stages double up to ``nfeats * 8`` at the
             bottleneck input. ``nfeats=32`` matches the recovered
-            segmenter and the v0 design.
+            notebook's segmentation network and the v0 design.
     """
 
     def __init__(self, bottleneck_variant: str, nfeats: int = 32) -> None:
@@ -205,7 +206,7 @@ class _DoubleConv3D_v0_5(nn.Module):
 
 
 class TemporalVariantSegmenter3D(nn.Module):
-    """3D U-Net segmenter parameterized on the encoder temporal axis.
+    """3D U-Net Stage 1 model parameterized on the encoder temporal axis.
 
     Implements the three non-baseline v0.5 variants per
     ``Specs/history/stage1_v0_5_design.md`` §2 and §6:
@@ -237,7 +238,7 @@ class TemporalVariantSegmenter3D(nn.Module):
             ``"delayed_t_pool"``, ``"dilated_t"``.
         nfeats: Number of initial encoder channels (output of stage 1).
             Subsequent encoder stages double up to ``nfeats * 8``.
-            ``nfeats=32`` matches the v0 segmenter and the v0.5 design.
+            ``nfeats=32`` matches the v0 Stage 1 model and the v0.5 design.
     """
 
     def __init__(self, temporal_variant: str, nfeats: int = 32) -> None:

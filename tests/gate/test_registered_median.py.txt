@@ -255,7 +255,7 @@ def test_residual_zero_mean_and_noise_rms() -> None:
     plus the background's, which is shared by every frame that sees a canvas
     pixel, so the mean's standard error is
     ``sigma * sqrt(1 / N_valid + (pi / 2) / (n * N_canvas))`` with ``n`` the
-    sightings per canvas pixel, about 0.042 counts here. Tolerance: 5 of them.
+    observations per canvas pixel, about 0.042 counts here. Tolerance: 5 of them.
 
     RMS: a residual voxel is ``e_t - m`` with ``e_t`` its read noise and ``m``
     the median of the ``n`` frames' resampled noise. If ``e_t`` were not one
@@ -297,7 +297,7 @@ def test_bright_moving_point_leaves_residual_above_5_sigma() -> None:
     The point sits on integer pixels, ``(30 + t, 40 + 2 t)`` in frame ``t``,
     so its centre pixel carries 10 sigma = 160 counts. Against the terrain
     it moves (-0.5, 3.1) px/frame, so a canvas pixel sees it in about one of
-    its 19 to 32 sightings and the median ignores it; the residual at the
+    its 19 to 32 observations and the median ignores it; the residual at the
     point is then 160 counts +/- the residual noise of about 16. The
     threshold, 5 sigma = 80 counts, sits 5 noise sigma below the expected
     value. The point is valid in at least half the frames (measured: 31 of

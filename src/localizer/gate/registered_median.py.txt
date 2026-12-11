@@ -542,7 +542,7 @@ def registered_median(volume: np.ndarray, config: RegisteredMedianConfig,
     per-pixel median of the contributing frames and is defined where at least
     ``min_valid_frames`` of them saw the pixel. The median rather than the
     mean, because a target sitting on a background pixel in a minority of the
-    sightings then leaves that pixel's background untouched.
+    observations then leaves that pixel's background untouched.
 
     The residual of frame ``t`` at pixel ``(y, x)`` is
     ``frame_t(y, x) - background(y - d_row, x - d_col)``, the background
@@ -562,7 +562,7 @@ def registered_median(volume: np.ndarray, config: RegisteredMedianConfig,
 
     Returns:
         The residual, its validity, the shifts, the canvas background and its
-        sighting count, the canvas origin and the reference index.
+        observation count, the canvas origin and the reference index.
     """
     v = as_volume(volume)
     n_frames, h, w = v.shape

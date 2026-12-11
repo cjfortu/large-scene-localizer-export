@@ -302,7 +302,7 @@ def resolve_chip_configs(facts: dict, shipped: dict[str, Path] = SHIPPED) -> tup
     train = yaml.safe_load(Path(shipped["train_chips"]).read_text())
     side = facts["height"]
     if facts["width"] != side:
-        raise ValueError(f"scenes must be square for the chip grid; got {facts['height']} x {facts['width']}")
+        raise ValueError(f"scenes must be square for the cell grid; got {facts['height']} x {facts['width']}")
     for d in (chips, train):
         if side % d["chip_px"]:
             raise ValueError(f"scene side {side} px is not a multiple of chip_px {d['chip_px']}")

@@ -318,7 +318,7 @@ def test_transmittance_is_the_product_of_layer_exponentials():
 
 
 def test_target_under_cloud_is_dimmed_by_exp_minus_tau():
-    """A target's rendered light under cloud is its clear-sky light times exp(-tau) at its position."""
+    """A target's rendered signal under cloud is its clear-sky signal times exp(-tau) at its position."""
     cfg = small_config(cloud__layer_count_probs=[0.0, 1.0, 0.0])
     sc = _find_scene(cfg, 1)
     no_cloud = L.RenderSwitches(cloud_layers=(), hot_pixels=False, hits=False, noise=False)
@@ -625,7 +625,7 @@ def test_scene_with_no_cloud_and_scene_with_no_target():
 
 
 def test_target_that_leaves_the_frame():
-    """A target leaving the frame has ground truth only while its light reaches the frame."""
+    """A target leaving the frame has ground truth only while its rendered signal reaches the frame."""
     cfg = small_config(cloud__layer_count_probs=[1.0, 0.0, 0.0])
     sc = L.build_scene(cfg, 0)
     t = np.arange(cfg.n_frames, dtype=float)

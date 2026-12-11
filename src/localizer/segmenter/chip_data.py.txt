@@ -6,8 +6,9 @@ ground-truth mask, and ``layered_v2_residual_128x128x64`` holds the A1 and A3 fr
 ends' residuals of the same cells with where each has a residual. A front end
 is the non-learned preprocessing that suppresses background before Stage 3,
 and its residual is the input frames minus its prediction of the background,
-in read-noise sigma. The Stage 3 model is trained on one of three inputs,
-with everything else held equal:
+in read-noise sigma. The Stage 3 model is trained on one input configuration
+of the five this module defines (``ALL_ARMS``), with everything else held
+equal; three are single-channel inputs (``ARMS``):
 
 | Input configuration | Input to the model, ``(1, T, H, W)`` float32 | Where it has an input |
 |---|---|---|

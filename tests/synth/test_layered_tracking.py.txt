@@ -45,7 +45,7 @@ field. 1e-6 counts leaves three decades of room and is far below a count."""
 
 
 def _untracked(scene: L.Scene) -> L.Scene:
-    """The same scene with the tracking switched off: the same draws, no line of sight."""
+    """The same scene with target-following switched off: the same draws, no line of sight."""
     return dataclasses.replace(scene, tracked=False, followed=-1, los=np.zeros_like(scene.los),
                                followed_anchor=np.full(2, np.nan))
 

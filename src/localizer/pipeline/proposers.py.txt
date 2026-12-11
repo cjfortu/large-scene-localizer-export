@@ -84,7 +84,7 @@ def make_chip_proposer(name: str, *, n_chip: int, chip_px: int,
             flags = registered_residual_chip_flags(vol_t, rr_config, chip_px)
             if flags.shape != (n_chip, n_chip):
                 raise ValueError(
-                    f"registered-residual chip grid {flags.shape} != the evaluation's "
+                    f"registered-residual cell grid {flags.shape} != the evaluation's "
                     f"({n_chip}, {n_chip}); scene shape {tuple(vol_t.shape)}")
             return flags
 

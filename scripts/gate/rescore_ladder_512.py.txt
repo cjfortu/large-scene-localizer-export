@@ -19,7 +19,8 @@ Differences from the v0.10 script (per §8 a/b/c):
   (c) runs layout expected: ``<runs_root>/<arm>/models/best_gate_model.pth``.
 
 Report (§8), per run, at k=1 (plus the full k-sweep for context):
-  * per-cell FN = 1 - strict cell recall on target cells, vs goal 1.0%;
+  * per-cell FN = 1 - per-cell recall on occupied scoring cells (64 px, 8 x 8 to a 512x512
+    scene), vs goal 1.0%;
   * absent-scene FP = mean cells predicted positive / 64, vs goal 25.0%;
   * present-scene non-target FP mean + p50/p95 tail (the high false-positive rate is bimodal);
   * marginal deltas (L1-baseline, L2-L1, L3-L2) are assembled by the caller

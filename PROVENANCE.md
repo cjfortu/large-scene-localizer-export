@@ -10,50 +10,50 @@ weight files, no binary wheels, no pickles and no `.git` directory.
 | Item | Value |
 |---|---|
 | Source repository | `large-scene-localizer` |
-| Tag | `export-v6-2026-12-10-r2` (annotated) |
-| Commit | `0fddae2aa8c7e801870200a57cc159b2f64c1548` |
-| Commit date | 2026-12-10T09:17:11-05:00 |
-| Export date | 2026-12-10 |
+| Tag | `export-v6.1-2026-12-11` (annotated) |
+| Commit | `d761952dc2befca437922843bb115076065cca21` |
+| Commit date | 2026-12-11T15:12:14-05:00 |
+| Export date | 2026-12-11 |
 | Builder host architecture | x86_64, Linux |
 | Removed from the tree | documents/, scripts/home/, export/, CLAUDE.md, .github/, wheels/, Planning/, Specs/, Results-Handoffs/, .claude/ (home-only material) |
 | Placed from the kit | `.clinerules/` (rules and workflows), `Planning/conventions.md`, `Planning/roadmap.md`, `Specs/README.md`, `Results-Handoffs/README.md`: written for the receiving site (`README.md`, "The kit for VS Code with Cline"); no `CLAUDE.md` |
-| Package | `large-scene-localizer-export-v6-2026-12-10-r2.zip`: a deterministic zip (entries sorted by name, every timestamp the commit date, deflate, every file mode 644, no directory entries, no symlinks, no extra fields); its sha256 is in `large-scene-localizer-export-v6-2026-12-10-r2.zip.sha256` |
+| Package | `large-scene-localizer-export-v6.1-2026-12-11.zip`: a deterministic zip (entries sorted by name, every timestamp the commit date, deflate, every file mode 644, no directory entries, no symlinks, no extra fields); its sha256 is in `large-scene-localizer-export-v6.1-2026-12-11.zip.sha256` |
 
 ## Checking the download
 
-The zip arrives base64-encoded as `large-scene-localizer-export-v6-2026-12-10-r2.zip.b64`, with two decoders and
+The zip arrives base64-encoded as `large-scene-localizer-export-v6.1-2026-12-11.zip.b64`, with two decoders and
 `TRANSFER_README.txt` beside it (`README.md`, "The transfer: decode, check,
-unzip"). Each decoder writes `large-scene-localizer-export-v6-2026-12-10-r2.zip` and checks it against `large-scene-localizer-export-v6-2026-12-10-r2.zip.sha256`
+unzip"). Each decoder writes `large-scene-localizer-export-v6.1-2026-12-11.zip` and checks it against `large-scene-localizer-export-v6.1-2026-12-11.zip.sha256`
 itself. To check the zip again by hand:
 
 Linux:
 
 ```bash
-sha256sum -c large-scene-localizer-export-v6-2026-12-10-r2.zip.sha256
+sha256sum -c large-scene-localizer-export-v6.1-2026-12-11.zip.sha256
 ```
 
 Windows PowerShell (prints `True` when the hash matches the `.sha256` file):
 
 ```powershell
-(Get-FileHash large-scene-localizer-export-v6-2026-12-10-r2.zip -Algorithm SHA256).Hash -eq (Get-Content large-scene-localizer-export-v6-2026-12-10-r2.zip.sha256).Split(' ')[0]
+(Get-FileHash large-scene-localizer-export-v6.1-2026-12-11.zip -Algorithm SHA256).Hash -eq (Get-Content large-scene-localizer-export-v6.1-2026-12-11.zip.sha256).Split(' ')[0]
 ```
 
 or print the hash and compare it by eye with the first field of
-`large-scene-localizer-export-v6-2026-12-10-r2.zip.sha256` (case does not matter):
+`large-scene-localizer-export-v6.1-2026-12-11.zip.sha256` (case does not matter):
 
 ```powershell
-(Get-FileHash large-scene-localizer-export-v6-2026-12-10-r2.zip -Algorithm SHA256).Hash
+(Get-FileHash large-scene-localizer-export-v6.1-2026-12-11.zip -Algorithm SHA256).Hash
 ```
 
 Windows `cmd`:
 
 ```bat
-certutil -hashfile large-scene-localizer-export-v6-2026-12-10-r2.zip SHA256
+certutil -hashfile large-scene-localizer-export-v6.1-2026-12-11.zip SHA256
 ```
 
-Extract with `unzip -q large-scene-localizer-export-v6-2026-12-10-r2.zip` (or `python3 -m zipfile -e large-scene-localizer-export-v6-2026-12-10-r2.zip .`) on Linux,
-`Expand-Archive large-scene-localizer-export-v6-2026-12-10-r2.zip -DestinationPath .` in PowerShell. Each gives the
-directory `large-scene-localizer-export-v6-2026-12-10-r2/`; then restore the names (`README.md`, "Restoring the
+Extract with `unzip -q large-scene-localizer-export-v6.1-2026-12-11.zip` (or `python3 -m zipfile -e large-scene-localizer-export-v6.1-2026-12-11.zip .`) on Linux,
+`Expand-Archive large-scene-localizer-export-v6.1-2026-12-11.zip -DestinationPath .` in PowerShell. Each gives the
+directory `large-scene-localizer-export-v6.1-2026-12-11/`; then restore the names (`README.md`, "Restoring the
 transferred tree").
 
 ## Git tree hashes
@@ -66,10 +66,10 @@ restore script checks all three through the manifests).
 
 | Tree | git tree hash (SHA-1 object format) |
 |---|---|
-| As transferred: names ending in `.txt`, before the restore | `ffce9c121babf5fb37c840bfe1874821d5526cfe` |
-| Restored: original names, after the restore, with the copied `restore_names.sh` / `restore_names.ps1` deleted | `adefc979882e8b5ba900d674400d4a0f8c0a3b54` |
+| As transferred: names ending in `.txt`, before the restore | `1e02a716699531387dc2e003b6fda5a6a025ba3d` |
+| Restored: original names, after the restore, with the copied `restore_names.sh` / `restore_names.ps1` deleted | `61c781843f3e4dcfe26b1a53e21e5ac300ddc61e` |
 
-Check them from inside `large-scene-localizer-export-v6-2026-12-10-r2/` with git. The four commands are the same in
+Check them from inside `large-scene-localizer-export-v6.1-2026-12-11/` with git. The four commands are the same in
 bash, PowerShell and `cmd`:
 
 ```
@@ -80,11 +80,11 @@ git write-tree
 ```
 
 1. Right after extracting, run the four commands: `git write-tree` must print
-   `ffce9c121babf5fb37c840bfe1874821d5526cfe`. Then delete the `.git` directory they created (`rm -rf .git`;
+   `1e02a716699531387dc2e003b6fda5a6a025ba3d`. Then delete the `.git` directory they created (`rm -rf .git`;
    PowerShell: `Remove-Item -Recurse -Force .git`).
 2. Restore the names (`README.md`), then delete the copied script
    (`rm restore_names.sh`; PowerShell: `Remove-Item restore_names.ps1`).
-3. Run the four commands again: `git write-tree` must print `adefc979882e8b5ba900d674400d4a0f8c0a3b54`.
+3. Run the four commands again: `git write-tree` must print `61c781843f3e4dcfe26b1a53e21e5ac300ddc61e`.
    Delete `.git` again.
 
 Notes:
@@ -131,7 +131,7 @@ clone, so the hashes hold on Windows too.
 
 ## Integrity
 
-- `large-scene-localizer-export-v6-2026-12-10-r2.zip.sha256`: the sha256 of the zip (above).
+- `large-scene-localizer-export-v6.1-2026-12-11.zip.sha256`: the sha256 of the zip (above).
 - `MANIFEST.transfer.sha256`: the sha256 of every file of the tree as
   transferred (renamed names), including `TRANSFER_RENAMES.txt`, both
   restore scripts and this file. The restore scripts check it first.

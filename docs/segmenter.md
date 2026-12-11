@@ -122,8 +122,11 @@ the line of sight follows (the followed target): 0.139 in T10
 against 0.590 and 0.532 in the validation and test chips. Look at that right
 panel. The figure's CSV is in the originating project, not in the package.*
 
-**The recipe** (every key in `configs/segmenter/chips_m3_t10_c2.yaml`, read
-by `localizer.segmenter.chip_train`):
+**The recipe** (the training keys of `configs/segmenter/chips_m3_t10_c2.yaml`,
+read by `localizer.segmenter.chip_train`; the file's other keys name the
+input configuration, the datasets and the validation indices, the read
+noise, the weights the run starts from (`init_weights`), the run's name, the
+progress-line period, and the voxel probability threshold):
 
 | Key | Value | Note |
 |---|---|---|
@@ -183,7 +186,7 @@ differs in schedule as well as set. With exponential learning-rate decay and
 macro-averaged recall by 0.030 to 0.065 over T1, and T10 lifted it by a
 further 0.012 to 0.016 over T4 on each input (differences of the table's
 values). Micro-averaged, T10 read level with T4 for raw and A3 and 0.016
-higher for A1. The larger sets also narrowed the distance between the
+higher for A1. The larger sets also narrowed the generalization gap between the
 training chips (600 to 2399) and the validation chips for A3: macro-averaged
 chip recall, training minus validation, 0.130 for T1, 0.032 for T4, and 0.008
 for T10
@@ -262,9 +265,11 @@ density (`--frames-per-rate`, default 16; set it to the cells a scene of
 another size tiles into). The split-level `T_1` is one threshold over all 600
 validation chips, target-present and target-absent together; micro-averaged
 recall at the split-level threshold (the record's "pooled recall") is recall
-at it. A per-chip `T_1` rests on the chip's fourth-highest off-target
-candidate detection (4 in 64 frames), which is coarse; macro-averaged recall
-over chips (the record's "mean chip recall") averages each chip's recall at
+at it. A per-chip `T_1` rests on the chip's fifth-highest false-positive
+candidate detection: it sits at the edge of the score bin just over that
+candidate, so at most 4 in 64 frames lie at or over it, which is coarse;
+macro-averaged recall over chips (the record's "mean chip recall") averages
+each chip's recall at
 its per-chip `T_1`. M's split-level `T_1` on the validation chips is 6.3 over
 the raw region and over `a1_and_a3`. It is frozen as the scorer's exact
 float, `6.300000000000001`, in the manifest
@@ -379,9 +384,9 @@ two right-hand pairs: the test chips hold more target-frames at 4 to 8
 sigma and fewer at 8 or more. Data:
 `docs/results_data/stage3/handoff_brief_0018_ws6_result_figures/F10_target_light.csv`.*
 
-**Training-side figure.** On chips 600 to 2399, which every T10 run trained
+**Training-set figure.** On chips 600 to 2399, which every T10 run trained
 on, M's macro-averaged recall over chips at per-chip `T_1` is 0.875 against
-0.850 on the validation chips, a distance of 0.025; under two cloud layers
+0.850 on the validation chips, a generalization gap of 0.025; under two cloud layers
 0.786 against 0.730, 0.056
 (`docs/results_data/stage3/handoff_0031_ws6-p6-2f_m3c2-close/train_training_side.md`).
 
@@ -438,7 +443,7 @@ faster.
 8. **The scorer fixes the width.** `score_chips.py` builds `VolumetricUNet(32,
    ...)`; a wider model would train but not score without a change.
 
-What each lever gave, what was not tried, and the numbers behind items 3 to
+What each intervention gave, what was not tried, and the numbers behind items 3 to
 5 are in `docs/limitations.md`, "Stage 3's weak spots"; the full tables are in
 `docs/results.md`, "Stage 3 on layered chips".
 

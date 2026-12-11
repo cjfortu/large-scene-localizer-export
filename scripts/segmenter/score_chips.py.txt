@@ -7,7 +7,7 @@ section 6, ``localizer.gate.mark_scoring``), at chip size:
 
 - **Sources.** The non-learned baselines of spec_0005 D10, each with its committed config
   unchanged: ``R0`` the one-frame baseline's own ``contrast_score`` on the raw
-  chip; ``R1`` the median over time with the frames as they come
+  chip; ``R1`` the median over time with the frames unregistered
   (``registered_median`` with zero shifts) and ``R2`` the median with the
   frames registered by the baseline's own shifts, both through the PSF's
   matched filter; ``N_A1`` and ``N_A3`` the A1 and A3 residual chips
@@ -77,7 +77,7 @@ every target-frame's value, so any summary over chips can be recomputed
 without a rerun; a rerun resumes from what is written. ``--summarize``
 combines one or several such files (so input configurations and baselines sit
 side by side) into the views of spec_0005 D9 and writes a JSON and a
-Markdown table of the lead rows beside it, and a second Markdown file
+Markdown table of the summary's rows beside it, and a second Markdown file
 (``<out>_lead.md``) with the tables in spec_0005 Note 1 item 2's order: the
 mean over chips (the macro-averaged recall) and the median of the chip's
 recall at its per-chip T_1 first, the group-level T_1 and the split-level
@@ -228,7 +228,7 @@ baselines and their regions."""
 
 LEAD_GROUPS = ("all_0", "all_1", "all_2", "all_all", "gs_0", "gs_1", "gs_2", "gs_all",
                "tr_0", "tr_1", "tr_2", "tr_all")
-"""Row order of the lead tables: cloud-layer count and over all first, then by mode (Note 1 item 2)."""
+"""Row order of the ``_lead.md`` tables: cloud-layer count and over all first, then by mode (Note 1 item 2)."""
 
 LOGITS_DIR = "logits"
 """Folder of the logits saved for pictures (``--save-logits``) under a checkpoint's output folder."""
@@ -426,7 +426,7 @@ def _in_box(y: np.ndarray, x: np.ndarray, box: tuple[float, float, float, float]
 
 
 def check_chip(chip_rec: dict, shape: tuple[int, int, int], scene_shape: tuple[int, int]) -> tuple[int, int]:
-    """The chip's origin, checked to lie on the chip grid inside the scene.
+    """The chip's origin, checked to lie on the cell grid inside the scene.
 
     Args:
         chip_rec: The chip's record (``scene_meta/<stem>.npz`` of the chip set).
@@ -1300,7 +1300,12 @@ def chip_own(r: dict, floor: float, bin_width: float, mark_sigma: float | None,
 
     A chip's per-chip T_1 (one false positive per ``frames_per_rate``
     chip-frames) rests, at 64 frames and the default 16, on its
-    fourth-highest false-positive candidate, which is coarse.
+    fifth-highest false-positive candidate, which is coarse: four are
+    allowed, and ``mark_scoring.threshold_at_rate`` sets the threshold at
+    the upper edge of the score bin that holds the fifth, so the four
+    highest lie at or over it (fewer when the fourth shares the fifth's
+    bin). With four or fewer candidates over the floor the threshold is the
+    floor, and ``T1_censored`` is True.
 
     Args:
         r: One source record of one chip (``source_view``).
@@ -1734,7 +1739,7 @@ def _note_lines(summary: dict) -> list[str]:
 
 
 def markdown_tables(summary: dict, title: str) -> str:
-    """The lead rows of a summary as Markdown: per source and region, by subset, the split-level T_1 and recall at it."""
+    """The rows of a summary as Markdown: per source and region, by subset, the split-level T_1 and recall at it."""
     lines = [f"# {title}", "",
              f"T_1: the operating threshold at one false positive per {summary['frames_per_rate']} chip-frames. "
              "'Split-level T_1' is computed over every chip of the split together, present and absent; "
@@ -1776,7 +1781,7 @@ def region_rows(block: dict, region: str) -> dict | None:
 
 
 def lead_row(src: str, b: dict) -> dict:
-    """One subset of one source in the lead order of spec_0005 Note 1 item 2.
+    """One subset of one source in the order of spec_0005 Note 1 item 2 (the per-chip view first).
 
     The per-chip view leads: the number of chips that hold a counted visible
     target-frame with a score, and the mean (the macro-averaged recall over
@@ -1816,7 +1821,7 @@ LEAD_HEADER = ("| subset | source | chips with a counted TF | macro-averaged rec
                "| median chip recall at per-chip T_1 | median per-chip T_1 | group-level T_1 | recall at group-level "
                "T_1 | split-level T_1 | recall at split-level T_1 "
                "| counted TFs | no-score TFs | voxel P | voxel R | voxel Dice | predicted voxels, absent chip |")
-"""Columns of the lead tables, in Note 1 item 2's order."""
+"""Columns of the ``_lead.md`` tables, in Note 1 item 2's order."""
 
 
 def _lead_table(summary: dict, srcs: list[tuple[str, str]]) -> list[str]:
@@ -1866,11 +1871,11 @@ def lead_markdown(summary: dict, title: str) -> str:
              f"T_1: the operating threshold at one false positive per {summary['frames_per_rate']} chip-frames. "
              "The lead columns are the per-chip view: over the chips that hold a counted visible target-frame "
              "with a score, the mean (the macro-averaged recall over chips) and the median of the chip's recall "
-             "at its per-chip T_1 (a chip's per-chip T_1 rests on its fourth-highest false-positive candidate "
-             "and is coarse). Beside them, never alone: recall at the group-level T_1 and at the split-level "
-             "T_1 (one threshold over every chip of the split, present and absent). No-score target-frames are "
-             "counted apart, never as misses. Voxel metrics are a model's, at probability 0.5, over the voxels "
-             "of the region where the input configuration has an input.", ""]
+             "at its per-chip T_1 (a chip's per-chip T_1 rests on its fifth-highest false-positive candidate, "
+             "just over which it sits, and is coarse). Beside them, never alone: recall at the group-level T_1 "
+             "and at the split-level T_1 (one threshold over every chip of the split, present and absent). "
+             "No-score target-frames are counted apart, never as misses. Voxel metrics are a model's, at "
+             "probability 0.5, over the voxels of the region where the input configuration has an input.", ""]
     lines += _note_lines(summary)
     if rules:
         for region, words in (("full", "the whole evaluation region"), ("common", "the five-baseline common region")):
@@ -2335,7 +2340,8 @@ def _summarize_main(a: argparse.Namespace) -> None:
     out.write_text(json.dumps(summary, indent=1))
     out.with_suffix(".md").write_text(markdown_tables(summary, f"Chip scores, {a.split}"))
     lead = out.with_name(out.stem + "_lead.md")
-    lead.write_text(lead_markdown(summary, f"Chip scores, {a.split}, in the lead order of spec_0005 Note 1"))
+    lead.write_text(lead_markdown(
+        summary, f"Chip scores, {a.split}, in the order of spec_0005 Note 1 (the per-chip view first)"))
     logger.info("wrote %s, %s and %s", out, out.with_suffix(".md"), lead)
 
 

@@ -1,4 +1,4 @@
-# Stage 1 v0.10 -- Absent-Side Stabilization Ablation (512 sq).
+# Stage 1 v0.10 -- Stabilization Ablation on Target-Absent Scenes (512 sq).
 # Spec: Specs/history/stage1_v0_10_stabilization_ablation_spec.md (§4, §6).
 #
 # Three parallel runs, one per GB10 training node, single-variable chain:
@@ -14,7 +14,7 @@
 # pos_weight: tppf 91 -> pw 180 is the empirical settle50 operating point
 # (grid winner; v0.9 §6.3 density derivation was 3-8x wrong). num_epochs 50
 # and tppf 91 are the settle50 overrides (the base's 18 / 512 are
-# placeholders). proposal_patch 64 = the 512 sq rung of the 1/8-of-field
+# placeholders). proposal_patch 64 = the 512 sq step of the 1/8-of-field
 # schedule. cluster_chip_size 128 = the 512 sq chip of the recall metric.
 model_factory: "v0_7"
 arm: 2
@@ -42,7 +42,7 @@ low_res_pool: [2, 4, 4]
 detection_recall_ks: [1, 3, 5, 15]
 secondary_recall_k: 15
 
-# 512 sq rung patch = 64x64 (1/8 of 512).
+# Patch at the 512 sq step = 64x64 (1/8 of 512).
 proposal_patch_h: 64
 proposal_patch_w: 64
 

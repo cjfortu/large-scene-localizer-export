@@ -66,7 +66,8 @@ def cell_grids(voxel_bool: np.ndarray) -> np.ndarray:
 
 @torch.no_grad()
 def measure_cell_recall(model, vol, truth_vox, device):
-    """8x8 cell recall + non-target cells predicted positive for one scene (k=1)."""
+    """8x8 cell recall + unoccupied scoring cells (64 px, 8 x 8 to a 512x512 scene) predicted positive for
+    one scene (k=1)."""
     x = vol.unsqueeze(0).to(device)
     logits = model(x).float()
     pred_vox = (torch.sigmoid(logits) > THRESHOLD)[0, 0].cpu().numpy()
@@ -130,7 +131,7 @@ def main() -> int:
     ap.add_argument("--overfit_steps", type=int, default=150)
     ap.add_argument("--overfit_recall_bar", type=float, default=0.99)
     ap.add_argument("--overfit_precision_bar", type=int, default=5,
-                    help="max non-target cells predicted positive at the high-recall point "
+                    help="max unoccupied scoring cells predicted positive at the high-recall point "
                          "(guards against the predict-everywhere cold-start that "
                          "trivially satisfies recall alone)")
     ap.add_argument("--warmup_batches", type=int, default=2)
@@ -246,8 +247,8 @@ def main() -> int:
     recall_traj = []
     best_recall = 0.0
     # Precision-aware soundness: an overfit single scene must reach high
-    # recall WHILE suppressing non-target cells. Recall alone is trivially
-    # satisfied by the predict-everywhere cold start (every 8192-voxel cell
+    # recall WHILE suppressing unoccupied scoring cells. Recall alone is
+    # trivially satisfied by the predict-everywhere cold start (every 8192-voxel cell
     # has some voxel > 0.5), so we require recall>=bar AND nontarget<=bar at
     # the SAME step. Track the best non-target count among high-recall steps.
     best_nt_at_recall = None

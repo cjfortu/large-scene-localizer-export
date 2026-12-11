@@ -11,22 +11,22 @@ The checkpoints are EMA-averaged weights for B1/B2; they are loaded AS-IS (EMA i
 not re-applied -- the saved state_dict already is the EMA shadow).
 
 Cell rules (swept):
-  ground-truth-positive cell: mask_hard has any target voxel in the 16x16 block at any frame.
+  occupied scoring cell: mask_hard has any target voxel in the 16x16 block at any frame.
   pred-positive cell : count of (sigmoid(logits)>0.5) voxels in the 16x16xT block
                        is >= k, for k in {1 (any), 2, 4, 8}.
 
 Reports, per checkpoint:
-  1. Scene-level recall (cluster_recall's analog on the native cell grid): fraction of
+  1. Scene-level recall (cluster_recall's analog on the native 8x8 grid of 64 px scoring cells): fraction of
      PRESENT scenes with >=1 cell both ground-truth- and pred-positive. Shown beside the logged
      cluster_recall.
-  2. Per-cell recall: sum(ground-truth&pred cells) / sum(ground-truth cells) over present.
+  2. Per-cell recall: sum(occupied&pred scoring cells) / sum(occupied scoring cells) over present.
   3. Per-cell false positives (FP) per scene: absent scenes -> mean cells predicted positive (+ rate/64, p50, p95);
-     present scenes -> mean non-target cells predicted positive.
+     present scenes -> mean unoccupied scoring cells predicted positive.
   4. The above swept over k.
 
 Verification against reference measurements (B1): identify the exact scenes saved as comp_1_ep33 (present)
 and comp_0_ep33 (absent) by matching the recomputed binarized prediction against
-the saved pred_{1,0}_ep33.npy, then dump their full 8x8 ground-truth + pred grids.
+the saved pred_{1,0}_ep33.npy, then dump their full 8x8 occupied-scoring-cell + pred grids.
 
 Needs a CUDA GPU for practical speed (Mamba kernels); data/run/checkpoint
 locations resolve under $LSL_DATA_ROOT / $LSL_RUNS_ROOT / $LSL_CKPT_ROOT:

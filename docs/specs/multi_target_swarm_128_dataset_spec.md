@@ -61,7 +61,7 @@ v0.6), the `grf_cluster` sampler (v2), and a parametric `chip_size` and
 GRF correlation length. **This spec is implementable as a single new
 YAML config plus tests** — no changes to `data_generator.py`. §4
 documents this explicitly with line references; §6.6 verifies it via
-a regression test against the slow_swarm and v1 chip-aware fixtures.
+a regression test against the slow_swarm and v1 `chip_aware` fixtures.
 
 ### 0.4 Coupling to v0.9 training spec (declared dependency)
 
@@ -92,7 +92,7 @@ drafting starts.**
 | GRF correlation length | ℓ = 0.75 chips | new (derived; §3.2.2) |
 | GRF fraction range | `[1/10, 2/3]` | v2 (unchanged) |
 | GRF fraction Beta | `(2, 5)` | v2 (unchanged) |
-| Per-chip count range | `[1, 3]` | new (derived; §3.2.3) |
+| Per-grid-cell count range | `[1, 3]` | new (derived; §3.2.3) |
 | Count noise σ | 1.0 | v2 (unchanged) |
 | Target-present fraction | 75% (`grf_absent_modulo: 4`) | v2 (unchanged) |
 | Parity rule | `idx % 4 == 3 → absent` | v2 (unchanged) |
@@ -241,7 +241,7 @@ field → more scattered placement. ℓ=0.75 is the principled default;
 empirical override is permitted at the visual gate but should be
 recorded in `dataset_metadata.json` for reproducibility.
 
-#### 3.2.3 Per-chip count range: [1, 3] with gradient preserved
+#### 3.2.3 Per-grid-cell count range: [1, 3] with gradient preserved
 
 **Choice:** `grf_count_range = (1, 3)`, `grf_count_noise_sigma = 1.0`
 (unchanged from v2).
@@ -257,7 +257,7 @@ density per pixel than v2**. That would change the *difficulty
 character* of the problem (targets crowd the scene; many would
 overlap or touch background-cluster cores) rather than just rescale.
 
-Reducing to [1, 3] gives mean per-chip count ≈ 2 (with gradient
+Reducing to [1, 3] gives mean per-grid-cell count ≈ 2 (with gradient
 preserved by the linear-by-field-value mapping in
 `_sample_grf_cluster_targets` Step D — see §3.2.5), so typical k=3
 non-empty grid cells × 2 targets ≈ 6 targets per present scene. Per-pixel
@@ -283,7 +283,7 @@ With Beta(2,5) on `[1/10, 2/3]` and T_chips = 16:
 - Lower edge p = 1/10 → k = round(1.6) = 2 non-empty grid cells.
 - Upper edge p = 2/3 → k = round(10.67) = 11 non-empty grid cells.
 
-Per-chip count distribution (gradient by field-value rank, range 1-3,
+Per-grid-cell count distribution (gradient by field-value rank, range 1-3,
 noise σ=1): mean ≈ 2, mode 2 with shoulders at 1 and 3.
 
 **Expected realized N per present scene:** typical 3–4 chips × 2
@@ -305,13 +305,13 @@ is designed to produce — comparable in *kind* to v2's scenes (clusters
 of 1–10 in 3–17 non-empty regions of an 8×8 grid) at 1/8 the linear
 scale.
 
-#### 3.2.5 Per-chip placement within a 32×32 chip
+#### 3.2.5 Per-grid-cell placement within a 32×32 grid cell
 
 `_sample_grf_cluster_targets` Step D uniformly samples target start
 positions in the rectangle `[cx_lo, cx_hi) × [cy_lo, cy_hi)` where
 `cx_hi = chip_col · cs + cs - square_edge`. For cs=32 and
 square_edge=2 this gives a 30×30 placement window per chip. Multiple
-targets in the same chip are drawn independently uniform — they can
+targets in the same grid cell are drawn independently uniform — they can
 overlap in pixel coordinates at frame 0 (and will then advect under
 independent per-target velocities, so by frame `t > 0` they
 typically separate). This matches v2 §3.2 placement exactly.
@@ -416,7 +416,7 @@ it via the existing two-fixture regression test.
 ```yaml
 # multi_target_swarm_128 — 128×128×64 GRF-clustered multi-target dataset
 # at the v0.6-success scale (slow velocities, saturated background swarm,
-# 2×2-square objects), with the v2 GRF clustering rescaled to a 4×4 chip
+# 2×2-square objects), with the v2 GRF clustering rescaled to a 4×4 sampler
 # grid.
 #
 # Purpose: controlled-isolation diagnostic instrument paired with a
@@ -465,12 +465,12 @@ chip_size: 32
 grf_fraction_range: [0.10, 0.6667]
 grf_fraction_beta: [2.0, 5.0]
 
-# GRF kernel length scales [ℓ_y, ℓ_x] in units of chips on the 4×4 grid.
+# GRF kernel length scales [ℓ_y, ℓ_x] in units of grid cells on the 4×4 grid.
 # Rescaled from v2's [1.5, 1.5] on the 8×8 grid to preserve
 # cluster-as-fraction-of-scene at 0.1875 (= 1.5/8 = 0.75/4).
 grf_corr_length: [0.75, 0.75]
 
-# Per-chip target count: linear-by-field-value mapping into [1, 3],
+# Target count per sampler grid cell: linear-by-field-value mapping into [1, 3],
 # plus Gaussian noise σ_count, clipped and rounded. Range reduced from
 # v2's [1, 10] to keep per-pixel target density commensurate with v2 at
 # 1024² (see spec §3.2.3). Core-to-edge gradient is preserved automatically
@@ -662,18 +662,18 @@ distance vs random expectation).
 **Threshold accommodation:** at 4×4 with typical k=3–4, the GRF
 contiguity signal is weaker than at v2's 8×8 with typical k=17. The
 test should assert that the GRF version is *more contiguous than
-random uniform-without-replacement chip selection at the same k*
+random uniform-without-replacement grid-cell selection at the same k*
 (Mann-Whitney p < 0.05, say), but should NOT assert the stronger v2
 §6.3 contiguity bound (which assumes 8×8 grid statistics).
 
 ### 6.4 Test: `test_swarm_grf_128_count_gradient`
 
-Sample 300 present scenes. For each, extract the per-chip GRF field
-value and the per-chip realized target count. Assert:
+Sample 300 present scenes. For each, extract the per-grid-cell GRF field
+value and the per-grid-cell realized target count. Assert:
 
 - Spearman rank correlation between field value and target count
-  (across non-empty grid cells, pooled across scenes) is positive and
-  significant (ρ > 0.3, p < 0.001).
+  (across non-empty grid cells, with the cells of all scenes taken together) is
+  positive and significant (ρ > 0.3, p < 0.001).
 - This is the v2 §6.4 test exactly, retargeted at the new dataset.
 
 ### 6.5 Test: `test_swarm_grf_128_mask_and_absent_parity`
@@ -699,7 +699,7 @@ Sample 200 scenes. Assert:
   `--total_scenes 2` and the same RNG seed used in the v1-era
   fixture-prep. Assert byte-identical outputs against
   `tests/data/swarm_compat_ref/`.
-- (b) Chip-aware regression: run `multi_target_swarm_1024.yaml`
+- (b) `chip_aware` regression: run `multi_target_swarm_1024.yaml`
   (v1) with `--total_scenes 2` and the v2-era fixture-prep seed.
   Assert SHA256 hashes match
   `tests/data/swarm_chip_aware_compat_ref_hashes.json`.

@@ -28,7 +28,7 @@ one in a file name, a column, a log, or an older document can look it up.
 | mark | A local maximum of the logit map within 2 px, in one frame. At or over the threshold it is what the scorer counts. | Candidate detection before the threshold; detection at or over it. |
 | off-target mark | A detection farther than 2.0 px from every target's recorded position. | False positive. "Off-target marks per 16 chip-frames" are false positives per 16 chip-frames. |
 | a target-frame found; a model that marks a share of target-frames | A visible target instance in one frame with a detection on it; the share of those detected. | True positive; recall, with what it is computed over (see target-frame below). |
-| caught, lost groups; caught rate | Detected and missed target groups; the share of target-present scenes with at least one target cell predicted positive. | Detected, missed (true positives, false negatives); scene-level recall. |
+| caught, lost groups; caught rate | Detected and missed target groups; the share of target-present scenes with at least one occupied scoring cell (64 px, 8 x 8 to a 512x512 scene) predicted positive. | Detected, missed (true positives, false negatives); scene-level recall. |
 | a cell flagged; false firing; flood | A cell the Stage 1 model predicts positive; positive predictions on cells without a target; a scene on which most cells are predicted positive. | Predicted positive; false positives; a high false-positive rate, with the number. |
 | mean chip recall at own `T_1` | The mean over chips of each chip's recall at that chip's own threshold. | Macro-averaged recall over chips, each at its per-chip threshold. |
 | `T_1`, split `T_1`, own `T_1` | The logit threshold at which a set of chips gives one false positive per 16 chip-frames, which is one per 512x512 scene-frame; taken over a whole split or over one chip. | The operating threshold at 1 false positive per scene-frame, split-level or per-chip. The symbol `T_1` stays as its name once defined. It is not the training set T1 (below). |
@@ -48,7 +48,7 @@ one in a file name, a column, a log, or an older document can look it up.
 | launch, as in "judged on more than one launch" | One training run from one seed. | Run; repeated runs with different seeds. |
 | tracked scene, followed target | A scene whose line of sight follows one target. In computer vision tracking is the association of detections over time. | Target-following scene (rate-tracked pointing). "Tracking" keeps its sense of associating detections over time. `tracked` in identifiers stays. The followed target keeps its name (below). |
 | budget, alone; mark score | The false-positive rate a threshold is set for; the logit at a candidate detection. | The false-positive rate, with its unit; detection score. |
-| group `T_1`, pooled threshold, whole-split `T_1`; pooled by | A threshold taken over a group of chips or scenes; grouped by. | Subset-level or split-level threshold; grouped by. A threshold is not an average, so it is never "micro-averaged". "Group-level" is not used for a threshold, since a group is a target. |
+| group `T_1`, pooled threshold, whole-split `T_1`, group-level threshold; pooled by | A threshold taken over a group of chips or scenes; grouped by. | Subset-level or split-level threshold; grouped by. A threshold is not an average, so it is never "micro-averaged". "Group-level" is not used for a threshold, since a group is a target. |
 | counted region | The voxels a metric is computed over. | Evaluation region. |
 | hit, hits, for a target-frame | A target-frame with a detection on it. | True positive. A cosmic-ray hit keeps its name (below). |
 | chip passes; kept epochs, kept checkpoints | Chips processed in training; the checkpoints a run saved. | Training samples seen; saved checkpoints. |
@@ -57,6 +57,14 @@ one in a file name, a column, a log, or an older document can look it up.
 | marked chip, drawn more often | A chip an index column flags, drawn `oversample_factor` times for each draw of another. | A chip flagged for oversampling; oversampled. |
 | pick, the pick | The rule that selects A1 or A3 for a scene. | The per-scene input-selection rule. |
 | walk, probe | The path from scenes to a scored model run end to end on a small set; a short timed or diagnostic run. | End-to-end run; diagnostic run. A linear probe is another thing and is named in full. |
+| loss, losses, for targets not detected; loss decomposition; residual loss | The target groups an end-to-end evaluation missed; their breakdown by the stage that missed them; the missed targets that remain after a change. | Missed targets (false negatives); breakdown of missed targets by stage; remaining missed targets. "Loss" is kept for the training objective. |
+| anchor, for a measurement a rerun is checked against | A measurement or configuration that a later run is compared with. | Reference measurement or reference configuration. In detection an anchor is an anchor box. |
+| truth, alone | The ground-truth mask or the targets' recorded positions. | Ground truth. |
+| flag, flags, flagging, flag rate; fire, fires, firing | A positive prediction of a model or a baseline, and the share of cells predicted positive; in the front end's artifact step, a pixel taken for an artifact. | Positive prediction; predicts positive; positive-prediction rate, and false-positive rate where the cells hold no target. For the artifact step: a pixel classified as an artifact. |
+| pool, pools, pooling, of results | Results of several scenes or chips taken together. | A metric taken over several scenes or chips is micro-averaged; a threshold taken over them is set over the subset. Pooling keeps its sense of any spatial or temporal reduction of an array, into cells or chips included. |
+| show rate (`group_show_rate`) | The share of ground-truth target groups with at least one of their voxels a background-subtracted voxel of the registered-residual baseline (`localizer.gate.registered_residual`). | Not replaced: a page that uses it states what it computes, as here. The key `group_show_rate` stays. |
+| look-alike; terrain feature that looks like a target | Terrain or other clutter that a detector can take for a target. | Distractor. |
+| reject, classifier rejects, of a true target | A target group with a proposed chip that the classifier scored negative on every proposed chip. | False negatives at the classifier. The JSON keys (`stage2_reject`) keep their words. |
 
 ## Names that stay, and what they mean
 
@@ -67,16 +75,17 @@ one in a file name, a column, a log, or an older document can look it up.
 | target-frame | One ground-truth target in one frame: the instance that frame-level recall is counted over. "Counted visible" says which instances enter the denominator: visible, and 12 px or more from the scene's edge. |
 | target, group | Two meanings, and a page says which it means at first use. For Stage 1 and the classifier: a 3D connected component of the ground-truth mask, which can hold more than one mover. For the front end, track-before-detect, and Stage 3: a target of the scene record, counted at its recorded position in each frame (`docs/architecture.md`, "What "region" and "target" mean"). |
 | chip | A 128x128x64 crop of a scene, as in remote sensing. |
-| cell | One 128 px square of the grid a scene is cut into; a chip is cut at a cell. Stage 1's per-cell measures use a finer grid, 8 x 8 cells of 64 x 64 px on a 512x512 scene (`docs/gate.md`). |
+| cell | One 128 px square of the grid a scene is cut into; a chip is cut at a cell. Stage 1's per-cell measures use another square, the scoring cell: 8 x 8 scoring cells of 64 x 64 px on a 512x512 scene (`docs/gate.md`). |
 | T1, T4, T10 | The training sets of 1800, 11 625, and 31 001 chips (`docs/data.md`, "The training chip sets, T4 and T10"). Written with the chip count at first use, and never beside the threshold `T_1` without both being defined. |
 | Block A, Block B | The two parts of the training chip sets: chips of scenes 600 to 2399, and chips of the new scenes 3000 to 5999. |
+| block, for an index range | A contiguous index range of scenes and the chips cut from them. A page may say "index range" or "block"; the chip cutter's `--block` flag, the config keys `block_a` and `block_b`, and the messages of the chip cutter and of the Stage 3 data reader and trainer say block. Block A and Block B are the two ranges of the training chip sets; B01, B02, and so on name sub-ranges of Block B. |
 | raw region, `a1_and_a3` | Evaluation regions: the voxels a metric is computed over. |
 | present, absent (scenes and chips) | Target-present and target-absent: positive and negative samples. |
 | smoke | A smoke test: the real command on a tiny input. |
 | stage | One model or non-learned step of the cascade. |
 | followed target | In a target-following scene, the target the line of sight follows. The pages use this one phrase for it. |
 | strict, track-aware | The two ways track-before-detect's detections are matched to ground truth (`docs/track_integration.md`): track-aware sets apart detections beside a track and counts them as neither true nor false positives; strict counts every detection off a target as a false positive. |
-| hit (sensor) | A cosmic-ray hit: one pixel bright in one frame, a sensor artifact the front end cleans. |
+| hit (sensor) | A cosmic-ray hit: one pixel bright in one frame, a sensor artifact the front end corrects. |
 | chip-frame | One chip in one frame: the unit a false-positive rate is stated per. Sixteen chip-frames cover one 512x512 scene-frame. |
 | occupied, empty (cell or chip) | A cell or chip of a target-present scene that holds at least one ground-truth voxel, or none. An empty chip is not a target-absent scene's chip. |
 | ground-stabilized | The pointing mode with the sensor's own motion removed, so the terrain is nearly still. It pairs with target-following. |
@@ -84,6 +93,23 @@ one in a file name, a column, a log, or an older document can look it up.
 | least-travel rule, parity rule, settle | Each a rule or event of one component, defined where the component is described: the least-travel rule of the front end's alignment (`docs/front_end.md`); the parity rule of the scene generator, by which a scene's index makes it target-absent (`idx % 4 == 3`, `docs/data.md`); the settle of the Stage 1 trainer's checkpoint selection (`gate_settle_min_epoch`, `docs/gate.md`). |
 | precision ladder, L0 to L3; rung, lever | A cumulative series of Stage 1 ablation runs (`docs/results.md`, `docs/history.md`). A rung is one step of it and a lever one intervention. |
 | S-raw, S-A1, S-A3, M, E3 | Row names of the Stage 3 test-set tables (`docs/results.md`, `docs/segmenter.md`), defined beside the tables: the single-channel models on the raw chip, the A1 residual, and the A3 residual; the 5-channel early-fusion model; and E3, an ensemble of those three single-channel models by logit averaging. E3 is not called a baseline. |
+
+## Printed and written text that keeps the older words
+
+Some lines a program prints or writes keep an older word because a test, a
+config's regular expression, or a page that quotes the line matches on its
+text, or because later runs are compared with the record's files by it. They
+stay as they are, and this table gives the standard term for each.
+
+| Text as printed or written | Where it comes from, and what reads it | Standard term |
+|---|---|---|
+| `lenient=`, `loss:`, `S2-reject=`, `of loss`, in the per-target recall line | Printed by `localizer.pipeline.per_target_recall` for each Stage 1 model, and for the registered-residual baseline under `--proposer registered_residual`; `docs/runbook.md` quotes the line. | `lenient`: centroid-chip recall, the share of target groups whose centroid chip is proposed and scored positive by the classifier. `loss`: the missed target groups (false negatives). `S2-reject`: false negatives at the classifier (Stage 2). `proposal-model-miss`: missed at the proposal step (by the Stage 1 model, or by the registered-residual baseline when it proposes). |
+| `no proposal`, `flagged`, `proposer`, `classifier reject`, under `meta.loss_classes` | Written by `localizer.pipeline.per_target_recall` into its JSON with `--proposer registered_residual`; later runs are compared with the record's files. | Missed at the proposal step (no chip of the group was proposed); predicted positive; region-proposal method; false negative at the classifier. |
+| `(<n> truth of <n> voxels)` in the `pos_weight =` line; the `# truth voxels` line | The line `scripts/segmenter/pos_weight.py` logs, which `docs/runbook.md` quotes; the comment line it writes into a config's generated `pos_weight` block, which is not edited by hand. | Ground-truth voxels. |
+| `common region of <stem>`; `common region` in Markdown headings | The error and the table headings of `scripts/segmenter/score_chips.py`; `tests/segmenter/test_score_chips.py` matches the error. | Common evaluation region: the voxels where every baseline has a score and both residual input configurations have an input. |
+| `block` in messages; `training block` | Four messages of `scripts/data/cut_training_chips.py` and two of `localizer.segmenter.chip_data`, matched by tests under `tests/synth/` and `tests/segmenter/`; the `training block` log line of `localizer.segmenter.chip_train`, matched by `tests/segmenter/test_chip_train.py`. | Index range (see block above). |
+| `unknown proposer` | The error of `localizer.pipeline.proposers` for a name it does not know; `tests/pipeline/test_proposers.py` matches it. | Region-proposal method. |
+| `[epoch <n>] wall train=<s>s dev=<s>s` | The Stage 3 trainer's log line (`localizer.segmenter.chip_train`); `epoch_regex` in `configs/run/run_tooling.yaml` and tests under `tests/run/` match it. | `epoch`: under `train_order: permutation_stream`, an interval of 225 optimizer steps (the epoch row above). `dev`: the validation chips. |
 
 ## Identifiers keep the older words
 

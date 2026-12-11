@@ -16,8 +16,8 @@ alone), and the method variants A1, A3, A4 and A5 of
   scenes, with A1's residual compared voxel by voxel to the new code's
   (section 6 item 7), and each predictor variant's registered residual on the
   reference grid (section 6 item 6's "lined-up");
-- **lined** (``A3_lined``): the new code's predictor residual as formed on
-  its canvas, cut to the reference grid, on ground-stabilized scenes
+- ``A3_lined``: the new code's predictor residual, registered on its canvas
+  and cut to the reference grid, on ground-stabilized scenes
   (section 6 item 7);
 - **exact** (``A1_exact``, ``A3_exact``): on the breakdown subset, registered
   by the recorded whole terrain displacement (an oracle alignment); not methods.
@@ -27,7 +27,7 @@ its residual is the input frames minus its prediction of the background.
 The methods see the volume and the pointing file. The ground-truth mask and the
 scene record are read here, to score them; the breakdown subset also
 re-renders each scene with its parts kept (``localizer.synth.layered``) to
-measure how much of a target's own light each method keeps.
+measure how much of a target's own rendered signal each method keeps.
 
 Scoring is ``score_front_ends.py``'s (brief_0013 section 6): the matched
 filter, candidate detections, thresholds at fixed rates of false positives,
@@ -45,8 +45,8 @@ completes; a rerun resumes from what is written. The aggregated results go to
 
 ``--pointing-only`` runs the alignment from the pointing path alone
 (brief_0014 section 13.3 item 2): no alignment measured from the image, no
-frozen or lined comparison, no oracle-alignment runs; the
-breakdown subset still gets the render check and "kept" for every method.
+frozen or ``A*_lined`` comparison, no oracle-alignment runs; the
+breakdown subset still gets the render check and signal retention (``kept``) for every method.
 ``--residual-out`` also writes the residuals of ``--residual-arms`` from the
 alignment by the pointing path, in the sensor's frame, with a record per scene, as a derived
 dataset (``localizer.gate.residual_dataset``; brief_0014 section 8 step 3).
@@ -98,7 +98,7 @@ from localizer.gate import terrain_alignment as ta  # noqa: E402
 
 ARMS = ("A1", "A3", "A4", "A5")              # brief_0014 section 5; A2 is dropped
 EXACT_ARMS = ("A1", "A3")                    # brief_0014 section 5: exact on the breakdown subset
-WAYS = ("pointing", "measured")              # brief_0014 section 5: the two ways on target-following scenes
+WAYS = ("pointing", "measured")              # brief_0014 section 5: the two alignment modes on target-following scenes
 MODES = {"ground_stabilized": "gs", "tracked": "tr"}
 TARGET_PARTS = ("followed", "others")
 FOUND_SHARE = 0.5                            # a target is detected when detected in at least half its frames (brief_0013 item 2)
@@ -201,7 +201,7 @@ def _score_arm(residual: np.ndarray, valid: np.ndarray, shifts: np.ndarray | Non
         a: The script's arguments.
         mf: The matched filter ``(residual, valid) -> score``.
         keep_near: Also keep the method's score at each target-frame (the
-            maximum within ``--near-px``), for "kept" on the breakdown subset.
+            maximum within ``--near-px``), for signal retention on the breakdown subset.
 
     Returns:
         The record.
@@ -229,7 +229,7 @@ def _frozen_check(new_a1: pf.PointedArmOutput, frozen_a1: fe.ArmOutput, new_shif
 
 
 def score_scene(job: tuple) -> dict:
-    """Run and score every method and way on one scene; the breakdown extras when asked.
+    """Run and score every method and alignment mode on one scene; the breakdown extras when asked.
 
     Args:
         job: ``(data_dir, idx, label, breakdown, args_dict)``.
@@ -433,7 +433,7 @@ def _write_residuals(a: argparse.Namespace, idx: int, label: int, shape: tuple[i
 def _breakdown(idx: int, vol: np.ndarray, rec: dict, pnt: np.ndarray, tr: dict, a: argparse.Namespace,
                fcfg: fe.FrontEndConfig, pieces: fe.PieceConfigs, cleaning: sa.CleaningResult, mf,
                ocfg: ofc.OneFrameContrastConfig, near_truth: np.ndarray, sig: float) -> dict:
-    """brief_0014 section 6 item 8 on one scene: render check, the target light's own score, the oracle-alignment runs.
+    """brief_0014 section 6 item 8 on one scene: render check, the rendered target signal's own score, the oracle-alignment runs.
 
     With ``--pointing-only`` the oracle-alignment runs are left out (section 13.3 item 2)."""
     from localizer.synth import layered as L
@@ -654,7 +654,7 @@ def _ground_speed_view(scenes: list[dict]) -> dict:
 
 
 def _alignment_view(scenes: list[dict]) -> dict:
-    """brief_0014 section 6 item 4: alignment error per scene against the recorded terrain displacement, per way."""
+    """brief_0014 section 6 item 4: alignment error per scene against the recorded terrain displacement, per alignment mode."""
     out = {}
     for way in WAYS + ("frozen",):
         e = [s["alignment"][way]["error_px"]["rms"] for s in scenes if way in s["alignment"]]
@@ -669,7 +669,7 @@ def _alignment_view(scenes: list[dict]) -> dict:
 
 
 def _cleaning_view(scenes: list[dict]) -> dict:
-    """brief_0014 section 6 item 9: the artifact correction against the record, found, missed and flagged."""
+    """brief_0014 section 6 item 9: the artifact correction against the record, found, missed and classified as artifacts."""
     cl = [s["cleaning"] for s in scenes]
     tot = {k: sum(c[k] for c in cl) for k in cl[0]} if cl else {}
     if tot:
@@ -701,7 +701,7 @@ def _arm_groups(arm: str, groups: dict[str, list[dict]]) -> dict[str, list[dict]
 
 
 def summarize(scenes: list[dict], a: argparse.Namespace) -> tuple[dict, dict, dict]:
-    """The split's three JSONs: the per-scene view and the pieces; the aggregated blocks; item 5 by alignment error.
+    """The split's three JSONs: the per-scene view and the parts; the aggregated blocks; item 5 by alignment error.
 
     Returns:
         ``(main, pooled, by_alignment)``. ``main`` holds items 1 to 3 per method
@@ -721,7 +721,7 @@ def summarize(scenes: list[dict], a: argparse.Namespace) -> tuple[dict, dict, di
         main["arms"][arm], pooled["arms"][arm] = {}, {}
         for g, sc in _arm_groups(arm, groups).items():
             main["arms"][arm][g], pooled["arms"][arm][g] = _arm_view(sc, arm, split_thr, a, get)
-        # Item 5: items 1 to 4 grouped by the scene's alignment error in the variant's own way.
+        # Item 5: items 1 to 4 grouped by the scene's alignment error in the variant's own alignment mode.
         if arm[:2] in ARMS and not arm.endswith(("_frozen", "_lined")):
             way = way_of(arm)
             by: dict = {}
@@ -761,7 +761,7 @@ def summarize(scenes: list[dict], a: argparse.Namespace) -> tuple[dict, dict, di
 
 
 def _kept(scenes: list[dict], arm: str, a: argparse.Namespace) -> dict:
-    """Kept (brief_0013 item 6): the method's score at a target over its own light's score, where that light scores >= kept_sigma.
+    """Signal retention (``kept``, brief_0013 item 6): the method's score at a target over its own rendered signal's score, where that signal scores >= kept_sigma.
 
     Medians over target-frames: all, by the target's mean ground speed, and
     for the followed target and the others apart.
@@ -786,7 +786,7 @@ def _kept(scenes: list[dict], arm: str, a: argparse.Namespace) -> dict:
     r, v, f = np.concatenate(ratios), np.concatenate(speeds), np.concatenate(fol)
 
     def med(sel: np.ndarray) -> dict:
-        """Count and median of the kept ratios selected by a bool mask."""
+        """Count and median of the signal-retention ratios selected by a bool mask."""
         return {"target_frames": int(sel.sum()), "median": float(np.median(r[sel])) if sel.any() else None}
 
     out = {"all": med(np.ones(r.size, dtype=bool)), "followed": med(f), "others": med(~f)}
@@ -798,7 +798,7 @@ def _kept(scenes: list[dict], arm: str, a: argparse.Namespace) -> dict:
 
 
 def summarize_breakdown(scenes: list[dict], a: argparse.Namespace) -> dict:
-    """The breakdown JSON (item 8): render check, kept by speed and the followed target apart, the oracle-alignment runs scored."""
+    """The breakdown JSON (item 8): render check, signal retention by speed and the followed target apart, the oracle-alignment runs scored."""
     bd = [s for s in scenes if "breakdown" in s]
     groups = groups_by_mode(bd)
     out: dict = {"scenes": len(bd), "groups": {g: len(sc) for g, sc in groups.items()},
@@ -871,11 +871,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--cell-px", type=int, default=64, help="Cell of the absent-scene positive predictions, px.")
     p.add_argument("--truth-guard-px", type=int, default=2, help="Ground truth grown by this for the residual RMS, px.")
     p.add_argument("--near-px", type=float, default=1.0, help="Score at a target: maximum within this radius, px.")
-    p.add_argument("--kept-sigma", type=float, default=6.0, help="Kept over target-frames whose light scores this or more.")
+    p.add_argument("--kept-sigma", type=float, default=6.0, help="Kept over target-frames whose rendered signal scores this or more.")
     p.add_argument("--slow-cloud-px-per-frame", type=float, default=0.25, help="Kept for score_front_ends' helpers.")
     p.add_argument("--pointing-only", action="store_true",
                    help="The alignment from the pointing path alone: no alignment measured from the image, "
-                        "frozen or lined comparison, or oracle-alignment runs (brief_0014 section 13.3 item 2).")
+                        "frozen or A*_lined comparison, or oracle-alignment runs (brief_0014 section 13.3 item 2).")
     p.add_argument("--residual-out", default=None,
                    help="Also write the residuals of --residual-arms, aligned from the pointing path, sensor's frame, "
                         "under this dataset folder (localizer.gate.residual_dataset; brief_0014 section 8 step 3).")
@@ -891,7 +891,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main() -> None:
-    """Score a folder of layered_v2 scenes with every method and way, and write the per-scene file and the aggregated JSONs."""
+    """Score a folder of layered_v2 scenes with every method and alignment mode, and write the per-scene file and the aggregated JSONs."""
     a = build_parser().parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     n_cpu = len(os.sched_getaffinity(0))

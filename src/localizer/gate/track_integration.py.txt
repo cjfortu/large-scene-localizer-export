@@ -84,10 +84,10 @@ class TrackIntegrationConfig:
         scale_samples: Voxels sampled to measure a spread and a covariance, >= 16.
         min_group_voxels: Fewest voxels for a scale to be measured, >= 16.
         sample_seed: Seed of the voxel samples.
-        pick_frame_ratio_max: Section 5.6's rule, its first reading: the
+        pick_frame_ratio_max: Section 5.6's rule, its first statistic: the
             largest median over frames of A1's score spread over the spread
             of its frame-to-frame difference for which a scene may take A1, > 0.
-        pick_pairs_max: Section 5.6's rule, its second reading: the most
+        pick_pairs_max: Section 5.6's rule, its second statistic: the most
             residual-clutter pairs a frame for which a scene may take A1, >= 0.
         pick_pair_level: Level a residual-clutter pair's two voxels both pass, in
             units of the frame-to-frame difference's spread, > 0.
@@ -767,7 +767,7 @@ def bending_sum(score: np.ndarray, shifts_px: np.ndarray, cfg: TrackIntegrationC
     ``t0``. Each run is a max-plus recursion over (position, velocity): the
     velocity of a step may differ from the step before by one grid step on
     each axis. A step's displacement is the whole-pixel difference of
-    ``round(v (t - a) + d_t - d_a)`` (halves up) with ``a`` the run's anchor frame, so a
+    ``round(v (t - a) + d_t - d_a)`` (halves up) with ``a`` the run's reference frame, so a
     path at constant velocity is the straight path rounded frame by frame. At
     ``t0`` the best arrival and the best departure within one grid step of its
     velocity are joined. Sums are of the standardized score; voxels with no
@@ -994,7 +994,7 @@ def _leftover_pairs(z: np.ndarray, ok: np.ndarray, level: float, offset_px: int)
 
 
 def pick_statistics(score_a1: np.ndarray, shifts_px: np.ndarray, cfg: TrackIntegrationConfig) -> dict:
-    """Two readings of a cloud's residual clutter in A1's matched-filter score, for the choice of spec_0004 section 5.6.
+    """Two statistics of a cloud's residual clutter in A1's matched-filter score, for the choice of spec_0004 section 5.6.
 
     A1 (artifact-corrected, registered, the median over time taken away) leaves a
     cloud's residual clutter where the cloud moved over the ground; A3 removes most of it, and
@@ -1069,7 +1069,7 @@ def pick_statistics(score_a1: np.ndarray, shifts_px: np.ndarray, cfg: TrackInteg
 
 
 def pick_arm(stats: dict, cfg: TrackIntegrationConfig) -> str:
-    """Section 5.6's choice: ``"A1"`` when neither reading of ``pick_statistics`` passes its limit, ``"A3"`` otherwise.
+    """Section 5.6's choice: ``"A1"`` when neither statistic of ``pick_statistics`` passes its limit, ``"A3"`` otherwise.
 
     A scene takes A3 when its frame ratio is over ``cfg.pick_frame_ratio_max``
     or its residual-clutter pairs a frame are over ``cfg.pick_pairs_max``, and when

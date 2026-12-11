@@ -69,26 +69,27 @@ class DataGenerator:
             ``square_edge=2`` at all scales after v0.
         square_edge: Edge length of square targets/swarm members in pixels.
         target_sampler: 'single' (one target per scene, v0/v0.5/v0.6),
-            'chip_aware' (multi-target uniform-without-replacement chip
-            selection, v1), or 'grf_cluster' (multi-target GRF-clustered
-            chip selection, v2).
-        chip_size: Chip side length in pixels for 'chip_aware' and
-            'grf_cluster' samplers.
+            'chip_aware' (multi-target uniform-without-replacement sampler
+            grid cell selection, v1), or 'grf_cluster' (multi-target
+            GRF-clustered sampler grid cell selection, v2).
+        chip_size: Side of a sampler grid cell in pixels, for 'chip_aware'
+            and 'grf_cluster' samplers.
         chip_nonempty_range: 'chip_aware' only -- (k_lo, k_hi) inclusive
-            range for the per-scene uniform-integer chip count k.
+            range for the per-scene uniform-integer count k of occupied
+            sampler grid cells.
         chip_target_count_range: 'chip_aware' only -- (m_lo, m_hi) inclusive
-            range for the per-chip uniform-integer target count m_c.
+            range for the per-grid-cell uniform-integer target count m_c.
         grf_fraction_range: 'grf_cluster' only -- (p_lo, p_hi) range to
             rescale the Beta-distributed fraction draw into.
         grf_fraction_beta: 'grf_cluster' only -- (alpha, beta) parameters
             for the Beta distribution on the per-scene fraction u.
         grf_corr_length: 'grf_cluster' only -- ([l_y, l_x]) correlation
-            length scales (in units of chips) for the squared-exponential
-            kernel.
+            length scales (in units of sampler grid cells) for the
+            squared-exponential kernel.
         grf_count_range: 'grf_cluster' only -- (lo, hi) clip bounds for
-            the per-chip target count m_c.
+            the per-grid-cell target count m_c.
         grf_count_noise_sigma: 'grf_cluster' only -- standard deviation
-            of the additive Gaussian noise on the per-chip count.
+            of the additive Gaussian noise on the per-grid-cell count.
         grf_jitter: 'grf_cluster' only -- diagonal jitter added to the
             covariance matrix before Cholesky decomposition.
         grf_absent_modulo: 'grf_cluster' only -- parity rule modulus;
@@ -389,7 +390,7 @@ class DataGenerator:
 
         Dispatches on ``self.target_sampler``: 'single' (default) runs the
         original v0/v0.5/v0.6 code path bit-identically; 'chip_aware' runs
-        the v1 multi-target chip-aware path; 'grf_cluster' runs the v2
+        the v1 multi-target ``chip_aware`` path; 'grf_cluster' runs the v2
         GRF-clustered multi-target path.
         """
         if self.target_sampler == "grf_cluster":
@@ -414,7 +415,7 @@ class DataGenerator:
         logger.debug("Saved scene %d: %s, %s", idx, a_filename, m_filename)
         return a_filename, m_filename
 
-    # ----- multi-target chip-aware path (v1 spec) -----
+    # ----- multi-target chip_aware path (v1 spec) -----
 
     def _sample_chip_aware_targets(
         self, rng: np.random.Generator,
@@ -524,7 +525,7 @@ class DataGenerator:
         Used by ``_generate_video_chip_aware`` (v1) and any other path that
         wants the combined-draw convenience. RNG draw order is bg_dir,
         bg_spd, then per-target (tgt_dir, tgt_spd) -- identical to v1's
-        pre-refactor implementation, so v1 chip-aware reproducibility is
+        pre-refactor implementation, so v1 ``chip_aware`` reproducibility is
         preserved bit-identical.
 
         Args:
@@ -613,7 +614,7 @@ class DataGenerator:
     def _generate_video_chip_aware(
         self, idx: int, rng: np.random.Generator,
     ) -> Tuple[Path, Path]:
-        """Multi-target chip-aware scene generation (v1 spec)."""
+        """Multi-target ``chip_aware`` scene generation (v1 spec)."""
         assert idx >= 0
         self.has_mover = 1 if idx % 2 == 0 else 0
         label = self.has_mover
@@ -690,9 +691,9 @@ class DataGenerator:
 
         Returns:
             target_positions: (N, 2) float64 array of target starts
-                (cx=col, cy=row). N is determined by the sampler (Stages
-                A-D of §3.2), not fixed. Always non-empty in practice
-                because the per-chip count clip lower bound is 1 and
+                (cx=col, cy=row). N is determined by the sampler (Steps
+                A-D of section 3.2), not fixed. Always non-empty in practice
+                because the per-grid-cell count clip lower bound is 1 and
                 k >= 1.
         """
         cs = self.chip_size
@@ -714,7 +715,7 @@ class DataGenerator:
         chip_order = np.argsort(f)[::-1]
         non_empty_chip_indices = chip_order[:k]
 
-        # Step D -- per-chip count (field-rank linear mapping + noise +
+        # Step D -- per-grid-cell count (field-rank linear mapping + noise +
         # clip) and per-target placement.
         f_at_non_empty = f[non_empty_chip_indices]
         f_min = float(f_at_non_empty.min())
@@ -761,7 +762,7 @@ class DataGenerator:
             4. z ~ N(0, I_T)
             5. for each non-empty sampler grid cell in descending field order:
                 a. eps_c ~ Normal(0, sigma_count)
-                b. m_c integer cx/cy uniform draws inside chip bounds
+                b. m_c integer cx/cy uniform draws inside the sampler grid cell's bounds
             6. N target velocities (tgt_dir then tgt_spd per target)
           7. bg starting positions: rng.integers x size n_circles, then y.
         """

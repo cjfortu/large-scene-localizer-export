@@ -42,7 +42,7 @@ from localizer.synth.layered import load_scene_record  # noqa: E402
 
 REPO = Path(__file__).resolve().parents[2]
 ARMS = ("A1", "A3", "A5")
-RING_PX = 6.0          # ring radius drawn around a target, px (three PSF FWHM, clear of its light)
+RING_PX = 6.0          # ring radius drawn around a target, px (three PSF FWHM, clear of its footprint)
 RESIDUAL_SPAN = 5.0    # residual panels run from -5 to +5 read-noise sigma
 RAW_PERCENTILES = (0.5, 99.5)  # raw panel from the frame's 0.5th to 99.5th percentile
 

@@ -2,7 +2,7 @@
 # targets at 8.0 to 10.0 px/frame, a speed at which the front end refuses most
 # target-following scenes (brief_0019 Note 1 item 7, the sixth stand-in).
 #
-# Why this speed. After the pointing path the front end lines the frames up
+# Why this speed. After the pointing path the front end registers the frames
 # on the ground every frame shares, which along an axis is the frame's side
 # less the line of sight's travel along it, and it needs one 64 px seed tile
 # of it (pointed_front_end.common_ground, terrain_alignment.tile_grid). A

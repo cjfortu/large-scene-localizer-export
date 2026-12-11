@@ -28,10 +28,10 @@ this, because every local background estimate is raised by light. On a
 static texture of independent point sources through the PSF (as sharp as
 light gets) the noise-free ratio ``S / E`` reached -0.13 over 128 x 128 px,
 so a texture peak with an excess above about ``shape_z sigma_s / 0.13``
-(23 read-noise sigma in one frame) can be flagged. The time mean has
-``sqrt(T)`` less noise, so a static scene reaches that limit at 8x lower
-contrast at T = 64: such a texture of 4 sigma per-frame contrast gave 554
-false hot pixels on 64 x 256 x 256 px, and the same field blurred by a 2 px
+(23 read-noise sigma in one frame) can be classified as an artifact. The
+time mean has ``sqrt(T)`` less noise, so a static scene reaches that limit at
+8x lower contrast at T = 64: such a texture of 4 sigma per-frame contrast gave
+554 false hot pixels on 64 x 256 x 256 px, and the same field blurred by a 2 px
 Gaussian gave none at 4 sigma and 55 at 16 sigma. A scene that moves across
 the sensor during the volume blurs in the time mean and is far less exposed.
 
@@ -74,7 +74,7 @@ _EIGHT_NEIGHBOURS = np.array([(-1, -1), (-1, 0), (-1, 1), (0, -1),
 
 @dataclass(frozen=True)
 class SensorArtifactConfig:
-    """Values of the hot-pixel and hit cleaner, loaded from YAML.
+    """Values of the hot-pixel and hit artifact correction, loaded from YAML.
 
     Every field is required, so the YAML file is the only place a value is set
     (``configs/gate/sensor_artifacts.yaml`` carries the reasons). A bad value
@@ -92,16 +92,16 @@ class SensorArtifactConfig:
         ring_outer_radius_px: Outer radius of the background ring, in pixels,
             > ``ring_inner_radius_px``. The ring is every pixel centre at a
             distance in ``[inner, outer]`` from the pixel.
-        excess_z: Brightness test: a flagged pixel exceeds the ring median by
-            at least ``excess_z`` noise sigma. > 0.
-        shape_z: Shape test: a flagged pixel's shape statistic lies below
-            ``-shape_z`` times its own noise sigma. > 0.
+        excess_z: Brightness test: a pixel classified as an artifact exceeds
+            the ring median by at least ``excess_z`` noise sigma. > 0.
+        shape_z: Shape test: the shape statistic of a pixel classified as an
+            artifact lies below ``-shape_z`` times its own noise sigma. > 0.
         ratio_fraction: The ratio threshold as a fraction of ``rho_min``,
             ``c = ratio_fraction * rho_min``, in ``(0, 1)``: 0 would make a
             spike indistinguishable from flat noise, 1 would put light at the
             threshold.
-        hot_frame_fraction: A pixel flagged in at least this fraction of the
-            frames is a hot pixel, in ``(0, 1]``.
+        hot_frame_fraction: A pixel classified as an artifact in at least
+            this fraction of the frames is a hot pixel, in ``(0, 1]``.
         spread_cell_px: Side of the cell over which ``shape_spread`` measures
             the scene's own spread of the shape statistic, px, int >= 8.
         spread_step_px: Spacing of the sample pixels of ``shape_spread``,
@@ -390,7 +390,8 @@ def shape_noise_map(config: SensorArtifactConfig, rho_min: float, height: int,
     factor, more near edges.
 
     Args:
-        config: Cleaner config; uses the ring radii and ``ratio_fraction``.
+        config: Artifact-correction config; uses the ring radii and
+            ``ratio_fraction``.
         rho_min: The PSF's ratio floor, from ``psf_edge_ratio_min``.
         height: Frame height ``H``, pixels, >= 3.
         width: Frame width ``W``, pixels, >= 3.
@@ -582,7 +583,7 @@ def spike_statistics(images: np.ndarray, config: SensorArtifactConfig,
     Args:
         images: Images, axis order ``(N, H, W)``, counts, any real dtype,
             finite, ``H, W >= max(3, floor(ring_outer_radius_px) + 1)``.
-        config: Cleaner config.
+        config: Artifact-correction config.
         noise_sigma_counts: White noise sigma of one pixel of ``images``,
             counts, > 0.
 
@@ -621,7 +622,8 @@ def shape_spread(images: np.ndarray, config: SensorArtifactConfig,
 
     Args:
         images: Images, axis order ``(N, H, W)``, counts.
-        config: Cleaner config; uses ``spread_cell_px`` and ``spread_step_px``.
+        config: Artifact-correction config; uses ``spread_cell_px`` and
+            ``spread_step_px``.
         noise_sigma_counts: White noise sigma of one pixel, counts, > 0.
 
     Returns:
@@ -660,17 +662,18 @@ def spike_flags(images: np.ndarray, config: SensorArtifactConfig,
     Per pixel, with ``p`` its value, ``b`` the median of the in-frame ring
     pixels at distance ``[ring_inner_radius_px, ring_outer_radius_px]`` and
     ``e`` the mean of its neighbours minus ``b``: ``E = p - b`` and
-    ``S = e - c E`` with ``c = ratio_fraction * rho_min``. A pixel is flagged
-    when ``E >= excess_z * noise_sigma`` and ``S < -shape_z * sigma_s``, with
-    ``sigma_s`` the noise sigma of ``S`` at that pixel (``shape_noise_map``).
+    ``S = e - c E`` with ``c = ratio_fraction * rho_min``. A pixel is
+    classified as an artifact when ``E >= excess_z * noise_sigma`` and
+    ``S < -shape_z * sigma_s``, with ``sigma_s`` the noise sigma of ``S`` at
+    that pixel (``shape_noise_map``).
 
     Light of any amplitude on a flat background has ``S = (rho - c) E >= 0``
     before noise when the ring sees only the background. A point's own PSF
     tail raises the ring median by at most 4.5 percent of the point's peak at
     FWHM 2 px (a centred point), which lowers ``S`` by ``(1 - c)`` times that
-    and still leaves ``S >= 0.24 E``. So light is flagged only by a noise
-    excursion of more than ``shape_z`` sigma, never deterministically, while a
-    spike of amplitude ``A`` moves ``S`` by ``-c A``.
+    and still leaves ``S >= 0.24 E``. So light is classified as an artifact
+    only by a noise excursion of more than ``shape_z`` sigma, never
+    deterministically, while a spike of amplitude ``A`` moves ``S`` by ``-c A``.
 
     Frame edges. Nothing outside the frame is used and nothing is mirrored.
     The pixel-integrated Gaussian is separable, so the mean of the two
@@ -700,7 +703,7 @@ def spike_flags(images: np.ndarray, config: SensorArtifactConfig,
     Args:
         images: Images, axis order ``(N, H, W)``, counts, any real dtype,
             finite, ``H, W >= max(3, floor(ring_outer_radius_px) + 1)``.
-        config: Cleaner config.
+        config: Artifact-correction config.
         noise_sigma_counts: White noise sigma of one pixel of ``images``,
             counts, > 0. Read noise for a raw frame, read noise over
             ``sqrt(T)`` for a mean of ``T`` frames.
@@ -793,7 +796,7 @@ def replace_pixels(volume: np.ndarray, replaced: np.ndarray, *,
     linear in ``volume``: ``replace_pixels(a + b, m) = replace_pixels(a, m) +
     replace_pixels(b, m)``. That is what lets the same mask be applied to the
     separate additive parts of a scene and have the parts still add up to the
-    cleaned whole.
+    corrected whole.
 
     Args:
         volume: Frames, axis order ``(T, H, W)``, counts, any real dtype,
@@ -806,7 +809,7 @@ def replace_pixels(volume: np.ndarray, replaced: np.ndarray, *,
             ``ring_outer_radius_px``.
 
     Returns:
-        Cleaned frames, float64, shape ``(T, H, W)``, counts.
+        Corrected frames, float64, shape ``(T, H, W)``, counts.
     """
     v = _as_images(volume, "volume", 1)
     m = np.asarray(replaced)
@@ -866,13 +869,14 @@ def clean(volume: np.ndarray, config: SensorArtifactConfig) -> CleaningResult:
        (``spike_flags`` at the read noise). The plain test: with the scene's spread as a floor here too, a
        textured cell's floor of several read-noise sigma hid hot pixels of 30
        to 47 sigma and half the hits on validation scenes, while without it
-       a strongly textured cloud leaves some of its own voxels flagged as hits
+       a strongly textured cloud leaves some of its own voxels classified as hits
        (reported against the record in the phase's handoff).
-    2. A pixel flagged in at least ``hot_frame_fraction * T`` frames is a hot
-       pixel: a hit lasts one frame, so a pixel flagged in that many frames is
-       fixed on the sensor.
+    2. A pixel classified as an artifact in at least ``hot_frame_fraction * T``
+       frames is a hot pixel: a hit lasts one frame, so a pixel classified as an
+       artifact in that many frames is fixed on the sensor.
     3. Faint hot pixels: the per-pixel time mean over the frames in which the
-       pixel was not flagged (all frames where it was flagged in every one),
+       pixel was not classified as an artifact (all frames where it was
+       classified as an artifact in every one),
        tested by ``spike_flags`` at read noise over ``sqrt(T)`` with the
        scene's own spread of the shape statistic, measured on the mean image,
        as a floor on its sigma (``scene_spread``): read noise falls by
@@ -886,15 +890,15 @@ def clean(volume: np.ndarray, config: SensorArtifactConfig) -> CleaningResult:
 
     A missed hit of amplitude ``A`` adds ``A / T`` to the time mean, which is
     far below the mean's own detection limit for any hit too faint to be
-    flagged in its frame, so a hit is not mistaken for a hot pixel. With
-    ``T = 1`` a hit and a hot pixel are the same thing and every artifact pixel
-    is reported as a hot pixel.
+    classified as an artifact in its frame, so a hit is not mistaken for a hot
+    pixel. With ``T = 1`` a hit and a hot pixel are the same thing and every
+    artifact pixel is reported as a hot pixel.
 
     Args:
         volume: Raw frames, axis order ``(T, H, W)``, counts, any real dtype
             (the dataset stores uint16), finite, non-empty,
             ``H, W >= max(3, floor(ring_outer_radius_px) + 1)``.
-        config: Cleaner config.
+        config: Artifact-correction config.
 
     Returns:
         The artifact-correction result, see ``CleaningResult``.

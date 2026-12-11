@@ -62,7 +62,7 @@ among voxels whose best path has the same frame count.
 cloud; A3 holds cloud and keeps less of a target. A method is not told which scenes have
 cloud, so `track_integration.pick_arm` chooses from A1's own score. A cloud's residual clutter in
 A1 stays at the same ground position from frame to frame and is wider than one point;
-read noise does neither. Two readings, each against the spread of the frame-to-frame
+read noise does neither. Two statistics, each against the spread of the frame-to-frame
 difference at the same ground position:
 
 - **Frame ratio**: a frame's own spread over the spread of its difference with the next
@@ -72,7 +72,7 @@ difference at the same ground position:
   pass 4 times the difference's spread, mean over frames. This counts strong residual clutter on
   a small share of the frame. Limit 100.
 
-The scene takes A3 when either reading passes its limit, or when a reading could not be
+The scene takes A3 when either statistic passes its limit, or when a statistic could not be
 formed, and A1 otherwise.
 
 **What it returns** (`IntegratedScore`): for each voxel that has one, the integrated score,
@@ -172,7 +172,7 @@ of 490, 1435 of 1436, 494 of 494. The one is test scene 1483, a target-absent on
 scene whose frame ratio read 0.7106 with no residual-clutter pairs; A1 alone had a per-scene T_1 of
 4.6 there, a
 no-cloud value, so the rule took the residual at its word
-(`docs/results_data/track_integration/handoff_0015_ws5-p5-2_held-out-and-reserved/p5_2_pick_misses_heldout.txt`). On no scene of any split did the pairs reading alone send a
+(`docs/results_data/track_integration/handoff_0015_ws5-p5-2_held-out-and-reserved/p5_2_pick_misses_heldout.txt`). On no scene of any split did the residual-clutter-pairs statistic alone send a
 scene to A3. The highest frame ratio with no cloud over the three splits was 0.7072 (scenes
 600 to 2399), against the limit of 0.72; the lowest among cloud scenes on which A1 alone has a
 per-scene T_1 over 20 was 0.7658 (validation set), 0.7939 (scenes 600 to 2399) and 0.7791
@@ -208,7 +208,7 @@ S5 and S9 together on A3 65.0 s a scene, S5, S9 and S17 together 175 s, B 89.7 s
   the test scenes 2400 to 2999, by mode and integrator.
 - **The input-selection rule's limit of 0.72 holds for this front end's A1**, whose noise is independent
   between frames by measurement. A front end whose A1 noise is correlated between frames moves
-  the no-cloud reading and needs the limit chosen again. A cloud that does not move is removed
+  the statistic's no-cloud value and needs the limit chosen again. A cloud that does not move is removed
   by A1's median and read as clear (scene 1483). The pairs limit is in pairs a frame and was
   chosen at this frame size.
 - **Not run on chips, nor with a threshold a stage sets for itself.** Every number is per

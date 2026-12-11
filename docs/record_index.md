@@ -41,7 +41,7 @@ is the name of the handoff or session whose results they are.
 | P4.1, P4.2, P4.3 | The generator changed to follow a target, and the chip cutter; the two target-following sets generated and scored; the training chip sets [T4 and T10](glossary.md). | `docs/data.md` |
 | WS5 | Track-before-detect, the component named track integration: a non-learned [stage](glossary.md) that sums a residual along the paths a target could take (spec_0004). | `docs/track_integration.md` |
 | P5.1, P5.1a, P5.2 | The stage on the validation scenes; the per-scene input-selection rule, which selects A1 or A3 for a scene; the frozen stage on the test scenes (indices 600 to 2399 and 2400 to 2999). | `docs/track_integration.md` |
-| WS6 | Stage 3 trained on the layered chips, one input at a time and then several, each beside a non-learned baseline (spec_0005). | `docs/segmenter.md`, `docs/results.md` |
+| WS6 | Stage 3 trained on the layered chips as single-channel models and then as early-fusion models of several inputs, each beside a non-learned baseline (spec_0005). | `docs/segmenter.md`, `docs/results.md` |
 | P6.1 | The chip loader, the chip trainer and scorer, `pos_weight`, the non-learned baselines on the validation chips, the repeatability check. | `docs/segmenter.md` |
 | P6.2, P6.2a | The first two runs at a fixed learning rate, scored; the schedule with exponential learning-rate decay, with three runs paused part way. | `docs/segmenter.md` |
 | P6.2b, P6.2c | Training on about four times the chips (T4); then the larger set (T10) and a warm restart with exponential learning-rate decay. | `docs/segmenter.md` |

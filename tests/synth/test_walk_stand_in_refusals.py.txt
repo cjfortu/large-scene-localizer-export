@@ -1,11 +1,11 @@
-"""The stand-in end-to-end run's pieces for refused scenes and the raw input configuration's own
+"""The stand-in end-to-end run's parts for refused scenes and the raw input configuration's own
 training set (brief_0019 Note 1 item 7).
 
 The end-to-end run now lets the residual writer skip a scene the front end
 refuses, cuts the ``raw`` input configuration's training chips without
 residuals into a set of its own, and records which training scenes each
 input configuration keeps. The steps are carried out by the end-to-end run
-itself on a stand-in; these tests hold the small pieces that decide what each
+itself on a stand-in; these tests hold the small parts that decide what each
 step is given.
 """
 
