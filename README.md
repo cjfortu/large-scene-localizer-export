@@ -163,7 +163,7 @@ The package arrives as these files, side by side:
 | `decode_b64.sh.txt`, `decode_b64.ps1.txt` | Decoders for a POSIX shell and for PowerShell 5.1 or later, in transfer form (`.txt` appended). |
 | `TRANSFER_README.txt` | The files, the order of the steps, and the exact decode commands. |
 
-`<name>` is `large-scene-localizer-export-v6.1-<date>`, as the files are named.
+`<name>` is `large-scene-localizer-export-v6.2-<date>`, as the files are named.
 Each decoder drops every byte that is not of the base64 alphabet or `=`
 before decoding, so changed line endings, a byte-order mark, a re-encoding
 to UTF-16, and trailing blanks all decode to the same zip. It then compares
@@ -231,20 +231,37 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\restore_names.ps1   # expe
   `python`, `bash` or `docker` explicitly, so none needs one.
 - `checkpoints/` holds four manifests and no weight file.
 
-## The kit for VS Code with Cline
+## The kit: working rules for two tools
 
-The package carries its own working rules for a team that develops it with
-VS Code and Cline: `.clinerules/` (the rules Cline loads into every task, and
-step lists under `.clinerules/workflows/` that a person starts by name),
-`Planning/conventions.md` (the operating contract, with an environment
-section to fill on first use), `Planning/roadmap.md` (the project's state at
-this package, and the first phases), `Specs/README.md` and
-`Results-Handoffs/README.md` (naming and numbering). They are written for
-the receiving site. Its specs, briefs and handoffs number from 1001 and its
-workstreams from WS101, so they never collide with the names of the
+The package carries its own working rules for the team that develops it,
+for two tools. Both hold the same two roles, planning and implementation,
+and both are digests of `Planning/conventions.md`, which wins where they
+differ (its section 2, "The two tools").
+
+- **The terminal tool that reads `CLAUDE.md` and `.claude/`**, run as two
+  sessions, one in each role, each in its own clone of the repository.
+  `CLAUDE.md` is the file it loads first into every session;
+  `.claude/rules/` holds two rules it always loads and two it loads for
+  code or for documents; `.claude/skills/` holds six step lists a person
+  starts by name; `.claude/agents/` defines three subagents at high effort,
+  with no model set (the first phase sets it); `.claude/settings.json` holds
+  only two `deny` entries. Each clone gets an untracked `CLAUDE.local.md` of
+  one line that names its role, and `.gitignore` lists it.
+- **VS Code with Cline**: `.clinerules/` (the rules Cline loads into every
+  task, and step lists under `.clinerules/workflows/` that a person starts
+  by name), with Plan mode in the planning role and Act mode in the
+  implementation role.
+
+Both use `Planning/conventions.md` (the operating contract, with an
+environment section to fill on first use), `Planning/roadmap.md` (the
+project's state at this package, and the first phases), `Specs/README.md`
+and `Results-Handoffs/README.md` (naming and numbering). They are written
+for the receiving site. Its specs, briefs and handoffs number from 1001 and
+its workstreams from WS101, so they never collide with the names of the
 originating project's record that comments and configs cite
-(`docs/record_index.md` lists those). The package carries no `CLAUDE.md`
-and no `AGENTS.md`. Start with `.clinerules/00-start.md`.
+(`docs/record_index.md` lists those). The package carries no `AGENTS.md`.
+Start with `CLAUDE.md` in the terminal tool, or `.clinerules/00-start.md`
+in Cline.
 
 ## Install and test (Tier 0, about ten lines)
 
@@ -261,12 +278,12 @@ For the Stage 3 path on a GPU, install the CUDA build of the same torch in
 place of the CPU build (`docs/environment.md`, "Install: Tier 0 on GPU");
 nothing is compiled. To train Stage 1, use Tier 1.
 
-Test result on this package, export v6.1, restored from the transfer files
+Test result on this package, export v6.2, restored from the transfer files
 on a Linux x86-64 workstation, in a new Tier 0 venv made by the commands
 above (Python 3.11.18, torch 2.12.0+cpu, no weight files, CPU only):
-**1056 passed, 66 skipped** in 730 s. The skips are tests that need a GPU,
+**1056 passed, 66 skipped** in 545 s. The skips are tests that need a GPU,
 the compiled kernels, the weight files, or a dataset that is not on disk.
-Export v6, the build before this one, gave the same counts in 564 s; no
+Export v6.1, the build before this one, gave the same counts in 730 s; no
 test was added, removed, or changed between the two. One test,
 `tests/run/test_runlib.py::test_pid_state_dead_zombie_foreign_alive`,
 failed once in an earlier build's first run, with a kernel build on the

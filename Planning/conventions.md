@@ -1,10 +1,11 @@
 # Conventions
 
-The operating contract for work on this repository. Every task starts here: the rules
-under `.clinerules/` load by themselves, then read this file, then
-`Planning/roadmap.md`, then the spec or brief the roadmap's current phase names. Do not
-start work before all three have been read. Pull first (`git pull --ff-only`): another
-task may have pushed since this working copy was last used.
+The operating contract for work on this repository. Every task starts here: the rule
+files of the tool in use load by themselves (section 2, "The two tools"), then read this
+file, then `Planning/roadmap.md`, then the spec or brief the roadmap's current phase
+names. Do not start work before all three have been read. Pull first
+(`git pull --ff-only`): another task may have pushed since this working copy was last
+used.
 
 This file came with the package the repository was created from. It is the working loop
 of the repository that package was cut from, with that site's hosts taken out and this
@@ -48,14 +49,44 @@ specs, briefs, and handoffs from 1001 and its workstreams from WS101.
 | Role | Owns |
 |------|------|
 | Owner | Approves specs and briefs. Says which GPUs and hosts a phase may use. Writes the site rules (section 3.3). Decides anything that cannot be undone. |
-| Plan mode | Documents in `Planning/`, specs and briefs in `Specs/`, phase exit criteria, review of handoffs, direction changes. Writes no code, no tests, and no handoff. |
-| Act mode | Code, tests, configs, handoffs in `Results-Handoffs/`, and the status cells of the roadmap. |
+| Planning | Documents in `Planning/`, specs and briefs in `Specs/`, phase exit criteria, review of handoffs, direction changes. Writes no code, no tests, and no handoff. |
+| Implementation | Code, tests, configs, handoffs in `Results-Handoffs/`, and the status cells of the roadmap. |
 
-One model serves both modes, so the two roles are kept apart by task, not by tool. A
-task is either a planning task or a build task. The task that built a phase does not
-review it.
+A task, in this file, is one session of a coding tool: it starts with an empty context,
+reads the three files, does one piece of work, and ends. A task holds one role. A
+planning task is a task in the planning role, and a build task is a task in the
+implementation role. The task that built a phase does not review it.
 
-**The loop for one phase (Act mode).**
+**The two tools.** The package carries rule files for two tools, and both hold the same
+two roles.
+
+- *The terminal tool*, which reads `CLAUDE.md` and `.claude/`. Two sessions, one in
+  each role, as the originating project ran them. Each role has its own clone of the
+  repository, so that neither session stages or commits the other's unfinished files.
+  Each clone holds an untracked file `CLAUDE.local.md` of one line, which the tool
+  loads beside `CLAUDE.md` when a session starts:
+  `This working copy is the planning session's.` or
+  `This working copy is the implementation session's.`
+  A session that finds neither line asks the owner which role it holds before it writes
+  anything. `.claude/rules/` holds the rules the tool loads, `.claude/skills/` the step
+  lists a person starts by name (`/start-phase`, `/close-phase`, `/launch-run`, and
+  `/check-runs` for implementation; `/plan-brief` and `/review-handoff` for planning),
+  and `.claude/agents/` the subagent definitions. A skill is started by a person only:
+  each carries `disable-model-invocation: true`, so the tool does not offer it to the
+  model. A session that comes to a step a skill holds, such as closing its phase, does
+  the step from this file and the files under `.claude/rules/`, and may read the
+  skill's file for the order of the steps.
+- *Cline in VS Code*, which reads `.clinerules/`. Plan mode holds the planning role and
+  Act mode the implementation role. One working copy serves both, so the roles are kept
+  apart by task, and a task says which it is in its first line. `.clinerules/` holds
+  the rules and `.clinerules/workflows/` the step lists.
+
+Both sets of rule files are digests of this file. Where a rule file and this file
+differ, this file wins. A change to a rule is made here first and then in each digest
+that carries it. If the site stops using one of the tools, its files are removed in one
+commit at the owner's word.
+
+**The loop for one phase (implementation).**
 
 1. `git pull --ff-only`. Read this file, the roadmap, and the spec or brief section the
    current phase names. If a later pull changes any of the three, read it again before
@@ -98,14 +129,15 @@ handoff. If it is not cheap, stop and say so before writing the code. Never quie
 build a different decision. Open items in a spec are implementation's choices: pick a
 value, put it in `configs/`, and report it.
 
-**Planning (Plan mode).** A planning task drafts a spec or brief from the record, or
+**Planning.** A planning task drafts a spec or brief from the record, or
 reviews a handoff, or records a decision of the owner's. It writes to `Planning/` and
 `Specs/` and commits. A draft says it awaits approval until the owner has given it.
 A change to this file or the roadmap's rules is planning's to write; a build task
 proposes one in its handoff's last section with the evidence.
 
-**Review.** Every handoff is reviewed in a new planning task, on the alternate model
-when it is available. The review recomputes what the handoff's result files allow,
+**Review.** Every handoff is reviewed in a planning task, never by the task that built
+the phase, and on a model other than the one that built it where the site offers two.
+The review recomputes what the handoff's result files allow,
 reads the diff, runs what it can, and writes its finding into the spec or brief as a
 dated section and into the roadmap. It reads the rows the exit criteria did not ask
 about, since the number that decides the next step is often one nobody thought to
@@ -148,18 +180,41 @@ originating project.
   injections into one collection never sit on both sides of a split. The code splits by
   index range, so scenes are numbered by collection (`docs/external_scenes.md`).
 
-**Agents.** If the tool offers sub-agents, a build task may use them for independent
+**Subagents.** Where the tool offers subagents, a task may use them for independent
 modules, a search of the record, or a review pass over its own diff. Only the main task
-edits the roadmap, writes the handoff, commits, or pushes. The main task checks an
-agent's work as a review checks a handoff: run the tests, read the code, recompute the
-numbers. A summary is not a result.
+edits the roadmap, writes the handoff, commits, or pushes; a subagent changes no git
+state and edits only the files it was given. The main task checks a subagent's work as
+a review checks a handoff: run the tests, read the code, recompute the numbers. A
+summary is not a result.
+
+In the terminal tool, every subagent runs at high effort on the model section 4 names
+for subagents, whatever model and effort its session was started with. The originating
+project kept its subagents on the strongest model it had: the main task can only check
+what a subagent hands back, and a weak build or a shallow search costs more to catch
+than it saves. How that is held:
+
+- `.claude/agents/` defines the three agent types a session delegates to
+  (`general-purpose`, `Explore`, `Plan`) with `effort: high` in their front matter. A
+  definition added to that folder carries the same line.
+- The package sets no model, so a subagent runs on its session's model until the first
+  phase sets one (the roadmap's P101.1). The model is set in one place, the `env` block
+  of `.claude/settings.json`: `CLAUDE_CODE_SUBAGENT_MODEL` holds the name the tool lists
+  for that model, and `CLAUDE_CODE_SUBAGENT_MODEL_FORCE` holds `"1"`, which puts every
+  subagent on it. A name the site does not serve makes every subagent fail to start, so
+  the phase that sets it shows a subagent reporting the model.
+- Do not pass a model when starting a subagent, and leave `CLAUDE_CODE_EFFORT_LEVEL`
+  unset in the shell: it overrides the definitions' effort.
+- Definitions load when a session starts. One changed by a pull takes effect in the
+  next session.
 
 ---
 
 ## 3. Repository layout
 
 ```
-.clinerules/           the rules the tool loads into every task, and workflows/
+CLAUDE.md              the file the terminal tool loads first into every session
+.claude/               the terminal tool's rules/, skills/, agents/, and settings.json
+.clinerules/           the rules Cline loads into every task, and workflows/
 Planning/
   roadmap.md           state of the project, updated every phase
   conventions.md       this file
@@ -252,6 +307,10 @@ what each tier needs and what has not been tried.
 | The conda envs, and how each was built | to be filled |
 | Whether one workstation can reach another, and how | not tested; to be filled |
 | Who else uses these GPUs, and how a task tells | to be filled |
+| The coding tool in use, its version, and the version of the terminal tool it runs | to be filled |
+| The model names the tool lists, and the model each role's session is started on | to be filled |
+| The model subagents run on (section 2), as set in `.claude/settings.json` | to be filled |
+| Where the planning clone and the implementation clone are | to be filled |
 
 ### 4.1 Locations and paths
 
@@ -417,6 +476,10 @@ The handoff records test counts, runtime, and any skips with the reason.
 - Pull before starting and again before pushing (`git pull --ff-only`). Planning's
   commits touch `Planning/` and `Specs/`; a build task's touch everything else and the
   roadmap's status cells.
+- Stage by naming paths (`git add <path>`), not with `git add -A` or `git commit -a`,
+  so that a commit holds what its task wrote and nothing another task left in the
+  working copy. The one exception is the restore of the roadmap's P101.1, which is
+  committed whole.
 - Commit subject in the imperative, under 72 characters. The body explains why.
 - Commits are made under the owner's name and email. Commit messages carry no reference
   to an AI assistant or its maker, and no co-author or "generated with" trailer.

@@ -48,7 +48,7 @@ is the name of the handoff or session whose results they are.
 | P6.2d | Animations of model output and candidate detections and voxels against the threshold. | `docs/segmenter.md` |
 | P6.2e, P6.2f | One model given several inputs (`m3_t10`, five channels); its warm restart (`m3_t10_c2`), whose checkpoint after interval 135 (an interval of 225 optimizer steps; 30 375 steps) became Stage 3's weights. | `docs/segmenter.md` |
 | P6.3 | The test chips (indices 2400 to 2999) scored once, with every threshold frozen from the validation chips. | `docs/segmenter.md`, `docs/results.md` |
-| WS7 | Export v6: this package (brief_0019). | this package; `docs/external_scenes.md` |
+| WS7 | Export v6 (brief_0019), built again as v6.1 (brief_0025) and as v6.2 with the kit for the terminal tool (brief_0026); this package is v6.2. | this package; `docs/external_scenes.md` |
 | P7.1, P7.1a | The path from a provided scene set to a trained and scored Stage 3, run end to end on stand-ins, and the run tooling; scenes the front end refuses skipped, and the `raw` input configuration's chips cut without residuals. | `docs/external_scenes.md`, `scripts/run/README.md` |
 | P7.2, P7.3 | The package's documents and the kit; the build and its validation. | this package |
 | WS101 and on | The receiving site's own workstreams, not the originating project's. | `Planning/roadmap.md` |
@@ -76,7 +76,7 @@ is the name of the handoff or session whose results they are.
 | brief_0016 | One working session for WS4 P4.3 and the first round of WS6 P6.2b. | `docs/data.md`, `docs/segmenter.md` |
 | brief_0017 | One working session for the close of WS6 P6.2b and Block B of the training chips. | `docs/data.md`, `docs/segmenter.md` |
 | brief_0018 | The figures of WS6's result, with a summary table and the cost of a model. | `docs/segmenter.md`, `docs/results.md` |
-| brief_0019 | Export v6: this package. | this package |
+| brief_0019 | Export v6. brief_0025 built it again as v6.1, and brief_0026 as v6.2, this package, with the kit for the terminal tool. | this package |
 
 ## Handoffs
 

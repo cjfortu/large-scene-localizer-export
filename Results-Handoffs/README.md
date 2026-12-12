@@ -1,6 +1,7 @@
 # Results-Handoffs
 
-What came back from each phase, written in Act mode at the phase's close.
+What came back from each phase, written in the implementation role (the implementation
+session, or Act mode; `Planning/conventions.md` section 2) at the phase's close.
 
 - `handoff_NNNN_<phase>_<topic>.md`, e.g. `handoff_1001_ws101-p101-1_repository-and-kit.md`;
   `handoff_brief_NNNN_<topic>.md` for a brief outside a workstream.

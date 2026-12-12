@@ -48,6 +48,8 @@ build/
 # Per-machine session settings and runtime state
 .claude/settings.local.json
 .claude/*.lock
+# The one-line file that names a working copy's role (Planning/conventions.md section 2)
+CLAUDE.local.md
 
 # Locally built wheels (never tracked or shipped; the Tier 1 kernels are source pins)
 wheels/

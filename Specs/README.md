@@ -1,6 +1,7 @@
 # Specs
 
-Specs and briefs of this repository, written in Plan mode and approved by the owner.
+Specs and briefs of this repository, written in the planning role (the planning
+session, or Plan mode; `Planning/conventions.md` section 2) and approved by the owner.
 
 - `spec_NNNN_<topic>.md`: one numbered specification per major component.
 - `brief_NNNN_<topic>.md`: one-off work that changes no model decision.
