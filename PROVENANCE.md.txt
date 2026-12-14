@@ -1,0 +1,187 @@
+# Provenance
+
+This directory is a curated snapshot of the source repository at one tagged
+commit. **It ships no trained weights.** `checkpoints/` holds only the
+four `<name>.json` manifests: they describe the weights every published
+number was measured with, and their `val_metrics` are the targets for a
+retrain (`README.md`, its opening note and "If the weights arrive
+separately"). The snapshot contains no weight files, no binary wheels, no
+pickles, no arrays and no `.git` directory.
+
+| Item | Value |
+|---|---|
+| Source repository | `large-scene-localizer` |
+| Tag | `export-v6.3-2026-12-14-r2` (annotated) |
+| Commit | `1a5181f9ff382781e39ae10acc446bb43b9b9146` |
+| Commit date | 2026-12-14T07:22:59-05:00 |
+| Export date | 2026-12-14 (the date in the tag's name) |
+| Builder host architecture | x86_64, Linux |
+| Removed from the tree | documents/, scripts/home/, export/, CLAUDE.md, .github/, wheels/, Planning/, Specs/, Results-Handoffs/, .claude/, tests/data/swarm_compat_ref/ (home-only material, and the four arrays below) |
+| Placed from the kit | For the terminal tool, `CLAUDE.md` and `.claude/` (rules, skills, agents, settings); for Cline, `.clinerules/` (rules and workflows); for both, `Planning/conventions.md`, `Planning/roadmap.md`, `Specs/README.md`, `Results-Handoffs/README.md`. Written for the receiving site (`README.md`, "The kit: working rules for two tools") |
+| Package | `large-scene-localizer-export-v6.3-2026-12-14-r2.zip`: a deterministic zip (entries sorted by name, every timestamp the commit date, deflate, every file mode 644, no directory entries, no symlinks, no extra fields); its sha256 is in `large-scene-localizer-export-v6.3-2026-12-14-r2.zip.sha256.txt`. The same tree is also cut into part zips, each file in exactly one; `large-scene-localizer-export-v6.3-2026-12-14-r2.parts.txt` lists them |
+| Not in this package | The four arrays under `tests/data/swarm_compat_ref/` that two generator tests compare its output with. `python scripts/data/make_swarm_compat_ref.py` makes them again and checks each against the sha256 in `tests/data/swarm_compat_ref_hashes.json` (`README.md`, "After the restore") |
+
+## The transfer form
+
+The tree holds three kinds of file and no other, 433 files in all:
+
+- **Text, 411 files**, every name ending in `.txt`. A text file whose own
+  name did not end so has `.txt` appended: 389 such pairs, each a line
+  `<original><TAB><original>.txt` of `TRANSFER_RENAMES.txt`. This page is
+  `PROVENANCE.md.txt` until the restore.
+- **PNG, 21 files**, and **PDF, 1 file**, under their own names.
+
+A text file is required: the code, the configs, the tests and the words of
+the documents are all text. A PNG or PDF file is optional: the package works
+without a figure or the concept document. The restore script
+(`restore_names.sh.txt`, or `restore_names.ps1.txt` for PowerShell 5.1 or
+later) checks the tree first and lists every file that is missing, of zero
+length, or changed; it renames nothing while a required file is listed, and
+lists an optional file as a warning. `README.md` (`README.md.txt` until the
+restore), "The transfer: two routes, one tree" and "Restoring the transferred
+tree", gives the steps.
+
+**A clone of the transfer form** is made with
+
+```
+git clone -c core.autocrlf=false <url>
+```
+
+`.gitattributes` (`* -text`, no line-ending conversion) is
+`.gitattributes.txt` until the restore, so git does not read it. A git whose
+`core.autocrlf` is `true`, the default of Git for Windows' installer, would
+convert every text file's line endings at checkout, and every one would then
+fail the manifest; the restore script says so when it sees it. After the
+restore `.gitattributes` has its name back and applies from then on.
+
+After the restore, committed whole in a clone with `git add -A`,
+`git ls-files | wc -l` prints **433**, less any PNG or PDF file that did
+not arrive.
+
+## Checking the download
+
+Linux:
+
+```bash
+sha256sum -c large-scene-localizer-export-v6.3-2026-12-14-r2.zip.sha256.txt
+```
+
+Windows PowerShell (prints `True` when the hash matches):
+
+```powershell
+(Get-FileHash large-scene-localizer-export-v6.3-2026-12-14-r2.zip -Algorithm SHA256).Hash -eq (Get-Content large-scene-localizer-export-v6.3-2026-12-14-r2.zip.sha256.txt).Split(' ')[0]
+```
+
+Windows `cmd` (compare by eye with the first field of `large-scene-localizer-export-v6.3-2026-12-14-r2.zip.sha256.txt`):
+
+```bat
+certutil -hashfile large-scene-localizer-export-v6.3-2026-12-14-r2.zip SHA256
+```
+
+The part zips' sha256 values are lines of `large-scene-localizer-export-v6.3-2026-12-14-r2.parts.txt`. Extract with
+`unzip -q large-scene-localizer-export-v6.3-2026-12-14-r2.zip` (or `python3 -m zipfile -e large-scene-localizer-export-v6.3-2026-12-14-r2.zip .`) on Linux,
+`Expand-Archive large-scene-localizer-export-v6.3-2026-12-14-r2.zip -DestinationPath .` in PowerShell; every part zip is
+extracted into the same folder. Each gives the directory `large-scene-localizer-export-v6.3-2026-12-14-r2/`.
+
+## Git tree hashes
+
+Two git tree hashes identify the content independently of the manifests. Each
+covers every file of the tree except this page and the two manifests, under
+the names they carry in that form: this page records the hashes and both
+manifests hash this page, so none of the three can be inside the hashed set
+(the restore script checks all three through the manifests). The hashes hold
+only when every file arrived unchanged; when a PNG or PDF file did not, the
+manifests, through the restore script's check, are the check that counts.
+
+| Tree | git tree hash (SHA-1 object format) |
+|---|---|
+| Transfer form: text names ending in `.txt`, before the restore | `a5bcfdd7db4615bd189179f2039d6c5057de0d5f` |
+| Restored: original names, after the restore (with any copy made of a restore script deleted) | `c19df18f4b820ae2b809cc0838dce55e61d0c406` |
+
+Run the four commands as printed, from the top of **a throwaway copy** of the
+tree, never in a clone: the last step deletes `.git`, which in a clone is
+the repository. The commands are the same in bash, PowerShell and `cmd`.
+
+Transfer form:
+
+```
+git init -q
+git -c core.autocrlf=false add -A
+git rm -q --cached PROVENANCE.md.txt MANIFEST.sha256.txt MANIFEST.transfer.sha256.txt
+git write-tree
+```
+
+Restored:
+
+```
+git init -q
+git -c core.autocrlf=false add -A
+git rm -q --cached PROVENANCE.md MANIFEST.sha256 MANIFEST.transfer.sha256
+git write-tree
+```
+
+`git write-tree` must print the hash of the table; then delete the copy (or
+its `.git`: `rm -rf .git`; PowerShell: `Remove-Item -Recurse -Force .git`).
+
+- **From the zip:** copy the extracted `large-scene-localizer-export-v6.3-2026-12-14-r2/` folder and run the transfer
+  form's commands in the copy; after the restore, copy the restored folder
+  and run the restored form's commands in that copy.
+- **From a clone:** make the copy of a commit outside the clone,
+
+  ```
+  mkdir <new folder>
+  git archive <commit> | tar -x -C <new folder>
+  ```
+
+  (PowerShell: `git archive --format=zip -o <copy>.zip <commit>`, then
+  `Expand-Archive <copy>.zip -DestinationPath <new folder>`). A copy of the
+  commit that holds the transfer form gives `a5bcfdd7db4615bd189179f2039d6c5057de0d5f`, and a copy of the
+  commit that holds the restored tree gives `c19df18f4b820ae2b809cc0838dce55e61d0c406`. In the clone,
+  `git rev-parse HEAD^{tree}` is neither: it covers the three files these
+  hashes leave out.
+
+Notes:
+- `-c core.autocrlf=false` keeps git from converting line endings as it
+  reads the files, whatever the machine's own setting. A new repository on
+  Windows has `core.filemode false`, so every file is recorded as 100644, as
+  on Linux, where no file has an executable bit.
+- In the restored form `.gitignore` applies; it lists `*.npy`, so the four
+  arrays made by `scripts/data/make_swarm_compat_ref.py` stay out of the hash.
+- If your git creates SHA-256 repositories by default
+  (`init.defaultObjectFormat`), use `git init -q --object-format=sha1`.
+- A hint about the default branch name from `git init` does not matter.
+
+## Checkpoints (manifests only; no weights)
+
+| Manifest | Weight file it describes (not in this package) | Bytes | safetensors sha256 |
+|---|---|---|---|
+| `checkpoints/classifier_baseline_30k_ep64.json` | `classifier_baseline_30k_ep64.safetensors` | 69099252 | `2f9c96d643b6321465cc7bd92b19c2d6e9d98196ef32a742e9b0147c362a989f` |
+| `checkpoints/gate_A_stem2_bs1_ep42.json` | `gate_A_stem2_bs1_ep42.safetensors` | 14337404 | `eb7932b53ec34ed931db94eddbd2cade5dfa0490d825a49538cd3ad826019a3e` |
+| `checkpoints/segmenter_m3_t10_c2_ep135.json` | `segmenter_m3_t10_c2_ep135.safetensors` | 73673516 | `1061752ab32db4d73c655093cb83af34bcb45b27fe1f8ef390a78fca98d4e643` |
+| `checkpoints/segmenter_volseg_ep19.json` | `segmenter_volseg_ep19.safetensors` | 73659692 | `104d3543e47684375a3463cde1874cf9dfd025323482efcb9b78aebf34034578` |
+
+If the weight files arrive separately, put them in `checkpoints/` (or the
+directory `LSL_CKPT_ROOT` names) under these names and check them against the
+manifests (`docs/runbook.md`, step 3). They are outside both manifests and
+both tree hashes, so adding them changes neither check.
+
+## Tier 1 compiled extensions
+
+Not included. `mamba-ssm` and `causal-conv1d` are source pins in
+`requirements/cuda-linux-x86_64.txt` (PyPI sdist sha256 values) and are
+compiled on the target machine; see `docs/environment.md`, "Tier 1 from source".
+
+## Integrity
+
+- `large-scene-localizer-export-v6.3-2026-12-14-r2.zip.sha256.txt`: the sha256 of the zip (above); `large-scene-localizer-export-v6.3-2026-12-14-r2.parts.txt`:
+  that of each part zip.
+- `MANIFEST.transfer.sha256` (`MANIFEST.transfer.sha256.txt` in the transfer
+  form): the sha256 of every file of the transfer form but itself, by its
+  name in that form, `TRANSFER_RENAMES.txt`, both restore scripts and this
+  page included. The restore script checks it first.
+- `MANIFEST.sha256` (`MANIFEST.sha256.txt` in the transfer form): the sha256
+  of every file of the restored tree, by its original name, except the
+  transfer's own files (the two manifests, `TRANSFER_RENAMES.txt` and the
+  restore scripts). The restore script checks it last; by hand:
+  `sha256sum --check --quiet MANIFEST.sha256`.
+- The two git tree hashes (above).

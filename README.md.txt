@@ -2,7 +2,7 @@
 
 > **This package ships no trained weights.** `checkpoints/` holds only the
 > four `<name>.json` manifests that describe the weights every number below
-> was measured with. Day one is: decode and restore the transferred files,
+> was measured with. Day one is: check and restore the transferred files,
 > install, run the tests, then the Stage 3 path ("Day one: Stage 3" below;
 > a stage is one model or non-learned step of the cascade, and
 > `docs/glossary.md` defines this and every other project word of these
@@ -151,85 +151,137 @@ optimizer steps; the same in
 docs/results_data/environment/handoff_0043_ws7-p7-3a_rebuild-and-validation/smoke_history.jsonl,
 the previous build's. -->
 
-## The transfer: decode, check, unzip
+## The transfer: two routes, one tree
 
-The package arrives as these files, side by side:
+The package reaches the other network by either of two routes, a push to a git
+server or the transfer system, which takes zips, and the tree is the same either
+way. It holds three kinds of file and no other:
+
+- **Text**, every name ending in `.txt`. A text file whose own name does not end
+  so has `.txt` appended, and `TRANSFER_RENAMES.txt` lists each
+  `<original><TAB><original>.txt` pair. This page is `README.md.txt` until the
+  restore.
+- **PNG** figures and **one PDF**, `docs/concept/stage1_concept.pdf`, under their
+  own names.
+
+A text file is required: the code, the configs, the tests and the words of the
+documents are all text. A PNG or PDF file is optional: the package works without
+a figure or without the concept document. No arrays ship: the four that two
+generator tests compare its output with are made again after the restore
+("After the restore", below).
+
+**By git.** Clone with line-ending conversion off:
+
+```bash
+git clone -c core.autocrlf=false <url>
+```
+
+Until the restore, `.gitattributes` (`* -text`, no line-ending conversion) is
+`.gitattributes.txt`, which git does not read. A git whose `core.autocrlf` is
+`true`, the default of Git for Windows' installer, would convert every text
+file's line endings at checkout, and every one would then fail the check; the
+restore script says so and prints the command above.
+
+**By the transfer system.** The release holds these files, side by side:
 
 | File | What it is |
 |---|---|
-| `<name>.zip.b64` | The zip in base64 (standard alphabet, lines of 76 characters, LF endings). |
-| `<name>.zip.b64.sha256` | The sha256 of the encoded file as it was written. |
-| `<name>.zip.sha256` | The sha256 of the zip. This is the check that counts. |
-| `decode_b64.sh.txt`, `decode_b64.ps1.txt` | Decoders for a POSIX shell and for PowerShell 5.1 or later, in transfer form (`.txt` appended). |
-| `TRANSFER_README.txt` | The files, the order of the steps, and the exact decode commands. |
+| `<name>.zip` | The whole tree. Send it first. |
+| `<name>.zip.sha256.txt` | The sha256 of the zip. |
+| `<name>.part-NN-<label>.zip` | The same tree in part zips, each file in exactly one part, for when the whole zip is refused: one refused file then costs one part. `01-restore` holds the two restore scripts, `TRANSFER_RENAMES.txt`, this page and `PROVENANCE.md.txt`; `02-hashlists` the two manifests and one dataset's list of sha256 values. |
+| `<name>.parts.txt` | Each part's sha256, size and file count, and the part every file is in. |
+| `TRANSFER_README.txt` | The order of the steps, in short. |
 
-`<name>` is `large-scene-localizer-export-v6.2-<date>`, as the files are named.
-Each decoder drops every byte that is not of the base64 alphabet or `=`
-before decoding, so changed line endings, a byte-order mark, a re-encoding
-to UTF-16, and trailing blanks all decode to the same zip. It then compares
-the zip's sha256 with `<name>.zip.sha256` and prints one `PASS` or `FAIL`
-line. If the transfer changed a line ending, the encoded file's own sha256
-no longer matches and the decoder says so without failing on it. Follow
-`TRANSFER_README.txt` for the decoder commands. Without a decoder, the same
-thing by hand:
-
-```bash
-tr -cd 'A-Za-z0-9+/=' < <name>.zip.b64 | base64 -d > <name>.zip
-sha256sum -c <name>.zip.sha256                          # expect: <name>.zip: OK
-```
-
-```powershell
-$s = (Get-Content -Raw <name>.zip.b64) -replace '[^A-Za-z0-9+/=]', ''
-[IO.File]::WriteAllBytes("$PWD\<name>.zip", [Convert]::FromBase64String($s))
-(Get-FileHash <name>.zip -Algorithm SHA256).Hash -eq (Get-Content <name>.zip.sha256).Split(' ')[0]   # expect: True
-```
-
-Then unzip and restore the names (next section). The order is: decode,
-check the zip, unzip, check the tree as transferred, restore the names,
-check the restored tree.
+`<name>` is `large-scene-localizer-` and then the tag the package was built
+from, as the files carry it: `export-v6.3-<date>` for this release, with a
+suffix such as `-r2` when a release is built more than once. `PROVENANCE.md`
+gives the tag. Check the whole zip with `sha256sum -c <name>.zip.sha256.txt`
+(`PROVENANCE.md` has the PowerShell and `cmd` forms). Unzip what arrived into
+one empty folder, every part into the same one (`unzip -q <zip>`; PowerShell:
+`Expand-Archive <zip> -DestinationPath .`); each zip gives the folder
+`<name>/`. Then run the check (next section) and send again what it lists. A
+file sent alone goes to its path in the tree; `<name>.parts.txt` says which
+part holds it.
 
 ## Restoring the transferred tree (do this before anything else in it)
 
-The transferred snapshot (the zip, or a clone of the transfer repository)
-carries no executable file extensions: every script and executable-type file
-(`*.py`, `*.sh`, `*.ps1`, `Dockerfile`, `.dockerignore`) has `.txt`
-appended, and `TRANSFER_RENAMES.txt` lists each pair. Restore the original
-names before any other command. The restore script first checks every file
-against `MANIFEST.transfer.sha256`, then renames the files back (it never
-overwrites an existing file), then checks the restored tree against
-`MANIFEST.sha256`, and ends with one `PASS` or `FAIL` line. If the file names
-here already end in `.py`, there is nothing to restore.
+One script checks the tree and restores the names: `restore_names.sh.txt` for a
+POSIX `sh` (it needs `mv`, `sha256sum`, `awk` and `tr`), and
+`restore_names.ps1.txt` for PowerShell 5.1 or later. Run it from the top of the
+tree.
 
-Linux (POSIX `sh`; needs only `mv`, `sha256sum`, `awk`):
+**The check** reads `MANIFEST.transfer.sha256.txt` and puts every file it lists
+in one of four states: unchanged, missing, zero length, or changed. It prints
+the files of the last three, required files first, and a line of counts. It
+renames nothing, so it can be run on a tree that is still being put together:
+what it lists is what to send again, and a PNG or PDF file it lists may be left
+out.
 
 ```bash
-unzip -q <name>.zip                                     # or: python3 -m zipfile -e <name>.zip .
-cd <name>                                               # or the directory of a clone of the transfer repository
-cp restore_names.sh.txt restore_names.sh
-sh restore_names.sh                                     # expect: PASS: ...
+sh restore_names.sh.txt --check            # expect, once every text file is there: PASS: check only, ...
 ```
 
-Windows (PowerShell 5.1 or later):
+**The restore** makes the check first and renames nothing while a text file is
+listed (`FAIL`). Then it renames each pair of `TRANSFER_RENAMES.txt` back,
+checking every destination first and overwriting nothing, and checks the
+restored tree against `MANIFEST.sha256` in the same way. A PNG or PDF file it
+lists is a warning, counted in the last line.
+
+Linux (POSIX `sh`):
+
+```bash
+cd <name>                                  # or the top of the clone
+sh restore_names.sh.txt                    # expect: PASS: <N> files renamed back; ...
+```
+
+Windows (PowerShell 5.1 or later; PowerShell runs only a file named `.ps1`):
 
 ```powershell
-Expand-Archive <name>.zip -DestinationPath .
-cd <name>                                               # or the directory of a clone of the transfer repository
+cd <name>                                  # or the top of the clone
 Copy-Item restore_names.ps1.txt restore_names.ps1
-powershell -NoProfile -ExecutionPolicy Bypass -File .\restore_names.ps1   # expect: PASS: ...
+powershell -NoProfile -ExecutionPolicy Bypass -File .\restore_names.ps1   # expect: PASS: ...  (-Check: check only)
+Remove-Item restore_names.ps1
 ```
 
-- `cmd` users can print the zip's hash with
-  `certutil -hashfile <name>.zip SHA256` and compare it with the `.sha256`
-  file.
-- The zip has no `.git` directory. `PROVENANCE.md` records two git tree
-  hashes (the tree as transferred and as restored) and the four `git`
-  commands that check them on any OS.
-- In a clone, `.gitattributes` (`* -text`) stops git from converting line
-  endings, so the hashes hold. After the restore, `git status` lists the
-  renames; that is expected.
+- If the part with the two manifests never arrives, nothing can be checked: the
+  restore refuses, and with `--no-manifest` (PowerShell: `-NoManifest`) it
+  renames by `TRANSFER_RENAMES.txt` alone and says that no check was made.
+- Run in a tree that is already restored, the script says so and renames
+  nothing; check such a tree with `sha256sum -c --quiet MANIFEST.sha256`.
+- `PROVENANCE.md` gives two git tree hashes, of the transfer form and of the
+  restored tree, and the four `git` commands that check each in a throwaway
+  copy. They hold when every file arrived unchanged.
 - No file carries an executable mode bit. Every command in these docs calls
   `python`, `bash` or `docker` explicitly, so none needs one.
 - `checkpoints/` holds four manifests and no weight file.
+
+### After the restore
+
+In a clone, commit the restore whole, then compare the number of files git
+holds with `PROVENANCE.md`:
+
+```bash
+git add -A
+git commit -m "Restore the original file names"
+git ls-files | wc -l                       # expect: the file count PROVENANCE.md states, less any PNG or PDF file that did not arrive
+```
+
+`git add -A` needs no `-f`: `.gitignore` ignores no file of the package. Then,
+once the package is installed ("Install and test", below), make the four arrays
+that two generator tests compare its output with
+(`tests/synth/test_swarm_grf_128.py::test_swarm_backward_compat_slow_swarm` and
+`tests/synth/test_swarm_multi_target_1024.py::test_swarm_backward_compat_v0_5_v0_6`):
+
+```bash
+python scripts/data/make_swarm_compat_ref.py   # expect: PASS: 4 of 4 files equal to swarm_compat_ref_hashes.json, ...
+```
+
+It runs the generator with those tests' settings and writes the four files to
+`tests/data/swarm_compat_ref/` only when each has the sha256 that
+`tests/data/swarm_compat_ref_hashes.json` records; `.gitignore` lists `*.npy`,
+so they stay out of the repository. Until they exist the two tests skip. A
+`FAIL` means this machine's generator does not give the recorded bytes, which
+the two tests would have reported as a failure.
 
 ## The kit: working rules for two tools
 
@@ -278,13 +330,18 @@ For the Stage 3 path on a GPU, install the CUDA build of the same torch in
 place of the CPU build (`docs/environment.md`, "Install: Tier 0 on GPU");
 nothing is compiled. To train Stage 1, use Tier 1.
 
-Test result on this package, export v6.2, restored from the transfer files
+Test result on this package, export v6.3, restored from the transfer files
 on a Linux x86-64 workstation, in a new Tier 0 venv made by the commands
 above (Python 3.11.18, torch 2.12.0+cpu, no weight files, CPU only):
-**1056 passed, 66 skipped** in 545 s. The skips are tests that need a GPU,
-the compiled kernels, the weight files, or a dataset that is not on disk.
-Export v6.1, the build before this one, gave the same counts in 730 s; no
-test was added, removed, or changed between the two. One test,
+**1054 passed, 68 skipped** in 547 s before the four arrays are made, and
+**1056 passed, 66 skipped** in 551 s after
+`python scripts/data/make_swarm_compat_ref.py` printed `PASS`. The two
+tests that compare the generator with the arrays skip until then; the other
+skips are tests that need a GPU, the compiled kernels, the weight files, or
+a dataset that is not on disk. Export v6.2, the build before this one, gave
+1056 passed, 66 skipped in 545 s with the arrays in the package; between
+the two, the two tests gained their skip and one test reads its fixture as
+text, and no test was added or removed. One test,
 `tests/run/test_runlib.py::test_pid_state_dead_zombie_foreign_alive`,
 failed once in an earlier build's first run, with a kernel build on the
 same cores: it read a process's command line right after starting it,

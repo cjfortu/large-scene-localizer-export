@@ -247,7 +247,8 @@ def test_two_layer_generator_scene_raw_and_cleaned_give_one_answer():
 def test_no_second_motion_gives_the_a4bcd39_shifts():
     """Terrain and noise only: within 0.01 px RMS of the shifts the a4bcd39 component gave on the same scene.
 
-    The fixture holds a4bcd39's shifts for ``_scene(cloud=False)``. Both are
+    The fixture holds a4bcd39's shifts for ``_scene(cloud=False)`` as a text table,
+    each value the shortest decimal that reads back to the same float64. Both are
     about 0.008 px from the ground truth (the first test's bound is 0.02 px) and
     0.003 px from each other; 0.01 px is three times that. Compared after
     removing the mean difference, since a4bcd39's shifts did not fix the
@@ -256,7 +257,7 @@ def test_no_second_motion_gives_the_a4bcd39_shifts():
     from pathlib import Path
 
     vol, d = _scene(cloud=False)
-    old = np.load(Path(__file__).resolve().parents[1] / "data" / "terrain_alignment_a4bcd39_no_cloud_shifts.npy")
+    old = np.loadtxt(Path(__file__).resolve().parents[1] / "data" / "terrain_alignment_a4bcd39_no_cloud_shifts.txt")
     new = ta.estimate_terrain_shifts(vol, _config()).shifts
     assert _err(new, old) < 0.01
     assert new[_config().reference_index(vol.shape[0])].tolist() == [0.0, 0.0]

@@ -1,0 +1,50 @@
+{
+  "_about": "The four arrays under tests/data/swarm_compat_ref/ that two generator tests compare its output with byte for byte (tests/synth/test_swarm_grf_128.py::test_swarm_backward_compat_slow_swarm and tests/synth/test_swarm_multi_target_1024.py::test_swarm_backward_compat_v0_5_v0_6). The exported package leaves the four files out; scripts/data/make_swarm_compat_ref.py makes them again with the generator settings below and writes them only when all four have the sha256 given here.",
+  "_made": "Committed 2026-05-24 (cf66edf) from the generator of that day; the generator of 2026-12-13 gives the same bytes.",
+  "generator": {
+    "n_frames": 64,
+    "n_circles": 30000,
+    "image_size": [128, 128],
+    "radius": 2,
+    "speeds": [0.0625, 0.125, 0.25],
+    "samedir": true,
+    "shape": "square",
+    "square_edge": 2,
+    "target_sampler": "single"
+  },
+  "worker": {
+    "start_idx": 0,
+    "batch_size": 2,
+    "seed": 0
+  },
+  "files": {
+    "vid0_1.npy": {
+      "made_in": "data_all",
+      "sha256": "e708dead475d4f2435704a01436a49876d4c81e12e7eaa7211f5a57cc83561a2",
+      "dtype": "uint8",
+      "shape": [64, 128, 128],
+      "bytes": 1048704
+    },
+    "vid1_0.npy": {
+      "made_in": "data_all",
+      "sha256": "5f45430086f6e6297363c2717a80732697535ade28abb8970798f2a2915ba564",
+      "dtype": "uint8",
+      "shape": [64, 128, 128],
+      "bytes": 1048704
+    },
+    "vid0_1_mask.npy": {
+      "made_in": "label_msk",
+      "sha256": "bac9553f0d8890c2babd4425f2fe613a40dcd0af36f8647c4713f0b29a54a5b0",
+      "dtype": "uint8",
+      "shape": [64, 128, 128],
+      "bytes": 1048704
+    },
+    "vid1_0_mask.npy": {
+      "made_in": "label_msk",
+      "sha256": "03680bdbbc78877d8ce47f56a4392e8520fffbb6838a442a122305dcadc566e2",
+      "dtype": "uint8",
+      "shape": [64, 128, 128],
+      "bytes": 1048704
+    }
+  }
+}

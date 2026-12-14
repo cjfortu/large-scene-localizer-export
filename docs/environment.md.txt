@@ -1,7 +1,7 @@
 # Environment: install tiers, operating systems, GPUs
 
 > **This package ships no trained weights.** `checkpoints/` holds only the
-> four `<name>.json` manifests. Day one: decode and restore the names,
+> four `<name>.json` manifests. Day one: check and restore the names,
 > install, run the tests, then the [Stage 3](glossary.md) path, then Stage 1, the
 > region-proposal model (the record's "gate"), and the classifier (`README.md`); the manifests' `val_metrics` are the targets. If
 > the weight files arrive separately, put them in `checkpoints/`, check them

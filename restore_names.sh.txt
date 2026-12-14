@@ -1,84 +1,200 @@
 #!/bin/sh
-# Restore the original file names of a transferred large-scene-localizer tree.
+# Check a transferred large-scene-localizer tree and restore its original file names.
 #
-# The transfer form of the snapshot carries no executable file extensions:
-# every script (*.py, *.sh, *.ps1, Dockerfile, .dockerignore, and any file
-# with a shebang) had ".txt" appended, as listed in TRANSFER_RENAMES.txt.
-# This script, run from the top of the extracted tree (or from anywhere, by
-# path), does:
-#   (a) verify every file listed in MANIFEST.transfer.sha256 (the renamed
-#       tree); abort on any mismatch, before anything is renamed;
-#   (b) rename each "<original><TAB><renamed>" pair in TRANSFER_RENAMES.txt
-#       back, refusing to overwrite an existing destination (all pairs are
-#       checked before the first rename);
-#   (c) verify the restored tree against MANIFEST.sha256;
-#   (d) print one PASS or FAIL line; exit 0 on PASS, 1 on FAIL.
+# In the transfer form every text file's name ends in ".txt": a text file
+# whose own name did not end so had ".txt" appended, and TRANSFER_RENAMES.txt
+# lists each "<original><TAB><original>.txt" pair. PNG and PDF files keep
+# their names. MANIFEST.transfer.sha256.txt holds the sha256 of every file of
+# the transfer form; MANIFEST.sha256.txt (MANIFEST.sha256 once restored) that
+# of every file of the restored form.
 #
-# Usage:  cp restore_names.sh.txt restore_names.sh && sh restore_names.sh
-# Needs:  a POSIX sh, mv, sha256sum, awk.
+# A text file is required: the code, configs, tests and the words of the
+# documents are all text. A PNG or PDF file is optional: the package works
+# without a figure or the concept document.
+#
+# Run from the top of the tree, or from anywhere by path, with no copy:
+#   sh restore_names.sh.txt                 check, then restore the names
+#   sh restore_names.sh.txt --check         check only; rename nothing
+#   sh restore_names.sh.txt --no-manifest   no manifest arrived: rename by
+#                                           TRANSFER_RENAMES.txt alone, with no check
+#
+# The check puts every file MANIFEST.transfer.sha256.txt lists in one of four
+# states, unchanged, missing, zero length, or changed, and lists the last
+# three, required files first. It can be run on a tree that is still being
+# put together: the list is what to send again. The restore makes the check
+# first and renames nothing if a required file is listed; a listed optional
+# file is a warning. It then renames each pair whose renamed file is present
+# (every destination checked first; nothing is overwritten) and checks the
+# restored tree against MANIFEST.sha256 in the same way. The last line is
+# PASS or FAIL; exit 0 or 1.
+#
+# Needs: a POSIX sh, mv, sha256sum, awk, tr.
+#
+# A clone made with core.autocrlf=true gives this file CR LF line endings, which sh cannot
+# run as written. The next line then runs the file's text again with every CR removed; it
+# ends in "#", so that a CR after it is part of a comment, and no blank line comes before it.
+if [ -z "${RESTORE_NAMES_NO_CR:-}" ] && awk '/\r/ { f = 1 } END { exit !f }' "$0"; then RESTORE_NAMES_NO_CR=1; export RESTORE_NAMES_NO_CR; exec sh -c "$(tr -d '\r' < "$0")" "$0" "$@"; fi #
 
 fail() {
   echo "FAIL: $*"
   exit 1
 }
 
+MODE=restore
+case "$#:$1" in
+  0:) ;;
+  1:--check) MODE=check ;;
+  1:--no-manifest) MODE=nomanifest ;;
+  *) fail "usage: sh restore_names.sh.txt [--check | --no-manifest]; nothing was renamed" ;;
+esac
+
 case "$0" in
   */*) cd "${0%/*}" || fail "cannot change to the script's directory" ;;
 esac
 
 TAB=$(printf '\t')
-for f in MANIFEST.transfer.sha256 TRANSFER_RENAMES.txt MANIFEST.sha256; do
-  [ -f "$f" ] || fail "$f not found in $(pwd) (run from the top of the extracted tree)"
-done
+CR=$(printf '\r')
+EMPTY=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+TM=MANIFEST.transfer.sha256.txt
+RN=TRANSFER_RENAMES.txt
+CLONE_HINT="the clone converted line endings (core.autocrlf); clone again with: git clone -c core.autocrlf=false <url>"
 
-# check_manifest <file> <step> <note>: format check, then sha256sum -c;
-# <note> ends the FAIL line.
-check_manifest() {
-  awk '!(length($1) == 64 && $1 ~ /^[0-9a-f]+$/ && substr($0, 65, 2) == "  " && length($0) > 66) { bad = 1 }
-       END { exit (NR == 0 || bad) }' "$1" \
-    || fail "step ($2): $1 is empty or not in sha256sum format"
-  out=$(sha256sum -c "$1" 2>&1)
-  rc=$?
-  if [ "$rc" -ne 0 ]; then
-    printf '%s\n' "$out" | awk '!/: OK$/'
-    fail "step ($2): $1 verification failed (files above); $3"
-  fi
+# A tree that has already been restored carries the manifests under their
+# original names and none under a .txt name.
+if [ ! -e "$TM" ] && [ -f MANIFEST.transfer.sha256 ] && [ -f MANIFEST.sha256 ]; then
+  fail "this tree looks already restored (MANIFEST.transfer.sha256 and MANIFEST.sha256 carry their original names); nothing was renamed; check it with: sha256sum -c --quiet MANIFEST.sha256"
+fi
+
+# check_tree <manifest> <label> [warn]: classify every file the manifest lists
+# and print the files that are missing, zero length, or changed, required
+# files first; with "warn", each optional file listed is printed as a warning.
+# Sets N_ALL, N_OK, N_REQ (required files listed), N_OPT (optional files
+# listed), and CRLF=1 when a changed required file, or the manifest itself,
+# holds CR LF where the build wrote LF.
+check_tree() {
+  N_ALL=0; N_OK=0; N_REQ=0; N_OPT=0; CRLF=0
+  RM=0; RZ=0; RC=0; OM=0; OZ=0; OC=0
+  REQ_LIST=""; OPT_LIST=""
+  OPT_PREFIX="  optional,"
+  [ "$3" = warn ] && OPT_PREFIX="warning: optional file,"
+  awk '/\r/ { f = 1 } END { exit !f }' "$1" && CRLF=1
+  while IFS= read -r line || [ -n "$line" ]; do
+    line=${line%"$CR"}
+    want=${line%%  *}
+    rel=${line#*  }
+    case "$want" in *[!0-9a-f]*) fail "$1 is not in sha256sum format at: $line; nothing was renamed" ;; esac
+    { [ "${#want}" -eq 64 ] && [ "$rel" != "$line" ] && [ -n "$rel" ]; } \
+      || fail "$1 is not in sha256sum format at: $line; nothing was renamed"
+    N_ALL=$((N_ALL + 1))
+    case "$rel" in *.png|*.pdf) opt=1 ;; *) opt=0 ;; esac
+    state=""
+    if [ ! -f "$rel" ]; then
+      state=missing
+    elif [ ! -s "$rel" ] && [ "$want" != "$EMPTY" ]; then
+      state="zero length"
+    else
+      got=$(sha256sum < "$rel"); got=${got%% *}
+      if [ "$got" != "$want" ]; then
+        state=changed
+        if [ "$opt" = 0 ]; then
+          lf=$(tr -d '\r' < "$rel" | sha256sum); lf=${lf%% *}
+          [ "$lf" = "$want" ] && CRLF=1
+        fi
+      fi
+    fi
+    if [ -z "$state" ]; then
+      N_OK=$((N_OK + 1))
+    elif [ "$opt" = 0 ]; then
+      N_REQ=$((N_REQ + 1)); REQ_LIST="$REQ_LIST
+  required, $state: $rel"
+      case "$state" in missing) RM=$((RM + 1)) ;; changed) RC=$((RC + 1)) ;; *) RZ=$((RZ + 1)) ;; esac
+    else
+      N_OPT=$((N_OPT + 1)); OPT_LIST="$OPT_LIST
+$OPT_PREFIX $state: $rel"
+      case "$state" in missing) OM=$((OM + 1)) ;; changed) OC=$((OC + 1)) ;; *) OZ=$((OZ + 1)) ;; esac
+    fi
+  done < "$1"
+  [ "$N_ALL" -gt 0 ] || fail "$1 lists no file; nothing was renamed"
+  [ -z "$REQ_LIST" ] || printf '%s\n' "${REQ_LIST#?}"
+  [ -z "$OPT_LIST" ] || printf '%s\n' "${OPT_LIST#?}"
+  echo "$2: $N_ALL files listed, $N_OK unchanged; required (text): $RM missing, $RZ zero length, $RC changed; optional (PNG, PDF): $OM missing, $OZ zero length, $OC changed"
 }
 
-# (a) the renamed tree, as transferred
-check_manifest MANIFEST.transfer.sha256 a \
-  "nothing was renamed (if the tree is already restored, check MANIFEST.sha256 instead)"
-NT=$(awk 'END { print NR }' MANIFEST.transfer.sha256)
+# check_renames: TRANSFER_RENAMES.txt holds "<path><TAB><path>.txt" lines:
+# relative paths, no "..", each original listed once.
+check_renames() {
+  [ -s "$RN" ] || fail "$RN is missing or empty; nothing was renamed"
+  n=0
+  while IFS="$TAB" read -r orig ren || [ -n "$orig" ]; do
+    ren=${ren%"$CR"}
+    n=$((n + 1))
+    case "$orig" in ""|/*|..|../*|*/..|*/../*|*"$TAB"*) fail "$RN is malformed at line $n; nothing was renamed" ;; esac
+    [ "$ren" = "$orig.txt" ] || fail "$RN is malformed at line $n; nothing was renamed"
+  done < "$RN"
+  dup=$(awk -F "$TAB" 'seen[$1]++ { print $1; exit }' "$RN")
+  [ -z "$dup" ] || fail "$RN lists $dup twice; nothing was renamed"
+}
 
-# (b) rename back. TRANSFER_RENAMES.txt must hold "<path><TAB><path>.txt"
-# lines: relative paths, no "..", each original listed once.
-awk -F "$TAB" '
-  NF != 2 || $2 != $1 ".txt" || $1 ~ /^\// || $1 ~ /(^|\/)\.\.(\/|$)/ || seen[$1]++ { bad = 1 }
-  END { exit (NR == 0 || bad) }' TRANSFER_RENAMES.txt \
-  || fail "step (b): TRANSFER_RENAMES.txt is empty or malformed"
-
-while IFS="$TAB" read -r orig ren; do
-  [ -f "$ren" ] || fail "step (b): $ren (listed in TRANSFER_RENAMES.txt) is missing"
-  if [ -e "$orig" ] || [ -L "$orig" ]; then
-    fail "step (b): destination $orig already exists; refusing to overwrite (nothing was renamed)"
+# --- the check ----------------------------------------------------------------
+if [ ! -s "$TM" ]; then
+  if [ "$MODE" != nomanifest ]; then
+    fail "$TM is missing or zero length, so nothing can be checked; nothing was renamed. To rename by $RN alone, with no check: sh restore_names.sh.txt --no-manifest"
   fi
-done < TRANSFER_RENAMES.txt || exit 1
-
-NR_DONE=0
-while IFS="$TAB" read -r orig ren; do
-  if [ -e "$orig" ] || [ -L "$orig" ]; then
-    fail "step (b): destination $orig appeared during the restore; refusing to overwrite ($NR_DONE renamed so far)"
+else
+  if [ "$MODE" = nomanifest ]; then
+    fail "$TM is present: run without --no-manifest so the tree is checked; nothing was renamed"
   fi
-  mv -- "$ren" "$orig" || fail "step (b): mv $ren -> $orig failed ($NR_DONE renamed so far)"
-  NR_DONE=$((NR_DONE + 1))
-done < TRANSFER_RENAMES.txt || exit 1
-NR=$(awk 'END { print NR }' TRANSFER_RENAMES.txt)
+  echo "check of the tree as transferred ($TM):"
+  check_tree "$TM" "$TM"
+  NT=$N_ALL
+  if [ "$N_REQ" -gt 0 ]; then
+    hint="send the required files listed above again"
+    [ "$CRLF" = 1 ] && hint=$CLONE_HINT
+    fail "$N_REQ required files missing, zero length, or changed (above); nothing was renamed; $hint"
+  fi
+  if [ "$MODE" = check ]; then
+    echo "PASS: check only, nothing renamed; no required file is missing, zero length, or changed; $N_OPT optional files listed (above)"
+    exit 0
+  fi
+fi
 
-# (c) the restored tree against the original manifest
-check_manifest MANIFEST.sha256 c \
-  "the names were restored but the restored tree does not match"
-NM=$(awk 'END { print NR }' MANIFEST.sha256)
+# --- the renames ----------------------------------------------------------------
+check_renames
+NP=0; NABS=0
+while IFS="$TAB" read -r orig ren || [ -n "$orig" ]; do
+  ren=${ren%"$CR"}
+  if [ ! -f "$ren" ]; then
+    [ "$MODE" = nomanifest ] || fail "$ren (listed in $RN) is missing; nothing was renamed"
+    NABS=$((NABS + 1)); continue
+  fi
+  if [ -e "$orig" ] || [ -L "$orig" ]; then
+    fail "destination $orig already exists; refusing to overwrite; nothing was renamed"
+  fi
+  NP=$((NP + 1))
+done < "$RN"
 
-# (d)
-echo "PASS: $NR files renamed back; MANIFEST.transfer.sha256 ($NT files) and MANIFEST.sha256 ($NM files) verified"
+NR=0
+while IFS="$TAB" read -r orig ren || [ -n "$orig" ]; do
+  ren=${ren%"$CR"}
+  [ -f "$ren" ] || continue
+  if [ -e "$orig" ] || [ -L "$orig" ]; then
+    fail "destination $orig appeared during the restore; refusing to overwrite ($NR renamed so far)"
+  fi
+  mv -- "$ren" "$orig" || fail "mv $ren -> $orig failed ($NR renamed so far)"
+  NR=$((NR + 1))
+done < "$RN"
+
+if [ "$MODE" = nomanifest ]; then
+  echo "PASS: $NR files renamed back by $RN alone ($NABS listed files were not present); no check was made: $TM did not arrive"
+  exit 0
+fi
+
+# --- the restored tree ------------------------------------------------------------
+[ -s MANIFEST.sha256 ] || fail "MANIFEST.sha256 is missing or zero length after the renames ($NR renamed); the restored tree was not checked"
+echo "check of the restored tree (MANIFEST.sha256):"
+check_tree MANIFEST.sha256 MANIFEST.sha256 warn
+if [ "$N_REQ" -gt 0 ]; then
+  fail "the names were restored ($NR renamed) but $N_REQ required files of the restored tree are missing, zero length, or changed (above)"
+fi
+echo "PASS: $NR files renamed back; $TM ($NT files) and MANIFEST.sha256 ($N_ALL files) checked, $N_OK of the restored tree unchanged; $N_OPT warnings (optional files missing, zero length, or changed, listed above)"
 exit 0

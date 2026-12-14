@@ -1,20 +1,39 @@
-# Restore the original file names of a transferred large-scene-localizer tree.
+# Check a transferred large-scene-localizer tree and restore its original file names.
 #
-# The transfer form of the snapshot carries no executable file extensions:
-# every script (*.py, *.sh, *.ps1, Dockerfile, .dockerignore, and any file
-# with a shebang) had ".txt" appended, as listed in TRANSFER_RENAMES.txt.
-# This script (Windows PowerShell 5.1 or PowerShell 7) does:
-#   (a) verify every file listed in MANIFEST.transfer.sha256 (the renamed
-#       tree); abort on any mismatch, before anything is renamed;
-#   (b) rename each "<original><TAB><renamed>" pair in TRANSFER_RENAMES.txt
-#       back, refusing to overwrite an existing destination (all pairs are
-#       checked before the first rename);
-#   (c) verify the restored tree against MANIFEST.sha256;
-#   (d) print one PASS or FAIL line; exit 0 on PASS, 1 on FAIL.
+# In the transfer form every text file's name ends in ".txt": a text file
+# whose own name did not end so had ".txt" appended, and TRANSFER_RENAMES.txt
+# lists each "<original><TAB><original>.txt" pair. PNG and PDF files keep
+# their names. MANIFEST.transfer.sha256.txt holds the sha256 of every file of
+# the transfer form; MANIFEST.sha256.txt (MANIFEST.sha256 once restored) that
+# of every file of the restored form.
 #
-# Usage, from the top of the extracted tree:
+# A text file is required: the code, configs, tests and the words of the
+# documents are all text. A PNG or PDF file is optional: the package works
+# without a figure or the concept document.
+#
+# PowerShell runs only a file whose name ends in .ps1, so copy the script
+# first, from the top of the tree (Windows PowerShell 5.1 or PowerShell 7):
 #   Copy-Item restore_names.ps1.txt restore_names.ps1
-#   powershell -NoProfile -ExecutionPolicy Bypass -File .\restore_names.ps1
+#   powershell -NoProfile -ExecutionPolicy Bypass -File .\restore_names.ps1               # check, then restore
+#   powershell -NoProfile -ExecutionPolicy Bypass -File .\restore_names.ps1 -Check        # check only
+#   powershell -NoProfile -ExecutionPolicy Bypass -File .\restore_names.ps1 -NoManifest   # no manifest arrived
+#   Remove-Item restore_names.ps1                                                         # after PASS
+#
+# The check puts every file MANIFEST.transfer.sha256.txt lists in one of four
+# states, unchanged, missing, zero length, or changed, and lists the last
+# three, required files first. It can be run on a tree that is still being
+# put together: the list is what to send again. The restore makes the check
+# first and renames nothing if a required file is listed; a listed optional
+# file is a warning. It then renames each pair whose renamed file is present
+# (every destination checked first; nothing is overwritten) and checks the
+# restored tree against MANIFEST.sha256 in the same way. -NoManifest renames
+# by TRANSFER_RENAMES.txt alone, with no check. The last line is PASS or FAIL;
+# exit 0 or 1.
+
+param(
+    [switch]$Check,
+    [switch]$NoManifest
+)
 
 Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
@@ -28,90 +47,185 @@ function Stop-Restore([string]$message) {
     exit 1
 }
 
+if ($Check -and $NoManifest) { Stop-Restore 'use -Check or -NoManifest, not both; nothing was renamed' }
+
 $root = $PSScriptRoot
 if (-not $root) { $root = Split-Path -Parent $MyInvocation.MyCommand.Path }
+
+$empty = 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855'
+$tm = 'MANIFEST.transfer.sha256.txt'
+$rn = 'TRANSFER_RENAMES.txt'
+$cloneHint = 'the clone converted line endings (core.autocrlf); clone again with: git clone -c core.autocrlf=false <url>'
 
 function Get-TreePath([string]$relative) {
     return [System.IO.Path]::Combine($root, $relative.Replace('/', [System.IO.Path]::DirectorySeparatorChar))
 }
 
-foreach ($name in @('MANIFEST.transfer.sha256', 'TRANSFER_RENAMES.txt', 'MANIFEST.sha256')) {
-    if (-not (Test-Path -LiteralPath (Get-TreePath $name) -PathType Leaf)) {
-        Stop-Restore "$name not found in $root (the script must sit at the top of the extracted tree)"
+function Test-TreeFile([string]$relative) {
+    return (Test-Path -LiteralPath (Get-TreePath $relative) -PathType Leaf)
+}
+
+function Get-Sha256([byte[]]$bytes) {
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        return ([System.BitConverter]::ToString($sha.ComputeHash($bytes))).Replace('-', '').ToLowerInvariant()
+    } finally {
+        $sha.Dispose()
     }
 }
 
-# Test-Manifest: verify every "<sha256>  <path>" line of a manifest; returns
-# the number of files checked, or stops with FAIL (<note> ends the FAIL line).
-function Test-Manifest([string]$name, [string]$step, [string]$note) {
-    $lines = [System.IO.File]::ReadAllLines((Get-TreePath $name))
-    if ($lines.Count -eq 0) { Stop-Restore "step (${step}): $name is empty" }
-    $bad = 0
-    foreach ($line in $lines) {
+# Test-Tree: classify every file a manifest lists and print the files that are
+# missing, zero length, or changed, required files first; with $warn, each
+# optional file listed is printed as a warning. Returns a hashtable of counts;
+# Crlf is $true when a changed required file, or the manifest itself, holds
+# CR LF where the build wrote LF.
+function Test-Tree([string]$manifest, [bool]$warn) {
+    $raw = [System.IO.File]::ReadAllBytes((Get-TreePath $manifest))
+    $r = @{ All = 0; Ok = 0; Req = 0; Opt = 0; Crlf = ($raw -contains [byte]13) }
+    $c = @{ RM = 0; RZ = 0; RC = 0; OM = 0; OZ = 0; OC = 0 }
+    $reqLines = New-Object System.Collections.Generic.List[string]
+    $optLines = New-Object System.Collections.Generic.List[string]
+    $optPrefix = '  optional,'
+    if ($warn) { $optPrefix = 'warning: optional file,' }
+    foreach ($line in [System.IO.File]::ReadAllLines((Get-TreePath $manifest))) {
         if ($line -cnotmatch '^([0-9a-f]{64})  (.+)$') {
-            Stop-Restore "step (${step}): $name is not in sha256sum format: $line"
+            Stop-Restore "$manifest is not in sha256sum format at: $line; nothing was renamed"
         }
         $want = $Matches[1]
         $rel = $Matches[2]
+        $r.All++
+        $opt = $rel.EndsWith('.png') -or $rel.EndsWith('.pdf')
+        $state = ''
         $file = Get-TreePath $rel
         if (-not (Test-Path -LiteralPath $file -PathType Leaf)) {
-            Write-Line "${rel}: MISSING"
-            $bad++
-            continue
+            $state = 'missing'
+        } else {
+            $bytes = [System.IO.File]::ReadAllBytes($file)
+            if ($bytes.Length -eq 0 -and $want -ne $empty) {
+                $state = 'zero length'
+            } elseif ((Get-Sha256 $bytes) -ne $want) {
+                $state = 'changed'
+                if (-not $opt) {
+                    $lf = New-Object System.Collections.Generic.List[byte]
+                    foreach ($b in $bytes) { if ($b -ne 13) { $lf.Add($b) } }
+                    if ((Get-Sha256 $lf.ToArray()) -eq $want) { $r.Crlf = $true }
+                }
+            }
         }
-        $got = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLowerInvariant()
-        if ($got -ne $want) {
-            Write-Line "${rel}: FAILED"
-            $bad++
+        if ($state -eq '') {
+            $r.Ok++
+        } elseif (-not $opt) {
+            $r.Req++
+            $reqLines.Add("  required, ${state}: $rel")
+            if ($state -eq 'missing') { $c.RM++ } elseif ($state -eq 'changed') { $c.RC++ } else { $c.RZ++ }
+        } else {
+            $r.Opt++
+            $optLines.Add("$optPrefix ${state}: $rel")
+            if ($state -eq 'missing') { $c.OM++ } elseif ($state -eq 'changed') { $c.OC++ } else { $c.OZ++ }
         }
     }
-    if ($bad -gt 0) {
-        Stop-Restore "step (${step}): $name verification failed for $bad of $($lines.Count) files (above); $note"
-    }
-    return $lines.Count
+    if ($r.All -eq 0) { Stop-Restore "$manifest lists no file; nothing was renamed" }
+    foreach ($l in $reqLines) { Write-Line $l }
+    foreach ($l in $optLines) { Write-Line $l }
+    Write-Line ("${manifest}: $($r.All) files listed, $($r.Ok) unchanged; required (text): $($c.RM) missing, " +
+        "$($c.RZ) zero length, $($c.RC) changed; optional (PNG, PDF): $($c.OM) missing, $($c.OZ) zero length, $($c.OC) changed")
+    return $r
 }
 
-# (a) the renamed tree, as transferred
-$nTransfer = Test-Manifest 'MANIFEST.transfer.sha256' 'a' 'nothing was renamed (if the tree is already restored, check MANIFEST.sha256 instead)'
-
-# (b) rename back. TRANSFER_RENAMES.txt must hold "<path><TAB><path>.txt"
-# lines: relative paths, no "..", each original listed once.
-$pairs = @()
-$seen = @{}
-foreach ($line in [System.IO.File]::ReadAllLines((Get-TreePath 'TRANSFER_RENAMES.txt'))) {
-    $f = $line.Split("`t")
-    if ($f.Count -ne 2 -or $f[1] -cne ($f[0] + '.txt') -or $f[0].StartsWith('/') -or
-        $f[0] -match '(^|/)\.\.(/|$)' -or $f[0] -match '\\' -or $seen.ContainsKey($f[0])) {
-        Stop-Restore "step (b): TRANSFER_RENAMES.txt is malformed at: $line"
+# Read-Renames: TRANSFER_RENAMES.txt holds "<path><TAB><path>.txt" lines:
+# relative paths, no "..", each original listed once.
+function Read-Renames {
+    $path = Get-TreePath $rn
+    if (-not (Test-Path -LiteralPath $path -PathType Leaf) -or (Get-Item -LiteralPath $path).Length -eq 0) {
+        Stop-Restore "$rn is missing or empty; nothing was renamed"
     }
-    $seen[$f[0]] = $true
-    $pairs += , @($f[0], $f[1])
+    $pairs = New-Object System.Collections.Generic.List[object]
+    $seen = @{}
+    $n = 0
+    foreach ($line in [System.IO.File]::ReadAllLines($path)) {
+        $n++
+        $f = $line.Split("`t")
+        if ($f.Count -ne 2 -or $f[0] -eq '' -or $f[1] -cne ($f[0] + '.txt') -or $f[0].StartsWith('/') -or
+            $f[0] -match '(^|/)\.\.(/|$)' -or $f[0] -match '\\' -or $seen.ContainsKey($f[0])) {
+            Stop-Restore "$rn is malformed at line $n; nothing was renamed"
+        }
+        $seen[$f[0]] = $true
+        $pairs.Add(@($f[0], $f[1]))
+    }
+    return , $pairs
 }
-if ($pairs.Count -eq 0) { Stop-Restore 'step (b): TRANSFER_RENAMES.txt is empty' }
 
+# A tree that has already been restored carries the manifests under their
+# original names and none under a .txt name.
+if (-not (Test-TreeFile $tm) -and (Test-TreeFile 'MANIFEST.transfer.sha256') -and (Test-TreeFile 'MANIFEST.sha256')) {
+    Stop-Restore ('this tree looks already restored (MANIFEST.transfer.sha256 and MANIFEST.sha256 carry their original names); ' +
+        'nothing was renamed; check it with: sha256sum -c --quiet MANIFEST.sha256 (in Git Bash on Windows)')
+}
+
+# --- the check ------------------------------------------------------------------
+$nTransfer = 0
+$haveManifest = (Test-TreeFile $tm) -and ((Get-Item -LiteralPath (Get-TreePath $tm)).Length -gt 0)
+if (-not $haveManifest) {
+    if (-not $NoManifest) {
+        Stop-Restore "$tm is missing or zero length, so nothing can be checked; nothing was renamed. To rename by $rn alone, with no check, run the script with -NoManifest"
+    }
+} else {
+    if ($NoManifest) { Stop-Restore "$tm is present: run without -NoManifest so the tree is checked; nothing was renamed" }
+    Write-Line "check of the tree as transferred (${tm}):"
+    $t = Test-Tree $tm $false
+    $nTransfer = $t.All
+    if ($t.Req -gt 0) {
+        $hint = 'send the required files listed above again'
+        if ($t.Crlf) { $hint = $cloneHint }
+        Stop-Restore "$($t.Req) required files missing, zero length, or changed (above); nothing was renamed; $hint"
+    }
+    if ($Check) {
+        Write-Line "PASS: check only, nothing renamed; no required file is missing, zero length, or changed; $($t.Opt) optional files listed (above)"
+        exit 0
+    }
+}
+
+# --- the renames ------------------------------------------------------------------
+$pairs = Read-Renames
+$todo = New-Object System.Collections.Generic.List[object]
+$absent = 0
 foreach ($p in $pairs) {
-    if (-not (Test-Path -LiteralPath (Get-TreePath $p[1]) -PathType Leaf)) {
-        Stop-Restore "step (b): $($p[1]) (listed in TRANSFER_RENAMES.txt) is missing"
+    if (-not (Test-TreeFile $p[1])) {
+        if (-not $NoManifest) { Stop-Restore "$($p[1]) (listed in $rn) is missing; nothing was renamed" }
+        $absent++
+        continue
     }
     if (Test-Path -LiteralPath (Get-TreePath $p[0])) {
-        Stop-Restore "step (b): destination $($p[0]) already exists; refusing to overwrite (nothing was renamed)"
+        Stop-Restore "destination $($p[0]) already exists; refusing to overwrite; nothing was renamed"
     }
+    $todo.Add($p)
 }
 
 $done = 0
-foreach ($p in $pairs) {
+foreach ($p in $todo) {
     try {
         # File.Move never overwrites: it throws if the destination exists.
         [System.IO.File]::Move((Get-TreePath $p[1]), (Get-TreePath $p[0]))
     } catch {
-        Stop-Restore "step (b): rename $($p[1]) -> $($p[0]) failed ($done renamed so far): $($_.Exception.Message)"
+        Stop-Restore "rename $($p[1]) -> $($p[0]) failed ($done renamed so far): $($_.Exception.Message)"
     }
     $done++
 }
 
-# (c) the restored tree against the original manifest
-$nOriginal = Test-Manifest 'MANIFEST.sha256' 'c' 'the names were restored but the restored tree does not match'
+if ($NoManifest) {
+    Write-Line "PASS: $done files renamed back by $rn alone ($absent listed files were not present); no check was made: $tm did not arrive"
+    exit 0
+}
 
-# (d)
-Write-Line "PASS: $done files renamed back; MANIFEST.transfer.sha256 ($nTransfer files) and MANIFEST.sha256 ($nOriginal files) verified"
+# --- the restored tree --------------------------------------------------------------
+if (-not (Test-TreeFile 'MANIFEST.sha256') -or (Get-Item -LiteralPath (Get-TreePath 'MANIFEST.sha256')).Length -eq 0) {
+    Stop-Restore "MANIFEST.sha256 is missing or zero length after the renames ($done renamed); the restored tree was not checked"
+}
+Write-Line 'check of the restored tree (MANIFEST.sha256):'
+$o = Test-Tree 'MANIFEST.sha256' $true
+if ($o.Req -gt 0) {
+    Stop-Restore "the names were restored ($done renamed) but $($o.Req) required files of the restored tree are missing, zero length, or changed (above)"
+}
+Write-Line ("PASS: $done files renamed back; $tm ($nTransfer files) and MANIFEST.sha256 ($($o.All) files) checked, " +
+    "$($o.Ok) of the restored tree unchanged; $($o.Opt) warnings (optional files missing, zero length, or changed, listed above)")
 exit 0

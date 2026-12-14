@@ -31,20 +31,28 @@ states is what to check, not equality.
 
 ### Restoring the transferred tree (first, before any other command)
 
-The transferred snapshot has `.txt` appended to every script and executable-type file
-(`TRANSFER_RENAMES.txt` lists the pairs). Restore the names first; the script verifies
-`MANIFEST.transfer.sha256`, renames back without overwriting anything, verifies
-`MANIFEST.sha256`, and prints `PASS` or `FAIL` (`README.md` has the decode step that
-comes before it). Skip this if the names already end in `.py`.
+In the transferred tree every text file's name ends in `.txt` (`TRANSFER_RENAMES.txt` lists
+the pairs; this page is `docs/runbook.md.txt` until the restore), and PNG and PDF files keep
+their names. One script checks every file against `MANIFEST.transfer.sha256.txt`, renames the
+pairs back without overwriting anything, checks the restored tree against `MANIFEST.sha256`,
+and prints `PASS` or `FAIL`; with `--check` (PowerShell: `-Check`) it checks and renames
+nothing. `README.md`, "The transfer: two routes, one tree", has the two routes and the steps
+before this one; a clone is made with `git clone -c core.autocrlf=false <url>`. Skip this if
+the names already end in `.py`.
 
 ```bash
-cp restore_names.sh.txt restore_names.sh && sh restore_names.sh   # Linux; expect: PASS: ...
+sh restore_names.sh.txt                                            # Linux; expect: PASS: ...
 ```
 
 ```powershell
 Copy-Item restore_names.ps1.txt restore_names.ps1                  # Windows
 powershell -NoProfile -ExecutionPolicy Bypass -File .\restore_names.ps1   # expect: PASS: ...
+Remove-Item restore_names.ps1
 ```
+
+After the install below, `python scripts/data/make_swarm_compat_ref.py` makes the four arrays
+two generator tests compare its output with, and prints `PASS` (`README.md`, "After the
+restore").
 
 ### Install the environment
 
